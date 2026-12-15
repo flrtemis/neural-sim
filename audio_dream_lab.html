@@ -77,7 +77,15 @@
   .live-pill { display: inline-flex; align-items: center; gap: 7px; color: var(--muted); font-size: 10px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; }
   .dot { width: 7px; height: 7px; border-radius: 50%; background: #617087; }
   .live-pill.active .dot { background: var(--green); box-shadow: 0 0 12px rgba(157,228,192,.8); }
-  #dreamCanvas { display: block; width: 100%; height: 282px; }
+  .visual-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); min-width: 0; }
+  .visual-pane { min-width: 0; }
+  .visual-pane + .visual-pane { border-left: 1px solid var(--line); }
+  .visual-pane-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; padding: 13px 14px 0; }
+  .visual-pane-head strong { color: #dce7f9; font-size: 10px; letter-spacing: .06em; text-transform: uppercase; }
+  .visual-pane-head span { color: #78869c; font-size: 9px; text-align: right; }
+  #dreamCanvas, #brainCanvas { display: block; width: 100%; height: 250px; }
+  #brainCanvas { cursor: grab; touch-action: none; }
+  #brainCanvas:active { cursor: grabbing; }
   .visual-caption { display: flex; justify-content: space-between; gap: 12px; padding: 0 19px 17px; color: var(--muted); font-size: 10px; }
   .visual-caption strong { color: #ccd8ec; font-weight: 700; }
   .side-stack { display: grid; grid-template-rows: auto auto; gap: 16px; }
@@ -92,6 +100,7 @@
   .metric strong { display: block; margin-top: 4px; font-variant-numeric: tabular-nums; font-size: 17px; }
   .metric small { color: #73819a; font-size: 10px; }
   .controls { display: flex; flex-wrap: wrap; gap: 8px; padding: 18px 19px 0; }
+  .controls-hint { margin: 9px 19px 0; color: #7e8ca3; font-size: 10px; }
   .chart-card { grid-column: 1 / -1; padding-bottom: 13px; }
   .chart-sub { color: var(--muted); font-size: 10px; }
   #timeline { display: block; width: calc(100% - 38px); height: 180px; margin: 10px 19px 0; }
@@ -119,6 +128,20 @@
   .footer a { color: #94a5c1; text-decoration: none; }
   .footer a:hover { color: var(--cyan); }
   .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }
+  .export-backdrop { position: fixed; inset: 0; z-index: 100; display: flex; align-items: center; justify-content: center; padding: 18px; background: rgba(3,6,12,.78); backdrop-filter: blur(8px); }
+  .export-backdrop[hidden] { display: none; }
+  .export-dialog { display: flex; flex-direction: column; width: min(760px, 100%); max-height: min(86vh, 820px); padding: 20px; border: 1px solid rgba(171,192,230,.22); border-radius: 18px; background: #101725; box-shadow: 0 24px 90px rgba(0,0,0,.55); }
+  .export-dialog-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 13px; }
+  .export-dialog-head h2 { margin: 0; font-size: 18px; }
+  .export-dialog-head p { margin: 5px 0 0; color: var(--muted); font-size: 12px; }
+  #exportText { width: 100%; min-height: 240px; flex: 1 1 auto; resize: vertical; padding: 13px; border: 1px solid var(--line); border-radius: 11px; background: #080d16; color: #cbd8ed; font: 11px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; tab-size: 2; }
+  .export-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 9px; margin-top: 13px; }
+  #exportStatus { flex: 1 1 220px; color: var(--muted); font-size: 11px; }
+  @media (max-width: 580px) {
+    .export-backdrop { padding: 10px; }
+    .export-dialog { max-height: 92vh; padding: 14px; }
+    #exportText { min-height: 180px; }
+  }
   @media (max-width: 850px) {
     .hero, .workspace, .bottom-grid { grid-template-columns: 1fr; }
     .hero { gap: 18px; }
@@ -137,7 +160,9 @@
     audio { max-width: none; }
     .side-stack { grid-template-columns: 1fr; }
     .visual-card { min-height: 325px; }
-    #dreamCanvas { height: 250px; }
+    .visual-pair { grid-template-columns: 1fr; }
+    .visual-pane + .visual-pane { border-top: 1px solid var(--line); border-left: 0; }
+    #dreamCanvas, #brainCanvas { height: 220px; }
     .footer { flex-direction: column; }
   }
 </style>
@@ -189,11 +214,20 @@
   <main class="workspace">
     <section class="card visual-card" aria-labelledby="visual-title">
       <div class="card-head">
-        <h2 id="visual-title">Parallel model stream</h2>
+        <h2 id="visual-title">Synchronized visual streams</h2>
         <div class="live-pill" id="livePill"><span class="dot"></span><span id="liveText">Waiting for audio</span></div>
       </div>
-      <canvas id="dreamCanvas" aria-label="Abstract animation driven by audio features"></canvas>
-      <div class="visual-caption"><span><strong>Procedural field</strong> · driven by the current audio frame</span><span id="timeReadout">00:00</span></div>
+      <div class="visual-pair">
+        <div class="visual-pane">
+          <div class="visual-pane-head"><strong>Audio field</strong><span>procedural signal map</span></div>
+          <canvas id="dreamCanvas" aria-label="Abstract field animation driven by the current audio features"></canvas>
+        </div>
+        <div class="visual-pane">
+          <div class="visual-pane-head"><strong>3D brain point cloud</strong><span id="brainPointLabel">8,192 points · 7 regions · drag to rotate</span></div>
+          <canvas id="brainCanvas" aria-label="Rotating, lobe-colored 3D brain point cloud driven by the same audio features. Drag to rotate."></canvas>
+        </div>
+      </div>
+      <div class="visual-caption"><span><strong>Same audio frame</strong> · two independent visualizations, animated together</span><span id="timeReadout">00:00</span></div>
     </section>
 
     <div class="side-stack">
@@ -213,8 +247,9 @@
         <div class="controls">
           <button class="button mark" id="markButton" disabled>✦ Mark a felt peak</button>
           <button class="button secondary" id="resetButton" disabled>Reset session</button>
-          <button class="button secondary" id="exportButton" disabled>Export JSON</button>
+          <button class="button secondary" id="exportButton" type="button" title="Open the session export panel">View / Export JSON</button>
         </div>
+        <p class="controls-hint">For a useful trace: choose audio, press play, wait for live samples, then open View / Export JSON. The button works even before that and will explain what’s missing.</p>
       </section>
 
       <section class="card state-card" aria-labelledby="reading-title">
@@ -255,9 +290,28 @@
       <div class="flow" aria-label="Audio features go to a simulated state; your reported moments are logged separately">
         <span>Music</span><i>→</i><span>Features</span><i>→</i><span>Model state</span>
       </div>
-      <p>The browser extracts RMS energy, band energy, and spectral change, then maps them to an animated state. Your “felt peak” button adds a timestamped self-report. Neither stream is a dream or a direct readout of your nervous system.</p>
+      <p>The browser extracts RMS energy, band energy, and spectral change, then sends the same frame to both visualizations: the procedural field and a rotating, lobe-colored 8,192-point cloud. The cloud is not a neural scan or measured brain activity. Your “felt peak” button adds a timestamped self-report; neither stream is a dream or a direct readout of your nervous system.</p>
     </aside>
   </section>
+
+  <div class="export-backdrop" id="exportOverlay" hidden>
+    <section class="export-dialog" role="dialog" aria-modal="true" aria-labelledby="exportTitle">
+      <div class="export-dialog-head">
+        <div>
+          <h2 id="exportTitle">Session data · JSON</h2>
+          <p>Choose audio → Play → let samples accumulate → View / Export JSON. The audio itself is never included; copy works if preview downloads are blocked.</p>
+        </div>
+        <button class="button secondary" id="closeExportButton" type="button">Close</button>
+      </div>
+      <label class="sr-only" for="exportText">Exported session JSON</label>
+      <textarea id="exportText" readonly spellcheck="false"></textarea>
+      <div class="export-actions">
+        <button class="button" id="copyExportButton" type="button">Copy JSON</button>
+        <button class="button secondary" id="downloadExportButton" type="button">Download .json</button>
+        <span id="exportStatus" role="status" aria-live="polite">Ready to export.</span>
+      </div>
+    </section>
+  </div>
 
   <footer class="footer">
     <span>Audio Dream Lab · local browser prototype · no network requests</span>
@@ -277,8 +331,16 @@
   const markButton = $("markButton");
   const resetButton = $("resetButton");
   const exportButton = $("exportButton");
+  const exportOverlay = $("exportOverlay");
+  const exportText = $("exportText");
+  const exportStatus = $("exportStatus");
+  const copyExportButton = $("copyExportButton");
+  const downloadExportButton = $("downloadExportButton");
+  const closeExportButton = $("closeExportButton");
   const dreamCanvas = $("dreamCanvas");
   const dreamCtx = dreamCanvas.getContext("2d");
+  const brainCanvas = $("brainCanvas");
+  const brainCtx = brainCanvas.getContext("2d");
   const timelineCanvas = $("timeline");
   const timelineCtx = timelineCanvas.getContext("2d");
 
@@ -297,7 +359,16 @@
   let history = [];
   let markers = [];
   let particles = [];
+  let brainPointsByLobe = null;
+  let brainPointCount = 0;
+  let brainYaw = 0;
+  let brainPitch = -0.08;
+  let brainDrag = null;
+  let lastBrainRenderAt = -Infinity;
 
+  const BRAIN_POINT_COUNT = 8192;
+  const BRAIN_SCALE = 0.62;
+  const BRAIN_COLORS = ["#d98c4d", "#73bf8c", "#6699e6", "#cc66bf", "#f2cc4d", "#99d9e6", "#b3b3b3"];
   const MAX_HISTORY_SECONDS = 60;
   const SAMPLE_INTERVAL_MS = 250;
   const MAX_HISTORY_SAMPLES = Math.ceil(MAX_HISTORY_SECONDS * 1000 / SAMPLE_INTERVAL_MS) + 4;
@@ -502,6 +573,143 @@
     }
   }
 
+  // Anatomically-inspired 8,192-point geometry using the dashboard's seeded
+  // deformation and a seven-region classifier. The lower-region cutoff is
+  // adjusted so the cerebellum group is populated after the shape is flattened.
+  // The renderer below projects the
+  // points in Canvas 2D, so the preview needs no external Three.js download.
+  function generateBrainPointCloud(count = BRAIN_POINT_COUNT, seed = 0xC0FFEE42) {
+    let state = seed >>> 0 || 0x1234ABCD;
+    const rand = () => {
+      state ^= state << 13;
+      state ^= state >>> 17;
+      state ^= state << 5;
+      return (state >>> 0) / 0xFFFFFFFF;
+    };
+    const byLobe = Array.from({ length: 7 }, () => []);
+    let generated = 0;
+    let attempts = 0;
+
+    while (generated < count && attempts < count * 40) {
+      attempts++;
+      const theta = Math.acos(2 * rand() - 1);
+      const phi = 2 * Math.PI * rand();
+      let x = Math.sin(theta) * Math.cos(phi);
+      let y = Math.sin(theta) * Math.sin(phi);
+      let z = Math.cos(theta);
+
+      x *= .82;
+      y *= .68;
+      if (y < -.3) y *= .65;
+      const hemiSign = x > 0 ? 1 : -1;
+      if (Math.abs(x) < .08 && rand() > .12) continue;
+      x += hemiSign * .04;
+
+      const nx = x, ny = y, nz = z;
+      let sulcalR = 0;
+      sulcalR += .055 * Math.sin(nx * 8 + 1.3) * Math.cos(ny * 6.5 + .7);
+      sulcalR += .045 * Math.cos(nz * 7.5 + 2.1) * Math.sin(ny * 5 + 1.1);
+      sulcalR += .038 * Math.sin(nz * 9 + ny * 6 + .5);
+      sulcalR += .025 * Math.cos(nx * 15 + nz * 12 + .8);
+      sulcalR += .020 * Math.sin(ny * 14 + nz * 11 + 1.6);
+      sulcalR += .012 * Math.cos(nx * 22 + ny * 19 + .3);
+      sulcalR += .010 * Math.sin(nz * 25 + nx * 18 + 2);
+      const r0 = Math.sqrt(x * x + y * y + z * z);
+      const rDeformed = r0 + sulcalR;
+      if (r0 > 1e-6) {
+        x = x * rDeformed / r0;
+        y = y * rDeformed / r0;
+        z = z * rDeformed / r0;
+      }
+      if (z < -.4) { z *= 1.18; x *= .78; }
+      if (y < -.1 && Math.abs(x) > .3) {
+        const temporal = Math.max(0, (-y - .1) * (Math.abs(x) - .3));
+        x += hemiSign * temporal * .5;
+        y -= temporal * .3;
+      }
+      if (z > .55) z *= .92;
+
+      x *= BRAIN_SCALE;
+      y *= BRAIN_SCALE;
+      z *= BRAIN_SCALE;
+      x += (rand() - .5) * .008;
+      y += (rand() - .5) * .008;
+      z += (rand() - .5) * .008;
+
+      const yn = y / BRAIN_SCALE;
+      const zn = z / BRAIN_SCALE;
+      const xnAbs = Math.abs(x) / BRAIN_SCALE;
+      let lobe;
+      if (yn < -.32 && zn < -.30) lobe = 5;
+      else if (yn < -.35 && xnAbs < .25) lobe = 6;
+      else if (zn > .30) lobe = 0;
+      else if (yn > .30 && zn < .10 && zn > -.30) lobe = 1;
+      else if (yn < -.05 && xnAbs > .30) lobe = 2;
+      else if (zn < -.25) lobe = 3;
+      else lobe = 4;
+
+      byLobe[lobe].push({ x, y, z, phase: rand() * Math.PI * 2, size: .75 + rand() * .6 });
+      generated++;
+    }
+    return { byLobe, count: generated };
+  }
+
+  function drawBrainCloud(sample, now) {
+    resizeCanvas(brainCanvas, brainCtx);
+    const width = brainCanvas.clientWidth;
+    const height = brainCanvas.clientHeight;
+    if (!width || !height || !brainPointsByLobe) return;
+    if (running && now - lastBrainRenderAt < 30) return;
+    lastBrainRenderAt = now;
+    brainCtx.clearRect(0, 0, width, height);
+    const s = sample || { energy: 0, low: 0, mid: 0, high: 0, flux: 0, activation: 0 };
+    const drives = sample ? [
+      clamp(.06 + s.flux * .34 + s.high * .27 + s.activation * .18),
+      clamp(.06 + s.mid * .34 + s.energy * .22 + s.activation * .20),
+      clamp(.06 + s.low * .38 + s.activation * .28),
+      clamp(.06 + s.high * .42 + s.flux * .20),
+      clamp(.06 + s.activation * .62 + s.low * .12),
+      clamp(.06 + s.energy * .42 + s.low * .12),
+      clamp(.06 + s.low * .40 + s.activation * .15),
+    ] : [ .04, .04, .04, .04, .04, .04, .04 ];
+
+    const cx = width * .5;
+    const cy = height * .52;
+    const scale = Math.min(width, height) * .70;
+    const focal = 2.15;
+    const yaw = brainYaw + now * .000105;
+    const pitch = brainPitch + Math.sin(now * .00013) * .018;
+    const cosYaw = Math.cos(yaw), sinYaw = Math.sin(yaw);
+    const cosPitch = Math.cos(pitch), sinPitch = Math.sin(pitch);
+
+    const halo = brainCtx.createRadialGradient(cx, cy, 2, cx, cy, Math.min(width, height) * .56);
+    halo.addColorStop(0, `rgba(112, 157, 255, ${.025 + s.activation * .09})`);
+    halo.addColorStop(1, "rgba(8, 13, 23, 0)");
+    brainCtx.fillStyle = halo;
+    brainCtx.fillRect(0, 0, width, height);
+
+    for (let lobe = 0; lobe < brainPointsByLobe.length; lobe++) {
+      brainCtx.fillStyle = BRAIN_COLORS[lobe];
+      brainCtx.globalAlpha = .32 + drives[lobe] * .61;
+      const points = brainPointsByLobe[lobe];
+      for (let i = 0; i < points.length; i++) {
+        const point = points[i];
+        const x1 = point.x * cosYaw + point.z * sinYaw;
+        const z1 = -point.x * sinYaw + point.z * cosYaw;
+        const y2 = point.y * cosPitch - z1 * sinPitch;
+        const z2 = point.y * sinPitch + z1 * cosPitch;
+        const perspective = focal / (focal - z2);
+        const x = cx + x1 * scale * perspective;
+        const y = cy - y2 * scale * perspective;
+        if (x < -3 || x > width + 3 || y < -3 || y > height + 3) continue;
+        const shimmer = .5 + .5 * Math.sin(now * .0022 + point.phase + drives[lobe] * 5);
+        const size = (.45 + point.size * .32 + shimmer * (.32 + drives[lobe] * 1.05)) * perspective;
+        brainCtx.fillRect(x - size * .5, y - size * .5, size, size);
+      }
+    }
+    brainCtx.globalAlpha = 1;
+  }
+
   function drawTimeline() {
     resizeCanvas(timelineCanvas, timelineCtx);
     const width = timelineCanvas.clientWidth;
@@ -588,7 +796,7 @@
     });
     updateSummary();
     drawTimeline();
-    exportButton.disabled = history.length === 0 && markers.length === 0;
+    exportButton.disabled = false;
   }
 
   function updateSummary() {
@@ -632,6 +840,7 @@
       $("liveText").textContent = "Signal active";
     }
     drawDreamField(sample, now);
+    drawBrainCloud(sample, now);
     rafId = window.requestAnimationFrame(tick);
   }
 
@@ -650,6 +859,7 @@
     $("livePill").classList.remove("active");
     $("liveText").textContent = label;
     drawDreamField(latest, performance.now());
+    drawBrainCloud(latest, performance.now());
   }
 
   fileInput.addEventListener("change", (event) => {
@@ -666,7 +876,7 @@
     setStatus("Loaded locally · press play to analyze");
     markButton.disabled = false;
     resetButton.disabled = false;
-    exportButton.disabled = true;
+    exportButton.disabled = false;
     history = [];
     markers = [];
     previousSpectrum = null;
@@ -686,6 +896,7 @@
     updateMarkers();
     drawTimeline();
     drawDreamField(null, performance.now());
+    drawBrainCloud(null, performance.now());
   });
 
   player.addEventListener("play", async () => {
@@ -734,7 +945,7 @@
     activation = 0;
     latest = null;
     lastSampleAt = 0;
-    exportButton.disabled = true;
+    exportButton.disabled = false;
     $("timeReadout").textContent = "00:00";
     $("stateTag").textContent = "STANDBY";
     $("stateName").textContent = "No signal yet";
@@ -752,7 +963,7 @@
     drawTimeline();
   });
 
-  exportButton.addEventListener("click", () => {
+  function buildSessionJson() {
     const session = {
       format: "audio-dream-lab-session-v1",
       fileName: trackName.textContent,
@@ -762,27 +973,113 @@
       samples: history,
       selfReportedPeaks: markers,
     };
-    const blob = new Blob([JSON.stringify(session, null, 2)], { type: "application/json" });
+    return JSON.stringify(session, null, 2);
+  }
+
+  function openExportDialog() {
+    exportText.value = buildSessionJson();
+    exportOverlay.hidden = false;
+    const hasFile = Boolean(fileInput.files && fileInput.files.length);
+    if (!hasFile) {
+      exportStatus.textContent = "No audio selected yet. Choose a track and press play; this JSON is currently an empty session.";
+    } else if (!history.length) {
+      exportStatus.textContent = "Track loaded, but no feature samples yet. Press play and wait for the timeline to start filling, then export again.";
+    } else {
+      exportStatus.textContent = `${history.length} samples and ${markers.length} self-reported markers ready. Copy or try download.`;
+    }
+    exportText.focus();
+    exportText.select();
+  }
+
+  function closeExportDialog() {
+    exportOverlay.hidden = true;
+    exportButton.focus();
+  }
+
+  async function copySessionJson() {
+    exportText.focus();
+    exportText.select();
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(exportText.value);
+        exportStatus.textContent = "Copied JSON to clipboard.";
+        return;
+      }
+    } catch (_) {
+      // Use the legacy copy command or leave the text selected for manual copy.
+    }
+    try {
+      if (document.execCommand && document.execCommand("copy")) {
+        exportStatus.textContent = "Copied JSON to clipboard.";
+        return;
+      }
+    } catch (_) {
+      // The selected text below remains available for Ctrl+C / Cmd+C.
+    }
+    exportText.focus();
+    exportText.select();
+    exportStatus.textContent = "JSON is selected. Press Ctrl+C (or Cmd+C on Mac) to copy it.";
+  }
+
+  function downloadSessionJson() {
+    const blob = new Blob([exportText.value], { type: "application/json" });
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
     link.href = url;
-    link.download = `audio-dream-session-${new Date().toISOString().replace(/[:.]/g, "-")}.json`;
+    link.download = `audio-dream-session-${stamp}.json`;
     document.body.appendChild(link);
     link.click();
     link.remove();
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1500);
+    exportStatus.textContent = "Download requested. If the preview blocks it, use Copy JSON above.";
+  }
+
+  exportButton.addEventListener("click", openExportDialog);
+  copyExportButton.addEventListener("click", copySessionJson);
+  downloadExportButton.addEventListener("click", downloadSessionJson);
+  closeExportButton.addEventListener("click", closeExportDialog);
+  exportOverlay.addEventListener("click", (event) => {
+    if (event.target === exportOverlay) closeExportDialog();
   });
+  window.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && !exportOverlay.hidden) closeExportDialog();
+  });
+
+  brainCanvas.addEventListener("pointerdown", (event) => {
+    brainDrag = { x: event.clientX, y: event.clientY };
+    if (brainCanvas.setPointerCapture) brainCanvas.setPointerCapture(event.pointerId);
+  });
+  brainCanvas.addEventListener("pointermove", (event) => {
+    if (!brainDrag) return;
+    const dx = event.clientX - brainDrag.x;
+    const dy = event.clientY - brainDrag.y;
+    brainYaw += dx * .009;
+    brainPitch = clamp(brainPitch + dy * .008, -1.0, 1.0);
+    brainDrag = { x: event.clientX, y: event.clientY };
+    drawBrainCloud(latest, performance.now());
+  });
+  const endBrainDrag = () => { brainDrag = null; };
+  brainCanvas.addEventListener("pointerup", endBrainDrag);
+  brainCanvas.addEventListener("pointercancel", endBrainDrag);
+  brainCanvas.addEventListener("lostpointercapture", endBrainDrag);
 
   window.addEventListener("resize", () => {
     drawDreamField(latest, performance.now());
+    drawBrainCloud(latest, performance.now());
     drawTimeline();
   });
   window.addEventListener("beforeunload", () => {
     if (objectUrl) URL.revokeObjectURL(objectUrl);
   });
 
+  const brainCloud = generateBrainPointCloud();
+  brainPointsByLobe = brainCloud.byLobe;
+  brainPointCount = brainCloud.count;
+  $("brainPointLabel").textContent = `${brainPointCount.toLocaleString()} points · 7 regions · drag to rotate`;
   initParticles(800, 300);
   drawDreamField(null, 0);
+  drawBrainCloud(null, 0);
   drawTimeline();
 })();
 </script>
