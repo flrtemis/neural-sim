@@ -1,0 +1,289 @@
+"""
+Standalone smoke test for the built NeuralSim executable.
+
+Copies the executable into a completely empty temporary directory (with zero
+repository files beside it), launches it, verifies HTTP routes, JS/CSS MIME
+types, offline Three.js assets, REST endpoints, WebSocket streaming, external
+config.yaml override, and clean shutdown.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _http_get(url: str, timeout: float = 10.0) -> tuple[int, dict[str, str], bytes]:
+    req = urllib.request.Request(url, method="GET")
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        headers = {k.lower(): v for k, v in resp.headers.items()}
+        return resp.status, headers, resp.read()
+
+
+def _http_post_json(url: str, payload: dict, timeout: float = 20.0) -> tuple[int, dict]:
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.status, json.loads(resp.read().decode("utf-8"))
+
+
+def _terminate_tree(proc: subprocess.Popen) -> None:
+    if proc.poll() is not None:
+        return
+    if os.name == "nt":
+        subprocess.run(
+            ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    else:
+        proc.terminate()
+    try:
+        proc.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=10)
+
+
+def _dump_logs(log_path: Path) -> None:
+    if log_path.is_file():
+        print("--- executable output ---", file=sys.stderr)
+        print(log_path.read_text(encoding="utf-8", errors="replace"), file=sys.stderr)
+        print("--- end output ---", file=sys.stderr)
+
+
+def main() -> int:
+    if len(sys.argv) != 2:
+        print(f"Usage: {sys.argv[0]} <path-to-NeuralSim-executable>", file=sys.stderr)
+        return 2
+
+    src_exe = Path(sys.argv[1]).resolve()
+    if not src_exe.is_file():
+        print(f"Executable not found: {src_exe}", file=sys.stderr)
+        return 2
+
+    from websockets.sync.client import connect as ws_connect
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="neural-sim-smoke-"))
+    log_path = tmp_dir / "server.log"
+    proc: subprocess.Popen | None = None
+    try:
+        exe = tmp_dir / src_exe.name
+        shutil.copy2(src_exe, exe)
+        print(f"Testing isolated copy: {exe} ({exe.stat().st_size:,} bytes)")
+
+        # 1. --version check
+        ver = subprocess.run(
+            [str(exe), "--version"],
+            cwd=str(tmp_dir),
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert ver.returncode == 0, f"--version failed: {ver.stdout}\n{ver.stderr}"
+        assert "Neural-Sim" in ver.stdout, f"Unexpected --version: {ver.stdout!r}"
+        print(f"  --version: {ver.stdout.strip()}")
+
+        # 2. External config.yaml override check (preset: nano) in isolated dir
+        (tmp_dir / "config.yaml").write_text("runtime:\n  default_preset: nano\n", encoding="utf-8")
+
+        port = _free_port()
+        base = f"http://127.0.0.1:{port}"
+        kwargs: dict = {}
+        if os.name == "nt":
+            kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+
+        with open(log_path, "wb") as log_file:
+            proc = subprocess.Popen(
+                [str(exe), "--no-browser", "--host", "127.0.0.1", "--port", str(port)],
+                cwd=str(tmp_dir),
+                stdout=log_file,
+                stderr=subprocess.STDOUT,
+                **kwargs,
+            )
+
+        # Wait for health
+        deadline = time.monotonic() + 90.0
+        health = None
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                raise RuntimeError(f"Executable exited early with code {proc.returncode}")
+            try:
+                code, _, body = _http_get(f"{base}/api/health", timeout=2.0)
+                if code == 200:
+                    health = json.loads(body.decode("utf-8"))
+                    break
+            except (urllib.error.URLError, OSError):
+                time.sleep(0.35)
+        assert health is not None and health.get("status") == "ok", "Server failed to become healthy"
+        assert health.get("backend") == "numpy-transformer", f"Unexpected backend: {health}"
+        print(f"  /api/health: {health}")
+
+        # 3. Pages & static assets + Windows-safe MIME types
+        code, _, body = _http_get(f"{base}/")
+        assert code == 200 and b"NEURAL-SIM" in body and b"file-audio-local" in body
+
+        code, _, body = _http_get(f"{base}/3d")
+        assert code == 200 and b"/static/vendor/three.module.min.js" in body and b"cdn.jsdelivr.net" not in body
+
+        code, _, _ = _http_get(f"{base}/dashboard_3d.html")
+        assert code == 200
+
+        code, _, body = _http_get(f"{base}/audio-dream-lab")
+        assert code == 200 and b"fileInput" in body
+
+        code, _, _ = _http_get(f"{base}/audio_dream_lab.html")
+        assert code == 200
+
+        js_routes = [
+            "/session_validation.js",
+            "/static/js/app.js",
+            "/static/js/audio_input.js",
+            "/static/js/brain3d.js",
+            "/static/js/charts.js",
+            "/static/vendor/three.module.min.js",
+            "/static/vendor/OrbitControls.js",
+            "/static/vendor/addons/controls/PointerLockControls.js",
+            "/static/vendor/addons/controls/OrbitControls.js",
+            "/static/vendor/addons/postprocessing/EffectComposer.js",
+            "/static/vendor/addons/postprocessing/RenderPass.js",
+            "/static/vendor/addons/postprocessing/UnrealBloomPass.js",
+            "/static/vendor/addons/postprocessing/Pass.js",
+            "/static/vendor/addons/postprocessing/ShaderPass.js",
+            "/static/vendor/addons/postprocessing/MaskPass.js",
+            "/static/vendor/addons/shaders/CopyShader.js",
+            "/static/vendor/addons/shaders/LuminosityHighPassShader.js",
+        ]
+        for route in js_routes:
+            code, hdrs, _ = _http_get(f"{base}{route}")
+            ctype = hdrs.get("content-type", "")
+            assert code == 200 and "javascript" in ctype, f"{route}: status={code} content-type={ctype!r}"
+
+        code, hdrs, _ = _http_get(f"{base}/static/css/observatory.css")
+        assert code == 200 and "css" in hdrs.get("content-type", "")
+        print(f"  Verified {len(js_routes)} JS modules + CSS + HTML routes (all 200, valid MIME types)")
+
+        # 4. REST API + external config override verification
+        code, _, body = _http_get(f"{base}/api/status")
+        status_data = json.loads(body.decode("utf-8"))
+        assert code == 200 and status_data["bio"]["n_neurons"] == 1090
+        preset_name = status_data["training"].get("preset")
+        assert preset_name == "nano", f"External config.yaml override did not apply: preset={preset_name!r}"
+
+        code, stim = _http_post_json(
+            f"{base}/api/bio/stimulate",
+            {"target": "frontal", "amplitude": 20.0, "duration_steps": 10},
+        )
+        assert code == 200 and stim.get("status") == "ok"
+
+        code, insp = _http_post_json(f"{base}/api/inspect", {"text": "neural sim", "max_tokens": 12})
+        assert code == 200 and insp.get("n_layers") == 2
+
+        code, chat = _http_post_json(f"{base}/api/chat", {"prompt": "hi ", "max_tokens": 6})
+        assert code == 200 and len(chat.get("tokens", [])) == 6
+
+        code, _, body = _http_get(f"{base}/api/checkpoint/export")
+        ckpt = json.loads(body.decode("utf-8"))
+        assert code == 200 and "weights_npz_b64" in ckpt
+        code, _ = _http_post_json(f"{base}/api/checkpoint/import", ckpt)
+        assert code == 200
+
+        code, _ = _http_post_json(f"{base}/api/model/reset", {})
+        assert code == 200
+
+        # Multipart dataset upload check (verifies python-multipart inside frozen exe)
+        boundary = "----NeuralSimSmokeBoundary"
+        mp_body = (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="file"; filename="sample.csv"\r\n'
+            f"Content-Type: text/csv\r\n\r\n"
+            f"t,x,y\n0,1.0,2.0\n1,1.5,2.5\n2,2.0,3.0\n3,2.5,3.5\n"
+            f"\r\n--{boundary}--\r\n"
+        ).encode("utf-8")
+        mp_req = urllib.request.Request(
+            f"{base}/api/analyze-dataset?max_frames=10",
+            data=mp_body,
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+            method="POST",
+        )
+        with urllib.request.urlopen(mp_req, timeout=20.0) as mp_resp:
+            ds = json.loads(mp_resp.read().decode("utf-8"))
+            assert mp_resp.status == 200 and ds.get("status") == "ok", f"analyze-dataset: {ds}"
+        print("  REST API endpoints, multipart upload & config.yaml override verified")
+
+        # 5. WebSocket hello, audio_features, ping/pong, clear
+        ws_url = f"ws://127.0.0.1:{port}/ws"
+        with ws_connect(ws_url, open_timeout=10, close_timeout=5, max_size=16 * 1024 * 1024) as ws:
+            hello = json.loads(ws.recv(timeout=10))
+            assert hello.get("type") == "hello"
+            assert hello["bio_state"]["n_neurons"] == 1090
+
+            ws.send(json.dumps({
+                "type": "audio_features",
+                "active": True,
+                "energy": 0.7,
+                "low": 0.6,
+                "mid": 0.5,
+                "high": 0.4,
+                "flux": 0.3,
+                "activation": 0.8,
+            }))
+            ws.send(json.dumps({"type": "ping"}))
+            got_pong = False
+            for _ in range(15):
+                msg = json.loads(ws.recv(timeout=10))
+                if msg.get("type") == "pong":
+                    got_pong = True
+                    break
+            assert got_pong, "Did not receive pong over WebSocket"
+            ws.send(json.dumps({"type": "audio_features", "active": False}))
+        print("  WebSocket /ws verified")
+
+        # 6. Brief quick-demo training run
+        code, demo = _http_post_json(
+            f"{base}/api/train/quick-demo",
+            {"corpus_id": "pattern_grammar", "num_steps": 12},
+        )
+        assert code == 200 and demo.get("status") in ("training_started", "started", "ok"), f"quick-demo: {demo}"
+        time.sleep(1.5)
+        code, _, _ = _http_get(f"{base}/api/health")
+        assert code == 200
+        _http_post_json(f"{base}/api/train/stop", {})
+        print("  /api/train/quick-demo verified")
+
+        print("ALL STANDALONE EXECUTABLE SMOKE CHECKS PASSED.")
+        return 0
+    except Exception:
+        import traceback
+        traceback.print_exc()
+        _dump_logs(log_path)
+        return 1
+    finally:
+        if proc is not None:
+            _terminate_tree(proc)
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -153,7 +153,7 @@ def test_transformer_finite_difference_gradients():
 
 
 def test_trainer_convergence_interpretability_and_checkpoint():
-    cfg = yaml.safe_load((ROOT / "config.yaml").read_text())
+    cfg = yaml.safe_load((ROOT / "config.yaml").read_text(encoding="utf-8"))
     tr = NumpyTrainer(cfg, preset="nano")
     chunks = tr._chunk_text(CORPORA["pattern_grammar"]["text"])
     losses = []
@@ -224,7 +224,7 @@ def test_neuro_bridge_modes():
 
 
 def test_self_modify_confidence_pareto_rollback_and_json():
-    cfg = yaml.safe_load((ROOT / "config.yaml").read_text())
+    cfg = yaml.safe_load((ROOT / "config.yaml").read_text(encoding="utf-8"))
     tr = NumpyTrainer(cfg, preset="nano")
     sm = SelfModificationEngine(tr.model, tr.tokenizer, tr, cfg)
 
@@ -279,13 +279,20 @@ def test_server_endpoints_and_websocket():
         assert 'id="file-audio-local"' in home.text
         assert 'accept="audio/*"' in home.text
         assert 'data-tab="audio"' in home.text
-        assert client.get("/3d").status_code == 200
+        d3 = client.get("/3d")
+        assert d3.status_code == 200
+        assert "/static/vendor/three.module.min.js" in d3.text
+        assert "/static/vendor/addons/" in d3.text
+        assert "cdn.jsdelivr.net" not in d3.text
         assert client.get("/dashboard_3d.html").status_code == 200
         adl = client.get("/audio-dream-lab")
         assert adl.status_code == 200 and 'id="fileInput"' in adl.text and 'accept="audio/*"' in adl.text
         assert client.get("/audio_dream_lab.html").status_code == 200
-        assert client.get("/session_validation.js").status_code == 200
-        assert client.get("/static/js/audio_input.js").status_code == 200
+        assert "javascript" in client.get("/session_validation.js").headers.get("content-type", "")
+        assert "javascript" in client.get("/static/js/audio_input.js").headers.get("content-type", "")
+        assert "javascript" in client.get("/static/vendor/three.module.min.js").headers.get("content-type", "")
+        assert "javascript" in client.get("/static/vendor/addons/controls/PointerLockControls.js").headers.get("content-type", "")
+        assert "javascript" in client.get("/static/vendor/addons/postprocessing/UnrealBloomPass.js").headers.get("content-type", "")
 
         h = client.get("/api/health").json()
         assert h["status"] == "ok" and h["backend"] == "numpy-transformer"

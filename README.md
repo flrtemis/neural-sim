@@ -1,14 +1,3 @@
----
-title: Neural-Sim v2 Observatory
-emoji: 🧠
-colorFrom: blue
-colorTo: indigo
-sdk: docker
-app_port: 7860
-pinned: false
-short_description: Live coupled spiking cortex & real causal Transformer lab
----
-
 # Neural-Sim v2 — Coupled Bio-Digital Mind Observatory
 
 **Neural-Sim v2** runs two genuinely simulated, bidirectionally coupled neural systems side-by-side in real time inside a unified web observatory — with **zero required GPU or external model downloads** for instant CPU & Hugging Face Spaces deployment, plus full optional PyTorch/HuggingFace LoRA support for large GPU models (Qwen3-8B, Llama3, GPT-2).
@@ -65,15 +54,28 @@ pip install -r requirements-gpu.txt
 python launch.py --backend torch --model /path/to/Qwen3-8B
 ```
 
-## Deploy to Hugging Face Spaces
+## Standalone Windows Executable (`NeuralSim.exe`)
 
-This repository ships with Hugging Face Spaces Docker metadata (`Dockerfile` exposing port `7860`, non-root user, healthcheck) and two deployment paths:
+`NeuralSim.exe` packages the complete CPU/NumPy v2 runtime, FastAPI/WebSocket server, `config.yaml`, `static/` frontend (including vendored Three.js 0.170.0 and `/3d` addons), `dashboard_3d.html`, and `audio_dream_lab.html` into a single offline-capable Windows x64 executable — no Python install, no container runtime, no internet, and no API keys required once built.
 
-1. **One-command script** (from any machine with internet access to `huggingface.co`):
-   ```bash
-   HF_TOKEN=hf_your_write_token ./scripts/deploy_hf_space.sh <username>/<space-name>
-   ```
-2. **GitHub Actions workflow**: Add `HF_TOKEN` as a repository secret in GitHub, then run **Actions → Deploy to Hugging Face Space → Run workflow** with `<username>/<space-name>`.
+- **Double-click `NeuralSim.exe`** to start locally on `http://127.0.0.1:7860` and open the Observatory in your default browser automatically.
+- **Integrate with other local services (CLI flags):**
+  ```bat
+  NeuralSim.exe --no-browser --host 0.0.0.0 --port 7860
+  NeuralSim.exe --preset mini --no-browser
+  NeuralSim.exe --config path\to\config.yaml
+  NeuralSim.exe --no-model
+  NeuralSim.exe --version
+  ```
+  You can also drop a custom `config.yaml` next to `NeuralSim.exe` to override the bundled defaults without rebuilding, or set `NEURAL_SIM_NO_BROWSER=1`.
+- **Download from GitHub Actions:** The `.github/workflows/build-windows.yml` workflow builds, tests, and uploads `NeuralSim.exe` plus `NeuralSim.exe.sha256` as the `NeuralSim-windows-x64` artifact on `windows-latest`. *(Because it is unsigned, Windows SmartScreen may show a warning until you click **More info → Run anyway**.)*
+- **Build locally on Windows (from source):**
+  ```bat
+  scripts\build_windows.bat
+  ```
+  Outputs `dist\NeuralSim.exe` and `dist\NeuralSim.exe.sha256`.
+
+> **Note:** `NeuralSim.exe` bundles the standalone pure-NumPy Transformer + 1,090-neuron Bio Cortex (identical to the live preview). Optional PyTorch/CUDA HuggingFace fine-tuning (`--backend torch --model ...`) and the legacy `dashboard_server.py` launcher remain available when running from source with `requirements-gpu.txt`.
 
 ## Running Tests
 

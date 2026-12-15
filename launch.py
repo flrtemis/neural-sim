@@ -19,14 +19,62 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import multiprocessing
 import os
 import platform
+import socket
 import sys
+import threading
+import time
+import traceback
+import webbrowser
 from pathlib import Path
+from typing import Optional, Tuple
 
-ROOT_DIR = Path(__file__).parent.resolve()
+VERSION = "2.0.0"
+IS_FROZEN = bool(getattr(sys, "frozen", False))
+ROOT_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).parent)).resolve()
+EXE_DIR = Path(sys.executable).resolve().parent if IS_FROZEN else ROOT_DIR
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
+
+
+def _configure_stdio() -> None:
+    """Avoid UnicodeEncodeError on legacy Windows console codepages (cp437/cp1252)."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
+def _resolve_config_path(raw: str) -> Tuple[Optional[Path], bool]:
+    """Return (path, is_external) for config.yaml lookup."""
+    cfg_path = Path(raw)
+    if cfg_path.is_absolute():
+        return (cfg_path if cfg_path.exists() else None), True
+    for candidate in (Path.cwd() / cfg_path, EXE_DIR / cfg_path):
+        if candidate.is_file():
+            is_ext = candidate.resolve() != (ROOT_DIR / cfg_path).resolve()
+            return candidate.resolve(), is_ext
+    bundled = ROOT_DIR / cfg_path
+    if bundled.is_file():
+        return bundled.resolve(), False
+    return None, False
+
+
+def _open_browser_when_ready(host: str, port: int, timeout: float = 30.0) -> None:
+    url = f"http://{host}:{port}"
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            with socket.create_connection((host, port), timeout=0.25):
+                webbrowser.open(url)
+                return
+        except OSError:
+            time.sleep(0.15)
 
 
 def require_module(name: str, purpose: str, install_hint: str):
@@ -57,24 +105,50 @@ def normalize_model_paths(config: dict) -> None:
 
 
 def main() -> None:
+    _configure_stdio()
+
     parser = argparse.ArgumentParser(description="Neural-Sim v2 — Coupled Bio-Digital Mind Observatory")
+    parser.add_argument("--version", action="version", version=f"Neural-Sim {VERSION}")
     parser.add_argument("--backend", choices=["auto", "numpy", "torch"], default=None)
     parser.add_argument("--preset", choices=["nano", "micro", "mini"], default=None)
     parser.add_argument("--model", type=str, default=None, help="HuggingFace model directory or ID (torch backend)")
-    parser.add_argument("--host", type=str, default=None)
+    parser.add_argument("--host", type=str, default=None, help="Bind address (default: 127.0.0.1 in standalone exe, else config)")
     parser.add_argument("--port", type=int, default=None)
     parser.add_argument("--config", type=str, default="config.yaml")
     parser.add_argument("--no-model", action="store_true", help="Start with Bio Cortex only (no AI trainer)")
+    parser.add_argument("--browser", dest="open_browser", action="store_true", default=None, help="Open the Observatory in your default browser on start")
+    parser.add_argument("--no-browser", dest="open_browser", action="store_false", help="Do not automatically open a browser window")
     args = parser.parse_args()
 
+    if args.open_browser is None:
+        env_no_browser = os.getenv("NEURAL_SIM_NO_BROWSER", "").strip().lower() in ("1", "true", "yes")
+        open_browser = IS_FROZEN and not env_no_browser
+    else:
+        open_browser = bool(args.open_browser)
+
+    try:
+        _run(args, open_browser)
+    except KeyboardInterrupt:
+        pass
+    except Exception:
+        traceback.print_exc()
+        if IS_FROZEN and open_browser and sys.stdin is not None and sys.stdin.isatty():
+            try:
+                input("\nNeural-Sim stopped due to an error. Press Enter to exit...")
+            except EOFError:
+                pass
+        sys.exit(1)
+
+
+def _run(args: argparse.Namespace, open_browser: bool) -> None:
     yaml = require_module("yaml", "load config.yaml", "pip install -r requirements.txt")
     uvicorn = require_module("uvicorn", "serve the dashboard", "pip install -r requirements.txt")
 
-    cfg_path = Path(args.config)
-    if not cfg_path.is_absolute():
-        cfg_path = ROOT_DIR / cfg_path
+    cfg_path, cfg_is_external = _resolve_config_path(args.config)
+    if cfg_path is None and args.config != "config.yaml":
+        raise FileNotFoundError(f"Config file not found: {args.config}")
     config: dict = {}
-    if cfg_path.exists():
+    if cfg_path is not None:
         with open(cfg_path, "r", encoding="utf-8") as f:
             config = yaml.safe_load(f) or {}
 
@@ -89,7 +163,17 @@ def main() -> None:
     if args.backend:
         config["runtime"]["backend"] = args.backend
 
-    host = args.host or os.getenv("HOST") or config["server"].get("host", "0.0.0.0")
+    env_host = os.getenv("HOST")
+    if args.host:
+        host = args.host
+    elif env_host:
+        host = env_host
+    elif IS_FROZEN and not cfg_is_external:
+        # Keep double-clicked standalone executable private/local (no firewall prompt).
+        # Pass --host 0.0.0.0, set HOST=0.0.0.0, or place a config.yaml beside the exe to expose it.
+        host = "127.0.0.1"
+    else:
+        host = config["server"].get("host", "0.0.0.0")
     port = int(args.port or os.getenv("PORT") or config["server"].get("port", 7860))
     normalize_model_paths(config)
 
@@ -112,8 +196,14 @@ def main() -> None:
     if backend == "auto":
         backend = "torch" if (has_torch and config["model"].get("path")) else "numpy"
 
+    if backend == "torch" and IS_FROZEN and not has_torch:
+        raise RuntimeError(
+            "This standalone executable bundles the CPU/NumPy v2 engine without PyTorch/CUDA. "
+            "For --backend torch, run from source after: pip install -r requirements-gpu.txt"
+        )
+
     print("=" * 64)
-    print("  NEURAL-SIM v2 — Coupled Bio-Digital Mind Observatory")
+    print(f"  NEURAL-SIM v{VERSION} — Coupled Bio-Digital Mind Observatory")
     print("=" * 64)
     print(f"  Device  : {gpu_label}")
     print(f"  Backend : {'bio-only' if args.no_model else backend}")
@@ -165,13 +255,30 @@ def main() -> None:
 
     set_components(trainer, bio_model, self_modify, metric_computer, config, bridge=bridge)
 
-    print(f"  URL     : http://{host}:{port}")
-    print(f"  3D Lab  : http://{host}:{port}/3d")
-    print(f"  Audio   : http://{host}:{port}/audio-dream-lab")
+    display_host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
+    print(f"  URL     : http://{display_host}:{port}")
+    if host != display_host:
+        print(f"  Bind    : {host}:{port}")
+    print(f"  3D Lab  : http://{display_host}:{port}/3d")
+    print(f"  Audio   : http://{display_host}:{port}/audio-dream-lab")
+    if IS_FROZEN and host == "127.0.0.1":
+        print("  Tip     : Pass --host 0.0.0.0 to accept LAN/WSL connections")
+    print("  Stop    : Press Ctrl+C (or close this window)")
     print("=" * 64)
 
-    uvicorn.run(app, host=host, port=port, log_level="info")
+    if open_browser:
+        threading.Thread(
+            target=_open_browser_when_ready,
+            args=(display_host, port),
+            daemon=True,
+        ).start()
+
+    run_kwargs: dict = {"host": host, "port": port, "log_level": "info"}
+    if sys.stderr is None or sys.stdout is None:
+        run_kwargs["log_config"] = None
+    uvicorn.run(app, **run_kwargs)
 
 
 if __name__ == "__main__":
+    multiprocessing.freeze_support()
     main()

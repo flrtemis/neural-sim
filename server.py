@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import mimetypes
 import sys
 import time
 import uuid
@@ -33,7 +34,20 @@ from fastapi.responses import FileResponse, JSONResponse, Response, StreamingRes
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-ROOT_DIR = Path(__file__).parent.resolve()
+# Ensure browser-required MIME types override broken OS registries (e.g. Windows
+# sometimes maps .js to text/plain, which blocks <script type="module">).
+for _ext, _mime in (
+    (".js", "text/javascript"),
+    (".mjs", "text/javascript"),
+    (".css", "text/css"),
+    (".svg", "image/svg+xml"),
+    (".wasm", "application/wasm"),
+):
+    mimetypes.add_type(_mime, _ext, strict=True)
+
+IS_FROZEN = bool(getattr(sys, "frozen", False))
+ROOT_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).parent)).resolve()
+EXE_DIR = Path(sys.executable).resolve().parent if IS_FROZEN else ROOT_DIR
 STATIC_DIR = ROOT_DIR / "static"
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
@@ -116,10 +130,11 @@ def _current_audio_drive():
 
 
 def _load_default_config(path: Optional[Path] = None) -> dict:
-    cfg_path = path or (ROOT_DIR / "config.yaml")
-    if cfg_path.exists():
-        with open(cfg_path, "r", encoding="utf-8") as f:
-            return yaml.safe_load(f) or {}
+    candidates = [path] if path else [EXE_DIR / "config.yaml", ROOT_DIR / "config.yaml"]
+    for cfg_path in candidates:
+        if cfg_path and cfg_path.exists():
+            with open(cfg_path, "r", encoding="utf-8") as f:
+                return yaml.safe_load(f) or {}
     return {}
 
 
