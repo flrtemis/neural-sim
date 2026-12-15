@@ -46,6 +46,14 @@ python launch.py --port 9000
 
 Then open `http://localhost:8765` in a browser on Windows.
 
+### Brain cloud density
+
+The 3D dashboard accepts `?brainPoints=N` to tune each brain's point budget on a per-device basis (default 8,192; bounded to 1,024–65,536 points per brain). For example, `/3d?brainPoints=32768` renders 32,768 deterministic points in each cloud. Very high densities use more GPU memory and may reduce frame rate.
+
+### Audio Dream Lab sessions
+
+Use **View / Export JSON** to export a versioned session containing the feature samples and self-reported markers (never the audio). **Import JSON** restores and validates v1 or v2 exports for review and re-export; imported traces are read-only because their source audio is not included. Imports are capped at 4 MiB and checked for supported schema, finite bounded values, and chronological sample timestamps. Run the dependency-free schema tests with `node --test tests/session_validation.test.cjs`.
+
 ## Dashboard Layout
 
 ```

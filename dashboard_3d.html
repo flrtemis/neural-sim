@@ -1035,7 +1035,7 @@ const TOOLS = {
   artemis: { name: 'ARTEMIS (Sage)', desc: 'Unified AI kernel — memory, mind, senses, voice, bridge, guardian, feelings, appraisal. The central nervous system.', tags: ['Python','FastAPI','SQLite','WebSocket'], hasLaunch: true },
   ears: { name: 'ARTEMIS Ears', desc: 'Adaptive audio perception. Speech-to-text via faster-whisper, audio analysis via librosa. The hearing sense.', tags: ['Python','faster-whisper','librosa'], hasLaunch: true },
   csm: { name: 'CSM-1B Voice', desc: 'Conversational speech synthesis. Wav-to-wav generation on RTX 5070 Ti via WSL CUDA.', tags: ['Python','PyTorch','WSL/CUDA'], hasLaunch: true },
-  'neural-sim': { name: 'Neural Simulation', desc: 'Real-time LLM training dashboard. Anatomical 8192-point brain clouds (human + AI), 48 diagnostic metrics, LoRA fine-tuning with MAML meta-learning, SAM optimizer, self-modification engine with Bayesian optimization & rollback, EWC continual learning, gradient surgery, EMA teacher distillation, live WebSocket brain reactivity.', tags: ['Python','Three.js','WSL/CUDA','LoRA','MAML','SAM','EWC','BayesOpt'], hasLaunch: true, url: 'http://localhost:8765' },
+  'neural-sim': { name: 'Neural Simulation', desc: 'Real-time LLM training dashboard. Anatomical, density-scalable brain point clouds (human + AI), 48 diagnostic metrics, LoRA fine-tuning with MAML meta-learning, SAM optimizer, self-modification engine with Bayesian optimization & rollback, EWC continual learning, gradient surgery, EMA teacher distillation, live WebSocket brain reactivity.', tags: ['Python','Three.js','WSL/CUDA','LoRA','MAML','SAM','EWC','BayesOpt'], hasLaunch: true, url: new URL('/audio_dream_lab.html', window.location.href).href },
   'artemis-server': { name: 'Artemis Server', desc: 'Portable HTTP file server with Cloudflare tunnel integration and Tkinter GUI.', tags: ['Go','Python/Tkinter'], hasLaunch: true },
   comms: { name: 'Comms Platform', desc: 'AI-coordinated node-to-node encrypted communication platform.', tags: ['Python','FastAPI','WebSocket'], hasLaunch: true },
   'converter-gui': { name: 'Bat→Exe Converter', desc: 'Reverse-engineered reimplementation. Converts .bat scripts to standalone .exe with custom C stubs.', tags: ['Python','C'], hasLaunch: true },
@@ -4199,9 +4199,16 @@ let latestSelfModify= null;    // most recent self-modification event
 let brainInitDone   = false;
 
 // ── Anatomical constants ─────────────────────────────────────────────────────
+// Tune cloud density per device with ?brainPoints=32768. Clamp to a bounded,
+// 1,024-point steps so shared URLs cannot request an unbounded allocation.
+const BRAIN_POINT_BUDGET = (() => {
+  const requested = Number(new URLSearchParams(window.location.search).get('brainPoints'));
+  if (!Number.isFinite(requested) || requested <= 0) return 8192;
+  return Math.max(1024, Math.min(65536, Math.round(requested / 1024) * 1024));
+})();
 const BRAIN = {
-  N_HUMAN  : 8192,   // points for human brain
-  N_AI     : 8192,   // points for AI brain
+  N_HUMAN  : BRAIN_POINT_BUDGET, // points for human brain
+  N_AI     : BRAIN_POINT_BUDGET, // points for AI brain
   N_SYNAPSES: 1200,  // synapse arc lines
   N_DUST   : 2000,   // floating particle dust
   SCALE    : 0.62,   // brain radius in world units
@@ -4705,10 +4712,15 @@ function buildBrainCloud(isAI, offsetX) {
   geo.setAttribute('aLobe',  new THREE.Float32BufferAttribute(lobeAttr, 1));
   geo.setAttribute('aLayer', new THREE.Float32BufferAttribute(layerAttr, 1));
 
-  // Base size: slightly larger for gyral crowns (high normals.y)
+  // Seed size variation too: point positions and sizes reproduce exactly at
+  // every density, which makes comparisons and bug reports repeatable.
   const sizeAttr = new Float32Array(count);
+  let sizeSeed = (seed ^ 0x9E3779B9) >>> 0;
   for (let i = 0; i < count; i++) {
-    sizeAttr[i] = 2.5 + Math.random() * 1.8;
+    sizeSeed ^= sizeSeed << 13;
+    sizeSeed ^= sizeSeed >>> 17;
+    sizeSeed ^= sizeSeed << 5;
+    sizeAttr[i] = 2.5 + (sizeSeed >>> 0) / 0xFFFFFFFF * 1.8;
   }
   geo.setAttribute('aSize', new THREE.Float32BufferAttribute(sizeAttr, 1));
 
@@ -5131,8 +5143,10 @@ function updateInterBrainConnections(t) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 function connectNeuralSimWS() {
-  // Connect to neural-sim backend at :8765 if it's running
-  const wsUrl = 'ws://localhost:8765/ws';
+  // Use the current origin so deployed previews and reverse proxies work too.
+  // The HTTP API and WebSocket share the dashboard origin.
+  const wsUrl = new URL('/ws', window.location.href);
+  wsUrl.protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   try {
     neuralSimWs = new WebSocket(wsUrl);
 
@@ -5391,12 +5405,12 @@ function renderSelfModLog() {
 
 // Override logSelfModify to also update the log mesh
 const _origLogSelfModify = logSelfModify;
-function logSelfModify(msg) {
+logSelfModify = function (msg) {
   _origLogSelfModify(msg);
   selfModLog.push({ ...msg, ts: Date.now() });
   if (selfModLog.length > 50) selfModLog.shift();
   renderSelfModLog();
-}
+};
 
 
 // ═══════════════════════════════════════════════════════════════════════════

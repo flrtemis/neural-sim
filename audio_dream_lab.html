@@ -248,8 +248,11 @@
           <button class="button mark" id="markButton" disabled>✦ Mark a felt peak</button>
           <button class="button secondary" id="resetButton" disabled>Reset session</button>
           <button class="button secondary" id="exportButton" type="button" title="Open the session export panel">View / Export JSON</button>
+          <button class="button secondary" id="importButton" type="button" title="Restore a previously exported session">Import JSON</button>
+          <input id="importFile" type="file" accept=".json,application/json" hidden>
         </div>
         <p class="controls-hint">For a useful trace: choose audio, press play, wait for live samples, then open View / Export JSON. The button works even before that and will explain what’s missing.</p>
+        <p class="controls-hint" id="sessionStatus" role="status" aria-live="polite">Session status: ready.</p>
       </section>
 
       <section class="card state-card" aria-labelledby="reading-title">
@@ -299,7 +302,7 @@
       <div class="export-dialog-head">
         <div>
           <h2 id="exportTitle">Session data · JSON</h2>
-          <p>Choose audio → Play → let samples accumulate → View / Export JSON. The audio itself is never included; copy works if preview downloads are blocked.</p>
+          <p>Choose audio → Play → let samples accumulate → View / Export JSON. Audio is never included; import a saved v1/v2 trace with Import JSON. Copy works if downloads are blocked.</p>
         </div>
         <button class="button secondary" id="closeExportButton" type="button">Close</button>
       </div>
@@ -314,10 +317,11 @@
   </div>
 
   <footer class="footer">
-    <span>Audio Dream Lab · local browser prototype · no network requests</span>
+    <span>Audio Dream Lab · local browser prototype · no network requests · <a href="dashboard_3d.html?brainPoints=32768">Open 3D brain cloud (32,768 points each)</a></span>
     <span>Keep it concrete: compare timestamps, not claims of shared subjective experience.</span>
   </footer>
 </div>
+<script src="session_validation.js"></script>
 <script>
 (() => {
   "use strict";
@@ -331,6 +335,9 @@
   const markButton = $("markButton");
   const resetButton = $("resetButton");
   const exportButton = $("exportButton");
+  const importButton = $("importButton");
+  const importFile = $("importFile");
+  const sessionStatus = $("sessionStatus");
   const exportOverlay = $("exportOverlay");
   const exportText = $("exportText");
   const exportStatus = $("exportStatus");
@@ -358,6 +365,7 @@
   let phase = 0;
   let history = [];
   let markers = [];
+  let importedSession = false;
   let particles = [];
   let brainPointsByLobe = null;
   let brainPointCount = 0;
@@ -386,6 +394,7 @@
 
   function setStatus(text) {
     trackStatus.textContent = text;
+    sessionStatus.textContent = text;
   }
 
   function resizeCanvas(canvas, context) {
@@ -873,6 +882,7 @@
     trackRow.style.display = "grid";
     trackName.textContent = file.name;
     trackName.title = file.name;
+    importedSession = false;
     setStatus("Loaded locally · press play to analyze");
     markButton.disabled = false;
     resetButton.disabled = false;
@@ -941,6 +951,7 @@
     try { player.currentTime = 0; } catch (_) { /* no media loaded */ }
     history = [];
     markers = [];
+    importedSession = false;
     previousSpectrum = null;
     activation = 0;
     latest = null;
@@ -963,15 +974,17 @@
     drawTimeline();
   });
 
+  const { SESSION_FORMAT, MAX_IMPORT_BYTES, validateSessionPayload } = window.AudioDreamSession;
+
   function buildSessionJson() {
     const session = {
-      format: "audio-dream-lab-session-v1",
-      fileName: trackName.textContent,
+      format: SESSION_FORMAT,
       exportedAt: new Date().toISOString(),
+      fileName: trackName.textContent || "",
       method: "Browser-derived RMS, band energy, and positive spectral flux mapped to a smoothed heuristic activation. No audio is included.",
       markersAre: "User-entered self-reports; not independently sensed or verified.",
-      samples: history,
-      selfReportedPeaks: markers,
+      samples: history.map((sample) => ({ ...sample })),
+      selfReportedPeaks: markers.map((marker) => ({ ...marker })),
     };
     return JSON.stringify(session, null, 2);
   }
@@ -980,7 +993,9 @@
     exportText.value = buildSessionJson();
     exportOverlay.hidden = false;
     const hasFile = Boolean(fileInput.files && fileInput.files.length);
-    if (!hasFile) {
+    if (importedSession) {
+      exportStatus.textContent = `${history.length} imported samples and ${markers.length} self-reported markers ready. The audio itself is not included.`;
+    } else if (!hasFile) {
       exportStatus.textContent = "No audio selected yet. Choose a track and press play; this JSON is currently an empty session.";
     } else if (!history.length) {
       exportStatus.textContent = "Track loaded, but no feature samples yet. Press play and wait for the timeline to start filling, then export again.";
@@ -990,6 +1005,59 @@
     exportText.focus();
     exportText.select();
   }
+
+  importButton.addEventListener("click", () => importFile.click());
+  importFile.addEventListener("change", async () => {
+    const file = importFile.files && importFile.files[0];
+    if (!file) return;
+    try {
+      if (file.size > MAX_IMPORT_BYTES) throw new Error("Session file is larger than the 4 MiB import limit.");
+      const payload = JSON.parse(await file.text());
+      const session = validateSessionPayload(payload);
+      player.pause();
+      stopLoop("Imported trace · audio not included");
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+      objectUrl = null;
+      player.removeAttribute("src");
+      player.load();
+      fileInput.value = "";
+      trackRow.style.display = "none";
+      trackName.textContent = session.fileName || "Imported session";
+      trackName.title = trackName.textContent;
+      history = session.samples;
+      markers = session.selfReportedPeaks;
+      importedSession = true;
+      latest = history.length ? { ...history[history.length - 1] } : null;
+      activation = latest ? latest.activation : 0;
+      previousSpectrum = null;
+      markButton.disabled = true;
+      resetButton.disabled = false;
+      exportButton.disabled = false;
+      if (latest) {
+        updateReadout(latest);
+      } else {
+        $("stateTag").textContent = "STANDBY";
+        $("stateName").textContent = "No signal yet";
+        $("stateDescription").textContent = "This imported session contains no feature samples.";
+        $("energyValue").textContent = "—";
+        $("fluxValue").textContent = "—";
+        $("lowValue").textContent = "—";
+        $("activationValue").textContent = "—";
+        $("motifTag").textContent = "NO MOTIF";
+        $("motifTitle").textContent = "Listening field";
+        $("motifDescription").textContent = "There are no samples in this imported session.";
+      }
+      updateMarkers();
+      drawTimeline();
+      drawDreamField(latest, performance.now());
+      drawBrainCloud(latest, performance.now());
+      setStatus(`Imported ${history.length} sample${history.length === 1 ? "" : "s"} and ${markers.length} self-reported marker${markers.length === 1 ? "" : "s"} · audio is not included`);
+    } catch (error) {
+      setStatus(`Import failed: ${error && error.message ? error.message : "invalid session file"}`);
+    } finally {
+      importFile.value = "";
+    }
+  });
 
   function closeExportDialog() {
     exportOverlay.hidden = true;
