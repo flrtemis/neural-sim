@@ -1,0 +1,54 @@
+name: Deploy to Hugging Face Space
+
+on:
+  workflow_dispatch:
+    inputs:
+      space_id:
+        description: "Target Hugging Face Space (e.g. username/neural-sim)"
+        required: true
+        type: string
+      private:
+        description: "Create Space as private if it does not yet exist"
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate HF_TOKEN secret
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          if [ -z "$HF_TOKEN" ]; then
+            echo "Error: Add a Hugging Face write token as repository secret HF_TOKEN." >&2
+            exit 1
+          fi
+
+      - name: Create or update Hugging Face Docker Space
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          SPACE_ID: ${{ inputs.space_id }}
+          PRIVATE: ${{ inputs.private }}
+        run: |
+          OWNER="${SPACE_ID%%/*}"
+          NAME="${SPACE_ID#*/}"
+          curl -sS -o /dev/null -X POST "https://huggingface.co/api/repos/create" \
+            -H "Authorization: Bearer ${HF_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d "{\"type\":\"space\",\"name\":\"${NAME}\",\"sdk\":\"docker\",\"private\":${PRIVATE}}" || true
+
+          curl -sS -o /dev/null -X POST "https://huggingface.co/api/repos/create" \
+            -H "Authorization: Bearer ${HF_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d "{\"type\":\"space\",\"name\":\"${NAME}\",\"organization\":\"${OWNER}\",\"sdk\":\"docker\",\"private\":${PRIVATE}}" || true
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git push --force "https://__token__:${HF_TOKEN}@huggingface.co/spaces/${SPACE_ID}" HEAD:refs/heads/main

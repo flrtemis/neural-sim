@@ -1568,9 +1568,11 @@ async def ws_voice_chat(websocket: WebSocket):
 from fastapi import UploadFile, File
 from fastapi.responses import StreamingResponse
 
-# Import our enhanced dataset analyzer
+# Import our dataset analyzer from workspace root (or legacy enhanced/ folder)
 import sys as _sys
-_sys.path.insert(0, str(WORKSPACE / "enhanced"))
+for _candidate in (str(WORKSPACE), str(WORKSPACE / "enhanced")):
+    if _candidate not in _sys.path:
+        _sys.path.insert(0, _candidate)
 try:
     from dataset_analyzer import DatasetAnalyzer
     _HAS_DATASET_ANALYZER = True

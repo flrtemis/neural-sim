@@ -1,0 +1,8 @@
+-r requirements.txt
+# Optional GPU / HuggingFace LLM fine-tuning stack (Qwen3-8B, Llama3, GPT-2, etc.)
+torch>=2.3
+transformers>=4.46
+peft>=0.13
+accelerate>=1.0
+bitsandbytes>=0.44
+scipy>=1.13

@@ -1,3 +1,35 @@
+# Neural-Sim v2.0 — Coupled Bio-Digital Mind Observatory Upgrade
+
+> Below is a verified summary of the v2.0 overhaul on branch `arena/694f85d5-neural-sim`. The original v1 enhancement notes remain preserved underneath.
+
+## Verified Additions & Architectural Upgrades
+
+- **Instant CPU-Ready Pure-NumPy Causal Transformer (`micro_transformer.py`)**: Lossless 256-byte UTF-8 tokenizer, pre-norm RMSNorm, RoPE, causal multi-head self-attention with live per-head ablation mask, LoRA adapters (`A`, `B`) on `Q/K/V/O`, SwiGLU MLP, and untied LM head across `nano` (2L×64D×4H), `micro` (4L×96D×4H), and `mini` (6L×128D×8H) presets.
+  - Exact analytical backward pass verified via float64 central finite-difference gradient checks (including LoRA `A/B` and EMA KL distillation).
+  - Real AdamW with LLRD + SGDR + warmup, two-step SAM (preserving perturbed gradients), prioritized experience replay + PCGrad gradient surgery, EWC diagonal Fisher regularization, EMA teacher online distillation, and compressed `.npz`/JSON checkpoint export/import.
+  - Mechanistic interpretability APIs: full `[L][H][S][S]` attention inspection, live causal head ablation, intermediate-layer **Logit Lens**, filter-normalized 2D **loss landscape** slicing, and per-token top-8 probability microscope.
+  - Exact centered **Linear CKA** (`metrics.py`), SVD effective rank, spectral radius, 16-bin activation histograms, and strict finite JSON sanitization (`allow_nan=False`).
+- **Biophysical 1,090-Neuron Spiking Cortex Overhaul (`bio_model.py`)**:
+  - Removed broken `from enhanced.metrics` import; enforced true 800 excitatory / 200 inhibitory balance across 10 canonical laminar columns (`L1/L2-3/L4/L5/L6`) + 40 thalamic (28 TC + 12 TRN) + 50 cerebellar neurons with **strict Dale's law** preserved under STDP.
+  - Replaced O(N²) un-cleared delay buffer with a per-step overwritten spike ring buffer (1–8 ms delays).
+  - Fixed AMPA/NMDA/GABA conductance signs, shapes, and reversal potentials; added the **Jahr-Stevens Mg²⁺ voltage block** on NMDA.
+  - Added tri-factor dopamine-gated STDP with eligibility traces, Hebbian synaptogenesis, 4 clampable neuromodulators (`DA`, `ACh`, `NE`, `5-HT`), receptor gain controls, 2,048 ms Hann-windowed FFT PSD (~0.49 Hz bins), theta-gamma PAC, Lempel-Ziv complexity (LZC), criticality branching ratio (`σ`), 10-channel EEG, 10×10 LFP column synchrony, and L5 apical-vs-basal predictive coding across all 10 columns.
+  - Added interactive TMS/optogenetic stimulation, virtual TTX lesions & restore, 7 neuropharmacology presets, and automated NREM sleep-wake consolidation cycles.
+- **Bidirectional Neuro-Bridge (`neuro_bridge.py`)**: Real-time closed-loop coupling (`coupled`, `ai_to_bio`, `bio_to_ai`, `uncoupled`) mapping AI loss/entropy/gradients/layer energies into Bio neuromodulators and lobe currents, and mapping Bio dopamine/criticality/arousal/sleep state back into bounded LR/noise/SAM/EWC training multipliers, with coherence, representational alignment, and lag-1 transfer correlation telemetry.
+- **Self-Modification Engine Fixes (`self_modify.py`)**: Removed hard `torch`/`scipy` import dependencies (exact `math.erf` Expected Improvement), added autonomous hybrid/bayesian/evolutionary/planner modes alongside LLM tool-calling, fixed delayed confidence outcome tracking, fixed evolutionary fitness (`-loss * (1 + forgetting)`), prevented duplicate plateau recording, added manual & automatic rollback with safe JSON serialization (`None` instead of `-inf`).
+- **PyTorch / GPU Stack Bug Fixes (`trainer.py`, `hooks.py`, `metrics.py`, `dashboard_server.py`, `dataset_analyzer.py`)**:
+  - Kept student logits attached during EMA distillation; preserved SAM-perturbed gradients across replay/PCGrad; restored exact saved Gaussian noise in `_estimate_sam_sharpness`; skipped `copy.deepcopy` on 4-bit/8-bit quantized models; added `_model_device()` fallback; included `dropout`/`beta1`/`beta2` in `get_state()`.
+  - Guarded `np.corrcoef` against zero-variance channels, throttled per-layer SVD, and added `GPT2Block`/`TransformerBlock` discovery in `hooks.py`.
+  - Fixed `DatasetAnalyzer` import path in `dashboard_server.py` and added optional `delay_scale`/`max_frames` to `DatasetAnalyzer.analyze()`.
+- **Unified Server, CLI & Modular Observatory UI (`server.py`, `launch.py`, `config.yaml`, `static/`, `corpora.py`)**:
+  - 6-tab observatory served at `/` with vendored Three.js 0.170.0 + OrbitControls (plus Canvas2D fallback), AI Brain ↔ 3D Transformer Lattice GLSL morph, live MRI cross-section slice, TMS shockwaves, click-to-stimulate raycasting, 70+ searchable live metrics, Transformer interpretability lab, Bio Cortex & pharmacology lab, Self-Modify Pareto/population rack, Cognitive Dataset Analyzer with 1-click train, Experiment Recorder & Comparator, and optional Web Audio EEG sonification.
+  - Preserved `/3d` (`dashboard_3d.html`) and `/audio-dream-lab` (`audio_dream_lab.html` + `session_validation.js`).
+  - Polite ambient idle bio loop pauses when zero WebSocket clients are connected.
+- **Hugging Face Space & Docker Packaging**: Added `Dockerfile` (port `7860`, non-root user, healthcheck), `requirements.txt`, `requirements-gpu.txt`, `.gitignore`, `.dockerignore`, HF Space YAML frontmatter in `README.md`, `scripts/deploy_hf_space.sh`, and `.github/workflows/deploy-hf-space.yml`.
+- **Automated Verification (`tests/test_neural_sim.py`)**: Added 10 pytest integration & mathematical verification tests covering biophysics, finite-difference gradients, convergence, interpretability, checkpoints, CKA, bridge coupling, self-modification, and FastAPI REST + WebSocket endpoints (alongside the existing 7 Node `session_validation.test.cjs` tests).
+
+---
+
 ╔══════════════════════════════════════════════════════════════════════════════════╗
 ║            NEURAL-SIM ENHANCEMENT LOG — COMPLETE EXPANSION RECORD              ║
 ║                    All improvements across every file                           ║

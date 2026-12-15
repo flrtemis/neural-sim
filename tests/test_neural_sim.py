@@ -1,0 +1,360 @@
+"""Comprehensive test suite for Neural-Sim v2."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+import yaml
+from fastapi.testclient import TestClient
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from bio_model import IzhikevichNetwork
+from corpora import CORPORA, SAMPLE_DATASETS
+from metrics import bio_to_dict, linear_cka, sanitize_json
+from micro_transformer import (
+    ByteTokenizer,
+    MicroTransformerLM,
+    NumpyTrainer,
+    TransformerConfig,
+    _softmax,
+)
+from neuro_bridge import NeuroBridge
+from self_modify import SelfModificationEngine
+
+
+# ---------------------------------------------------------------------------
+# Bio Cortex tests
+# ---------------------------------------------------------------------------
+
+def test_bio_dales_law_and_stability():
+    net = IzhikevichNetwork({"bio": {"seed": 11}})
+    for _ in range(300):
+        net.simulate_step(compute_full_metrics=False)
+    m = net.simulate_step(compute_full_metrics=True)
+    assert m is not None
+    assert 0.5 < m.mean_firing_rate < 120.0
+    assert (net.W_cortical[net.exc_mask_cortical] >= 0.0).all()
+    assert (net.W_cortical[net.inh_mask_cortical] <= 0.0).all()
+    assert sum(m.oscillation_bands.values()) == pytest.approx(1.0, abs=1e-2)
+    assert all(v > 0.0 for v in m.oscillation_bands.values())
+    assert 0.0 <= m.theta_gamma_pac <= 1.0
+    assert 0.0 <= m.lzc_complexity <= 1.5
+    json.dumps(bio_to_dict(m), allow_nan=False)
+
+
+def test_bio_tms_stimulation_and_lesion():
+    net = IzhikevichNetwork({"bio": {"seed": 3}})
+    net.warmup(60)
+    # Lesion occipital -> spikes inside occipital drop to zero
+    net.set_lesion("occipital", True)
+    occ_mask = net._lobe_masks["occipital"]
+    for _ in range(15):
+        net.simulate_step(compute_full_metrics=False)
+        assert not net.spikes[occ_mask].any()
+    net.set_lesion("occipital", False)
+
+    # Strong frontal TMS stimulus elevates frontal rate over baseline
+    base_fr = float(net.firing_rates[net._lobe_masks["frontal"]].mean())
+    net.stimulate("frontal", amplitude=42.0, duration_steps=30)
+    for _ in range(30):
+        net.simulate_step(compute_full_metrics=False)
+    stim_fr = float(net.firing_rates[net._lobe_masks["frontal"]].mean())
+    assert stim_fr > base_fr * 1.4
+
+
+def test_bio_gaba_inhibition_and_presets():
+    net_base = IzhikevichNetwork({"bio": {"seed": 5}})
+    net_block = IzhikevichNetwork({"bio": {"seed": 5}})
+    net_block.apply_preset("gaba_block")
+    for _ in range(120):
+        net_base.simulate_step(compute_full_metrics=False)
+        net_block.simulate_step(compute_full_metrics=False)
+    r_base = float(net_base.firing_rates[:1000].mean())
+    r_block = float(net_block.firing_rates[:1000].mean())
+    assert r_block > r_base
+
+    net_base.trigger_sleep_cycle(duration_steps=12)
+    assert net_base.get_state()["preset_name"] == "nrem_sleep"
+    for _ in range(12):
+        net_base.simulate_step(compute_full_metrics=False)
+    assert net_base.get_state()["preset_name"] == "awake"
+
+
+# ---------------------------------------------------------------------------
+# MicroTransformerLM & NumpyTrainer tests
+# ---------------------------------------------------------------------------
+
+def test_transformer_finite_difference_gradients():
+    cfg = TransformerConfig(name="fd", n_layers=2, d_model=12, n_heads=2, d_ff=20, lora_rank=3, dtype="float64")
+    model = MicroTransformerLM(cfg, seed=19)
+    rng = np.random.RandomState(123)
+    for k in model.params:
+        if "lora_B" in k:
+            model.params[k] = rng.randn(*model.params[k].shape) * 0.15
+
+    x = np.array([[65, 66, 67, 68], [97, 98, 99, 100]], dtype=np.int64)
+    y = np.array([[66, 67, 68, 69], [98, 99, 100, 101]], dtype=np.int64)
+    teacher = rng.randn(2, 4, 256) * 0.4
+    alpha = 0.25
+
+    model.loss_and_grad(x, y, teacher_logits=teacher, distill_alpha=alpha)
+    analytic = {k: v.copy() for k, v in model.grads.items()}
+
+    def eval_loss() -> float:
+        logits = model.forward(x)
+        p = _softmax(logits, axis=-1)
+        bi, ti = np.arange(2)[:, None], np.arange(4)[None, :]
+        ce = float(-np.log(np.clip(p[bi, ti, y], 1e-12, 1.0)).mean())
+        ps = _softmax(logits / 2.0, axis=-1)
+        pt = _softmax(teacher / 2.0, axis=-1)
+        kl = float(np.sum(pt * (np.log(np.clip(pt, 1e-12, 1.0)) - np.log(np.clip(ps, 1e-12, 1.0)))) / 8.0 * 4.0)
+        return ce + alpha * kl
+
+    eps = 1e-6
+    checked_keys = [
+        "embed_tokens.weight",
+        "layers.0.norm1.weight",
+        "layers.0.attn.q_proj.weight",
+        "layers.0.attn.k_proj.weight",
+        "layers.0.attn.v_proj.weight",
+        "layers.0.attn.o_proj.weight",
+        "layers.0.attn.q_proj.lora_A",
+        "layers.0.attn.q_proj.lora_B",
+        "layers.0.mlp.w_gate",
+        "layers.0.mlp.w_up",
+        "layers.1.mlp.w_down",
+        "norm_f.weight",
+        "lm_head.weight",
+    ]
+    for k in checked_keys:
+        arr = model.params[k]
+        idx = tuple(rng.randint(0, s) for s in arr.shape)
+        if k == "embed_tokens.weight":
+            idx = (65, 2)
+        if k == "lm_head.weight":
+            idx = (3, 66)
+        orig = arr[idx]
+        arr[idx] = orig + eps
+        lp = eval_loss()
+        arr[idx] = orig - eps
+        lm = eval_loss()
+        arr[idx] = orig
+        num = (lp - lm) / (2 * eps)
+        an = analytic[k][idx]
+        assert abs(num - an) < 1e-7 or abs(num - an) / (abs(num) + abs(an)) < 1e-4, f"{k}{idx}: {num} vs {an}"
+
+
+def test_trainer_convergence_interpretability_and_checkpoint():
+    cfg = yaml.safe_load((ROOT / "config.yaml").read_text())
+    tr = NumpyTrainer(cfg, preset="nano")
+    chunks = tr._chunk_text(CORPORA["pattern_grammar"]["text"])
+    losses = []
+    last = {}
+    for i in range(45):
+        batch = [chunks[(i * 2) % len(chunks)], chunks[(i * 2 + 1) % len(chunks)]]
+        last = tr.train_step_chunks(batch)
+        losses.append(last["loss"])
+
+    assert losses[-1] < losses[0] - 1.0
+    json.dumps(last, allow_nan=False)
+    assert len(last["cka_matrix"]) == 2
+    assert len(last["activation_histograms"]) == 2
+
+    # EWC anchor
+    ewc = tr.snapshot_ewc(CORPORA["task_a_continual"]["text"], n_samples=2)
+    assert ewc["status"] == "ok" and ewc["fisher_params"] > 0
+
+    # Generation & token microscope
+    gen = tr.model.generate(tr.tokenizer, "alpha -> ", max_tokens=12, temperature=0.5, seed=1)
+    assert len(gen["tokens"]) == 12
+    assert len(gen["tokens"][0]["top_k"]) == 8
+
+    # Inspect + head ablation changes loss/logits
+    insp_before = tr.model.inspect(tr.tokenizer, "alpha -> beta", max_tokens=16)
+    tr.set_ablation(0, 0, True)
+    tr.set_ablation(0, 1, True)
+    insp_after = tr.model.inspect(tr.tokenizer, "alpha -> beta", max_tokens=16)
+    assert insp_before["loss"] != insp_after["loss"]
+    tr.clear_ablations()
+
+    # Loss landscape
+    x, y = chunks[0][None, :-1], chunks[0][None, 1:]
+    land = tr.model.compute_loss_landscape(x, y, grid_size=5, radius=0.2)
+    assert land["grid_size"] == 5 and len(land["z"]) == 5
+
+    # Checkpoint round-trip
+    ckpt = tr.model.export_checkpoint_b64()
+    logits_ref = tr.model.forward(x)
+    tr.reset("nano")
+    tr.model.load_checkpoint_b64(ckpt)
+    np.testing.assert_allclose(tr.model.forward(x), logits_ref, atol=1e-5)
+
+
+def test_linear_cka_invariants():
+    rng = np.random.RandomState(0)
+    x = rng.randn(20, 8)
+    assert linear_cka(x, x) == pytest.approx(1.0, abs=1e-5)
+    assert linear_cka(x, x * 5.0 + 12.0) == pytest.approx(1.0, abs=1e-5)
+
+
+# ---------------------------------------------------------------------------
+# Bridge & Self-Modification tests
+# ---------------------------------------------------------------------------
+
+def test_neuro_bridge_modes():
+    br = NeuroBridge({"bridge": {"mode": "coupled", "strength": 0.8}})
+    mod, lobe = br.compute_ai_to_bio({"loss": 3.0, "mean_attention_entropy": 1.2, "raw_grad_norm": 1.5, "layer_activation_norms": [1.0, 2.0, 3.0]})
+    assert any(abs(v) > 0 for v in mod.values()) and "frontal" in lobe
+    gains = br.compute_bio_to_ai({"dopamine": 0.9, "acetylcholine": 0.7, "norepinephrine": 0.2, "criticality_sigma": 1.0, "brain_state": "active"})
+    assert gains["lr_mult"] > 1.0
+
+    br.configure(mode="uncoupled")
+    mod0, lobe0 = br.compute_ai_to_bio({"loss": 1.0, "layer_activation_norms": [1.0]})
+    assert all(v == 0.0 for v in mod0.values()) and lobe0 == {}
+    g0 = br.compute_bio_to_ai({"dopamine": 1.0})
+    assert all(v == 1.0 for v in g0.values())
+
+
+def test_self_modify_confidence_pareto_rollback_and_json():
+    cfg = yaml.safe_load((ROOT / "config.yaml").read_text())
+    tr = NumpyTrainer(cfg, preset="nano")
+    sm = SelfModificationEngine(tr.model, tr.tokenizer, tr, cfg)
+
+    # Multiple evaluations produce valid strictly-finite JSON & grow GP/Pareto
+    for step, loss in [(10, 4.5), (35, 3.6), (60, 2.9), (85, 2.5)]:
+        tr.state.step = step
+        tr.state.total_loss = loss
+        asyncio.run(sm.evaluate({"step": step, "loss": loss, "forgetting_score": 0.05, "clip_rate": 0.6 if step == 10 else 0.0}))
+
+    opt = sm.get_optimization_state()
+    json.dumps(opt, allow_nan=False)
+    assert opt["gp_observations"] == 4
+    assert opt["gp_fitted"] is True
+    assert len(opt["pareto_front"]) >= 1
+    assert len(sm.history) >= 1
+
+    # Delayed confidence scoring recorded at least one winning outcome
+    assert any(len(v) > 0 for v in sm._confidence_history.values())
+
+    # Auto-rollback triggers on sharp loss spike
+    sm._save_rollback_state(2.0)
+    orig_lr = tr._base_lr
+    tr.update_param("learning_rate", 0.015)
+    rb = None
+    for l in (3.2, 3.5, 3.8, 4.0):
+        res = sm.observe_loss(l)
+        if res is not None:
+            rb = res
+            break
+    assert rb is not None and rb.rolled_back is True
+    assert tr._base_lr == pytest.approx(orig_lr, rel=1e-4)
+
+    # Fitness penalizes higher forgetting
+    sm.reset()
+    sm._evolve_population(tr.get_state(), loss=2.0, forgetting=0.0)
+    sm._evolve_population(tr.get_state(), loss=2.0, forgetting=0.8)
+    assert sm._population_fitness[0] > sm._population_fitness[1]
+
+
+# ---------------------------------------------------------------------------
+# FastAPI REST & WebSocket integration tests
+# ---------------------------------------------------------------------------
+
+def test_server_endpoints_and_websocket():
+    import server
+
+    server._initialized = False
+    with TestClient(server.app) as client:
+        assert client.get("/").status_code == 200
+        assert "NEURAL-SIM" in client.get("/").text
+        assert client.get("/3d").status_code == 200
+        assert client.get("/audio-dream-lab").status_code == 200
+        assert client.get("/session_validation.js").status_code == 200
+
+        h = client.get("/api/health").json()
+        assert h["status"] == "ok" and h["backend"] == "numpy-transformer"
+
+        st = client.get("/api/status").json()
+        assert st["bio"]["n_neurons"] == 1090
+
+        corp = client.get("/api/corpora").json()
+        assert len(corp["corpora"]) >= 6
+
+        # Switch to fast nano preset for API tests
+        assert client.post("/api/model/preset", json={"preset": "nano"}).status_code == 200
+        assert client.post("/api/model/lora-mode", json={"lora_only": True}).json()["state"]["lora_only"] is True
+        assert client.post("/api/model/lora-mode", json={"lora_only": False}).status_code == 200
+
+        # Param update
+        assert client.post("/api/param", json={"name": "sam_rho", "value": 0.05}).status_code == 200
+
+        # Bio controls
+        assert client.post("/api/bio/stimulate", json={"target": "frontal", "amplitude": 20, "duration_steps": 10}).status_code == 200
+        assert client.post("/api/bio/lesion", json={"lobe": "temporal", "lesioned": True}).json()["lesioned_lobes"] == ["temporal"]
+        assert client.post("/api/bio/lesion", json={"lobe": "all", "lesioned": False}).json()["lesioned_lobes"] == []
+        assert client.post("/api/bio/preset", json={"preset": "gamma_flow"}).status_code == 200
+        assert client.post("/api/bio/pharmacology", json={"modulator": "dopamine", "value": 0.8, "locked": True}).status_code == 200
+        assert client.post("/api/bio/receptors", json={"gaba": 1.1}).status_code == 200
+        assert len(client.get("/api/bio/positions").json()["positions"]) == 1090
+
+        # Bridge
+        assert client.post("/api/bridge", json={"mode": "coupled", "strength": 0.75}).json()["strength"] == 0.75
+
+        # Inspect, ablate, chat, landscape
+        insp = client.post("/api/inspect", json={"text": "hello world", "max_tokens": 12}).json()
+        assert insp["n_layers"] == 2 and len(insp["logit_lens"]) == 2
+        assert client.post("/api/ablate", json={"layer": 0, "head": 0, "ablated": True}).status_code == 200
+        assert client.post("/api/ablate/clear").status_code == 200
+
+        chat = client.post("/api/chat", json={"prompt": "hi ", "max_tokens": 8}).json()
+        assert len(chat["tokens"]) == 8
+
+        land = client.post("/api/landscape", json={"grid_size": 5, "radius": 0.2}).json()
+        assert land["grid_size"] == 5
+
+        # Checkpoint round-trip
+        ckpt = client.get("/api/checkpoint/export").json()
+        assert client.post("/api/checkpoint/import", json=ckpt).status_code == 200
+
+        # Self-modify
+        assert client.post("/api/self_modify").status_code == 200
+        assert client.post("/api/self_modify/config", json={"strategy": "hybrid", "eval_every": 20}).status_code == 200
+        assert client.get("/api/self_modify/state").status_code == 200
+
+        # Dataset analyzer (instant REST via delay_scale=0)
+        csv_bytes = SAMPLE_DATASETS["eeg_sleep_study.csv"]["content"].encode("utf-8")
+        ds = client.post("/api/analyze-dataset?max_frames=30", files={"file": ("eeg.csv", csv_bytes, "text/csv")}).json()
+        assert ds["status"] == "ok" and ds["frame_count"] == 30
+
+        # Experiments CRUD
+        exp = client.post("/api/experiments", json={"name": "test-run", "series": {"loss": [4.0, 2.5]}}).json()["experiment"]
+        assert any(e["id"] == exp["id"] for e in client.get("/api/experiments").json()["experiments"])
+        assert client.delete(f"/api/experiments/{exp['id']}").status_code == 200
+
+        # WebSocket hello + ping
+        with client.websocket_connect("/ws") as ws:
+            hello = json.loads(ws.receive_text())
+            assert hello["type"] == "hello"
+            assert hello["bio_state"]["n_neurons"] == 1090
+            ws.send_text(json.dumps({"type": "ping"}))
+            for _ in range(5):
+                reply = json.loads(ws.receive_text())
+                if reply["type"] == "pong":
+                    break
+            else:
+                pytest.fail("Did not receive pong on WebSocket")
+
+
+def test_sanitize_json_handles_nan_and_inf():
+    raw = {"a": float("nan"), "b": float("inf"), "c": float("-inf"), "d": [np.float32(1.5), np.int64(7)]}
+    clean = sanitize_json(raw)
+    dumped = json.dumps(clean, allow_nan=False)
+    assert json.loads(dumped) == {"a": 0.0, "b": 0.0, "c": 0.0, "d": [1.5, 7]}

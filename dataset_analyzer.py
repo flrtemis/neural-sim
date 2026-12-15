@@ -1481,6 +1481,8 @@ class DatasetAnalyzer:
         content: bytes,
         filename: str,
         ws_send: Callable[[str], Coroutine],
+        delay_scale: float = 1.0,
+        max_frames: Optional[int] = None,
     ) -> None:
         """
         Parse the file, then stream cognitive signal frames to ws_send.
@@ -1501,6 +1503,8 @@ class DatasetAnalyzer:
 
         # 2. Determine frame count
         total_frames = _compute_frame_count(ds)
+        if max_frames is not None and max_frames > 0:
+            total_frames = min(total_frames, int(max_frames))
 
         # 3. Create frame generator
         gen = FrameGenerator(ds, total_frames)
@@ -1509,8 +1513,9 @@ class DatasetAnalyzer:
         for frame_idx in range(total_frames):
             frame_data = gen.generate_frame(frame_idx)
             await ws_send(json.dumps(frame_data))
-            delay = _frame_delay(frame_idx, total_frames)
-            await asyncio.sleep(delay)
+            if delay_scale > 0.0:
+                delay = _frame_delay(frame_idx, total_frames) * delay_scale
+                await asyncio.sleep(delay)
 
         # 5. Send final summary frame
         summary_frame = gen.generate_summary_frame()

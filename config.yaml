@@ -1,0 +1,87 @@
+# Neural-Sim v2 — Coupled Bio-Digital Mind Observatory Configuration
+
+server:
+  host: "0.0.0.0"
+  port: 7860
+  ambient_bio_hz: 8.0        # Idle biological tick rate while >= 1 WebSocket client is connected
+  max_upload_bytes: 10485760 # 10 MiB limit for dataset uploads
+
+runtime:
+  # "auto" selects the real pure-NumPy causal Transformer engine on CPU or when
+  # torch/model weights are not provided, and uses the PyTorch HuggingFace stack
+  # when --model is passed with torch installed.
+  backend: "auto"
+  default_preset: "micro"    # nano (110K) | micro (480K) | mini (1.2M)
+
+model:
+  path: ""                   # Optional local HuggingFace model directory or hub ID (GPU/torch mode)
+  alt_path: ""
+  quantization: "nf4"
+  compute_dtype: "bfloat16"
+  lora_rank: 8
+  lora_alpha: 16
+  lora_dropout: 0.05
+  target_modules:
+    - "q_proj"
+    - "k_proj"
+    - "v_proj"
+    - "o_proj"
+
+training:
+  learning_rate: 0.006
+  weight_decay: 0.01
+  optimizer_betas: [0.9, 0.99]
+  gradient_clip_norm: 1.0
+  warmup_steps: 12
+  max_steps: 250
+  max_seq_length: 48
+  batch_size: 2
+  dropout: 0.0
+  ewc_lambda: 0.25
+  sam_rho: 0.04
+  distill_alpha: 0.08
+  replay_ratio: 0.25
+  llrd_factor: 0.92
+  grad_noise_sigma: 0.002
+  meta_lr: 0.0005
+  pruning_threshold: 0.05
+  lora_only: false
+  step_delay_ms: 15          # Yield slightly so browsers smoothly animate live metrics
+
+bio:
+  dt: 0.5                    # Izhikevich integration substep (ms); 2 substeps = 1.0 ms per step
+  stdp_tau_plus: 20.0
+  stdp_tau_minus: 20.0
+  stdp_a_plus: 0.004
+  stdp_a_minus: 0.0042
+  target_firing_rate: 8.0    # Target cortical firing rate in Hz
+  homeostatic_tau: 200.0
+  pruning_threshold: 0.008
+  pruning_start_step: 80
+  synaptogenesis_rate: 4     # Max new weak Hebbian synapses sprouted per structural step
+  psd_window_ms: 2048        # ~0.49 Hz frequency resolution (resolves true Delta/Theta/Alpha/Beta/Gamma)
+  seed: 42
+
+bridge:
+  mode: "coupled"            # coupled | ai_to_bio | bio_to_ai | uncoupled
+  strength: 0.65             # 0.0 to 1.0 coupling intensity
+
+self_modify:
+  enabled: true
+  strategy: "hybrid"         # hybrid | bayesian | evolutionary | planner | llm
+  evaluate_every_n_steps: 25
+  confidence_threshold: 0.45
+  rollback_threshold: 1.25
+  parameter_bounds:
+    learning_rate: [0.0001, 0.02]
+    dropout: [0.0, 0.4]
+    temperature: [0.1, 2.0]
+    gradient_clip_norm: [0.2, 5.0]
+    ewc_lambda: [0.0, 10.0]
+    weight_decay: [0.0, 0.15]
+    beta1: [0.5, 0.99]
+    beta2: [0.85, 0.9999]
+    sam_rho: [0.0, 0.25]
+    distill_alpha: [0.0, 0.8]
+    replay_ratio: [0.0, 0.85]
+    llrd_factor: [0.6, 1.0]

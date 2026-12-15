@@ -1,33 +1,39 @@
 """
-enhanced/self_modify.py — Adaptive Self-Modification Engine with Bayesian optimization,
-multi-objective Pareto front, evolutionary population, and rollback.
+self_modify.py — Adaptive Self-Modification Engine with Bayesian optimization
+(RBF Gaussian Process + exact math.erf Expected Improvement), multi-objective
+Pareto front (loss, forgetting, efficiency), evolutionary hyperparameter
+population, 3-step diagnostic planning, delayed confidence scoring, parameter
+interdependence rules, and automatic rollback.
 
-Extensions over base self_modify.py:
-- Multi-objective optimization: Pareto front of (loss, forgetting, efficiency)
-- Bayesian optimization: Gaussian Process surrogate + Expected Improvement
-- Architecture mutation: LoRA rank change events
-- Hyperparameter evolution: population of 8 configs, fitness-based breeding
-- Detailed diagnostic prompts with spectral analysis
-- Automatic curriculum detection (plateau → difficulty adjustment)
-- Parameter interdependence rules (LR↑ → grad_clip↑)
-- Modification confidence scoring (history-based; only apply if > 0.7)
-- Rollback: if loss spikes > 20% within 10 steps, auto-rollback
-- Multi-step planning: 3-step plan with evaluation between steps
-- 12 modifiable parameters
-- get_optimization_state() returning pareto_front, gp_mean, gp_std, population_fitness
+Works seamlessly in two modes:
+  1. Autonomous Meta-Optimizer (zero torch/scipy dependency; ideal for live
+     CPU/NumPy Transformer training and Hugging Face Spaces): combines GP-EI,
+     evolutionary population search, and diagnostic rule planning.
+  2. LLM Tool-Call Mode: when given a PyTorch HuggingFace causal LM & tokenizer,
+     prompts the model to inspect its own diagnostics and emit `self_modify`.
 """
+
+from __future__ import annotations
 
 import asyncio
 import copy
-import math
-import time
 import json
+import math
 import re
-from dataclasses import dataclass, field
-from typing import Optional, List, Dict, Tuple
+import time
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional, Tuple
 
-import torch
 import numpy as np
+
+from metrics import safe_float
+
+try:
+    import torch
+    _HAS_TORCH = True
+except ModuleNotFoundError:
+    torch = None  # type: ignore[assignment]
+    _HAS_TORCH = False
 
 
 # ---------------------------------------------------------------------------
@@ -36,30 +42,28 @@ import numpy as np
 
 @dataclass
 class Modification:
-    """A single parameter modification."""
+    """A single recorded hyperparameter modification."""
     parameter: str
     old_value: float
     new_value: float
     reason: str
     timestamp: float
     step: int
-    confidence: float = 0.0
+    confidence: float = 0.5
     expected_improvement: float = 0.0
+    source: str = "hybrid"
+    rolled_back: bool = False
 
 
 @dataclass
 class ParetoPoint:
-    """A point on the Pareto front of (loss, forgetting, efficiency)."""
+    """A non-dominated point on the (loss ↓, forgetting ↓, efficiency ↑) front."""
     loss: float
     forgetting: float
     efficiency: float
     parameters: dict
     step: int
 
-
-# ---------------------------------------------------------------------------
-# Tool definition (expanded to 12 parameters)
-# ---------------------------------------------------------------------------
 
 SELF_MODIFY_TOOL = {
     "name": "self_modify",
@@ -78,16 +82,9 @@ SELF_MODIFY_TOOL = {
                     "beta1", "beta2", "sam_rho", "distill_alpha",
                     "replay_ratio", "llrd_factor",
                 ],
-                "description": "The training parameter to modify",
             },
-            "new_value": {
-                "type": "number",
-                "description": "The new value for the parameter",
-            },
-            "reason": {
-                "type": "string",
-                "description": "Brief explanation of why this change will help",
-            },
+            "new_value": {"type": "number"},
+            "reason": {"type": "string"},
         },
         "required": ["parameter", "new_value", "reason"],
     },
@@ -95,74 +92,80 @@ SELF_MODIFY_TOOL = {
 
 
 # ---------------------------------------------------------------------------
-# Gaussian Process (simple RBF kernel) for Bayesian optimization
+# Exact normal CDF/PDF (dependency-free via math.erf)
+# ---------------------------------------------------------------------------
+
+def _norm_cdf(x: np.ndarray) -> np.ndarray:
+    vec_erf = np.vectorize(math.erf)
+    return 0.5 * (1.0 + vec_erf(x / math.sqrt(2.0)))
+
+
+def _norm_pdf(x: np.ndarray) -> np.ndarray:
+    return np.exp(-0.5 * np.clip(x, -30.0, 30.0) ** 2) / math.sqrt(2.0 * math.pi)
+
+
+# ---------------------------------------------------------------------------
+# SimpleGP — RBF Gaussian Process surrogate with Cholesky/ridge solve
 # ---------------------------------------------------------------------------
 
 class SimpleGP:
-    """Minimal GP with RBF kernel for Expected Improvement computation."""
+    """Minimal RBF-kernel Gaussian Process for Bayesian Expected Improvement."""
 
-    def __init__(self, noise: float = 0.01, length_scale: float = 1.0):
+    def __init__(self, noise: float = 0.02, length_scale: float = 0.55):
         self.noise = noise
         self.length_scale = length_scale
-        self.X: Optional[np.ndarray] = None  # [n_obs, n_params]
-        self.y: Optional[np.ndarray] = None  # [n_obs]
+        self.X: Optional[np.ndarray] = None
+        self.y: Optional[np.ndarray] = None
         self._K_inv: Optional[np.ndarray] = None
         self._alpha: Optional[np.ndarray] = None
 
     def _rbf_kernel(self, X1: np.ndarray, X2: np.ndarray) -> np.ndarray:
-        """Compute RBF (Gaussian) kernel between two sets of points."""
-        # X1: [n, d], X2: [m, d] → [n, m]
-        diff = X1[:, np.newaxis, :] - X2[np.newaxis, :, :]  # [n, m, d]
-        dist_sq = (diff ** 2).sum(axis=-1)  # [n, m]
-        return np.exp(-0.5 * dist_sq / (self.length_scale ** 2))
+        diff = X1[:, np.newaxis, :] - X2[np.newaxis, :, :]
+        dist_sq = np.sum(diff * diff, axis=-1)
+        return np.exp(-0.5 * dist_sq / max(self.length_scale ** 2, 1e-6))
 
-    def fit(self, X: np.ndarray, y: np.ndarray):
-        """Fit GP to observations."""
-        self.X = X.copy()
-        self.y = y.copy()
-        K = self._rbf_kernel(X, X)
-        K += self.noise * np.eye(len(X))
+    def fit(self, X: np.ndarray, y: np.ndarray) -> None:
+        self.X = np.asarray(X, dtype=np.float64).copy()
+        self.y = np.asarray(y, dtype=np.float64).copy()
+        n = len(self.X)
+        K = self._rbf_kernel(self.X, self.X) + (self.noise + 1e-6) * np.eye(n)
         try:
-            self._K_inv = np.linalg.inv(K)
-            self._alpha = self._K_inv @ y
+            L = np.linalg.cholesky(K)
+            L_inv = np.linalg.inv(L)
+            self._K_inv = L_inv.T @ L_inv
+            self._alpha = self._K_inv @ self.y
         except np.linalg.LinAlgError:
-            self._K_inv = np.eye(len(X))
-            self._alpha = y
+            self._K_inv = np.linalg.pinv(K)
+            self._alpha = self._K_inv @ self.y
 
     def predict(self, X_star: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-        """Return (mean, std) predictions at X_star."""
-        if self.X is None or len(self.X) == 0:
-            return np.zeros(len(X_star)), np.ones(len(X_star))
-        K_star = self._rbf_kernel(X_star, self.X)  # [n_star, n_obs]
-        K_star_star = self._rbf_kernel(X_star, X_star)  # [n_star, n_star]
-
-        mean = K_star @ self._alpha
-        var = np.diag(K_star_star) - np.sum(K_star @ self._K_inv * K_star, axis=1)
-        std = np.sqrt(np.clip(var, 0, None))
+        Xs = np.asarray(X_star, dtype=np.float64)
+        if self.X is None or len(self.X) == 0 or self._K_inv is None or self._alpha is None:
+            return np.zeros(len(Xs)), np.ones(len(Xs))
+        K_s = self._rbf_kernel(Xs, self.X)
+        mean = K_s @ self._alpha
+        var = 1.0 - np.sum((K_s @ self._K_inv) * K_s, axis=1)
+        std = np.sqrt(np.clip(var, 1e-10, None))
         return mean, std
 
     def expected_improvement(self, X_star: np.ndarray, y_best: float, xi: float = 0.01) -> np.ndarray:
-        """Compute Expected Improvement at X_star (lower is better → minimize)."""
         mean, std = self.predict(X_star)
         improvement = y_best - mean - xi
-        Z = improvement / (std + 1e-10)
-        # Standard normal CDF and PDF
-        from scipy.special import ndtr
-        ei = improvement * ndtr(Z) + std * np.exp(-0.5 * Z ** 2) / math.sqrt(2 * math.pi)
-        ei[std < 1e-10] = 0.0
-        return ei
+        z = improvement / np.maximum(std, 1e-10)
+        ei = improvement * _norm_cdf(z) + std * _norm_pdf(z)
+        ei[std < 1e-9] = 0.0
+        return np.maximum(0.0, ei)
 
 
 # ---------------------------------------------------------------------------
-# SelfModificationEngine — enhanced
+# SelfModificationEngine
 # ---------------------------------------------------------------------------
+
+VALID_STRATEGIES = ("hybrid", "bayesian", "evolutionary", "planner", "llm")
+
 
 class SelfModificationEngine:
-    """Allows the LLM to inspect and modify its own training parameters.
-
-    Enhanced with Bayesian optimization, multi-objective Pareto tracking,
-    evolutionary population, rollback, and multi-step planning.
-    """
+    """Autonomous & LLM-assisted adaptive hyperparameter self-modification engine."""
 
     PARAM_NAMES = [
         "learning_rate", "dropout", "temperature",
@@ -171,820 +174,709 @@ class SelfModificationEngine:
         "replay_ratio", "llrd_factor",
     ]
 
-    # Parameter interdependence rules: increasing one → adjust another
     INTERDEPENDENCE = {
-        "learning_rate": [("gradient_clip_norm", 1.5)],   # increase LR → increase grad clip
-        "dropout":        [("ewc_lambda", 0.9)],           # more dropout → less EWC needed
-        "sam_rho":        [("learning_rate", 1.1)],        # more SAM → slight LR boost
+        "learning_rate": [("gradient_clip_norm", 1.25)],
+        "dropout":       [("ewc_lambda", 0.90)],
+        "sam_rho":       [("learning_rate", 1.08)],
+        "distill_alpha": [("learning_rate", 0.94)],
     }
 
-    def __init__(self, model, tokenizer, trainer, config: dict, hook_manager=None):
+    DEFAULT_BOUNDS: Dict[str, List[float]] = {
+        "learning_rate": [1e-4, 2e-2],
+        "dropout": [0.0, 0.4],
+        "temperature": [0.1, 2.0],
+        "gradient_clip_norm": [0.2, 5.0],
+        "ewc_lambda": [0.0, 10.0],
+        "weight_decay": [0.0, 0.15],
+        "beta1": [0.5, 0.99],
+        "beta2": [0.85, 0.9999],
+        "sam_rho": [0.0, 0.25],
+        "distill_alpha": [0.0, 0.8],
+        "replay_ratio": [0.0, 0.85],
+        "llrd_factor": [0.6, 1.0],
+    }
+
+    def __init__(self, model, tokenizer, trainer, config: Optional[dict] = None, hook_manager=None):
         self.model = model
         self.tokenizer = tokenizer
         self.trainer = trainer
-        self.config = config
-        self.sm_cfg = config.get("self_modify", {})
+        self.config = config or {}
+        self.sm_cfg = self.config.get("self_modify", {})
         self.hooks = hook_manager
 
-        self.enabled = self.sm_cfg.get("enabled", True)
-        self.eval_every = self.sm_cfg.get("evaluate_every_n_steps", 25)
-        self.bounds: Dict[str, Tuple[float, float]] = self.sm_cfg.get("parameter_bounds", {})
+        self.enabled = bool(self.sm_cfg.get("enabled", True))
+        self.eval_every = max(5, int(self.sm_cfg.get("evaluate_every_n_steps", 25)))
+        strat = str(self.sm_cfg.get("strategy", "hybrid")).lower()
+        self.strategy = strat if strat in VALID_STRATEGIES else "hybrid"
+        self._confidence_threshold = float(self.sm_cfg.get("confidence_threshold", 0.45))
+        self._rollback_threshold = float(self.sm_cfg.get("rollback_threshold", 1.25))
 
-        # Add default bounds for extended parameters if not provided
-        default_bounds = {
-            "learning_rate": [1e-6, 1e-3],
-            "dropout": [0.0, 0.5],
-            "temperature": [0.01, 2.0],
-            "gradient_clip_norm": [0.1, 10.0],
-            "ewc_lambda": [0.0, 10.0],
-            "weight_decay": [0.0, 0.1],
-            "beta1": [0.5, 0.999],
-            "beta2": [0.9, 0.9999],
-            "sam_rho": [0.01, 0.5],
-            "distill_alpha": [0.0, 1.0],
-            "replay_ratio": [0.0, 0.9],
-            "llrd_factor": [0.5, 1.0],
+        self.bounds: Dict[str, List[float]] = {
+            k: [float(v[0]), float(v[1])] for k, v in self.DEFAULT_BOUNDS.items()
         }
-        for param, bounds in default_bounds.items():
-            if param not in self.bounds:
-                self.bounds[param] = bounds
+        for param, b in self.sm_cfg.get("parameter_bounds", {}).items():
+            if isinstance(b, (list, tuple)) and len(b) == 2:
+                self.bounds[param] = [float(b[0]), float(b[1])]
 
+        self.reset()
+
+    def reset(self) -> None:
         self.history: List[Modification] = []
         self._last_eval_step = 0
-
-        # ---- Multi-objective Pareto front ----
+        self._eval_count = 0
+        self._rollback_count = 0
         self._pareto_front: List[ParetoPoint] = []
-
-        # ---- Bayesian optimization (GP surrogate) ----
-        self._gp = SimpleGP(noise=0.01, length_scale=0.5)
-        self._gp_observations_X: List[np.ndarray] = []  # normalized param vectors
-        self._gp_observations_y: List[float] = []        # loss values
+        self._gp = SimpleGP(noise=0.02, length_scale=0.55)
+        self._gp_X: List[np.ndarray] = []
+        self._gp_y: List[float] = []
         self._gp_fitted = False
-
-        # ---- Evolutionary population (8 configs) ----
         self._population: List[Dict[str, float]] = self._init_population(8)
-        self._population_fitness: List[float] = [-float("inf")] * 8
+        self._population_fitness: List[Optional[float]] = [None] * 8
+        self._active_genome_idx = 0
         self._pop_gen = 0
-
-        # ---- Confidence history: {param: [(before_loss, after_loss)] } ----
         self._confidence_history: Dict[str, List[Tuple[float, float]]] = {p: [] for p in self.PARAM_NAMES}
-        self._confidence_threshold = 0.7
-
-        # ---- Rollback mechanism ----
-        self._rollback_state: Optional[Dict] = None
+        self._pending_outcome: Optional[Tuple[str, float]] = None
+        self._rollback_state: Optional[Dict[str, float]] = None
         self._rollback_loss_at_change: Optional[float] = None
         self._rollback_loss_window: List[float] = []
-        self._rollback_window_size = 10
-        self._rollback_threshold = 1.20  # 20% spike
+        self._rollback_window_size = 8
+        self._plateau_history: List[float] = []
+        self._curriculum_level = 1
+        self._plan_queue: List[Dict[str, Any]] = []
+        self._rng = np.random.RandomState(77)
 
-        # ---- Curriculum ----
-        self._plateau_detector_history: List[float] = []
-        self._plateau_steps = 20
-        self._plateau_tolerance = 0.01
-        self._curriculum_level = 1  # 1=easy, 2=medium, 3=hard
-
-        # ---- Multi-step plan ----
-        self._plan_queue: List[Dict] = []  # pending plan steps
-        self._plan_eval_step: Optional[int] = None
-        self._plan_baseline_loss: Optional[float] = None
-
-    # -----------------------------------------------------------------------
-    # Population initialization
-    # -----------------------------------------------------------------------
+    def configure(
+        self,
+        enabled: Optional[bool] = None,
+        eval_every: Optional[int] = None,
+        strategy: Optional[str] = None,
+        confidence_threshold: Optional[float] = None,
+        rollback_threshold: Optional[float] = None,
+    ) -> dict:
+        if enabled is not None:
+            self.enabled = bool(enabled)
+        if eval_every is not None:
+            self.eval_every = int(np.clip(eval_every, 5, 1000))
+        if strategy is not None:
+            s = strategy.lower()
+            if s not in VALID_STRATEGIES:
+                raise ValueError(f"Invalid strategy '{strategy}'. Valid: {VALID_STRATEGIES}")
+            self.strategy = s
+        if confidence_threshold is not None:
+            self._confidence_threshold = float(np.clip(confidence_threshold, 0.0, 0.95))
+        if rollback_threshold is not None:
+            self._rollback_threshold = float(np.clip(rollback_threshold, 1.02, 3.0))
+        return self.get_optimization_state()
 
     def _init_population(self, pop_size: int) -> List[Dict[str, float]]:
-        """Initialize a diverse population of parameter configurations."""
-        state = self.trainer.get_state() if hasattr(self, 'trainer') else {}
-        pop = []
+        state = self.trainer.get_state() if self.trainer is not None else {}
         rng = np.random.RandomState(0)
-
+        pop = []
         for i in range(pop_size):
-            config = {}
+            cfg: Dict[str, float] = {}
             for param in self.PARAM_NAMES:
                 lo, hi = self.bounds.get(param, [0.0, 1.0])
+                cur = float(np.clip(safe_float(state.get(param, 0.5 * (lo + hi))), lo, hi))
                 if i == 0:
-                    # First member: current values
-                    config[param] = float(state.get(param, (lo + hi) / 2))
+                    cfg[param] = cur
+                elif param == "learning_rate":
+                    log_lo, log_hi = math.log(max(lo, 1e-8)), math.log(max(hi, 1e-7))
+                    cfg[param] = float(math.exp(rng.uniform(log_lo, log_hi)))
                 else:
-                    # Random in bounds
-                    if param in ("learning_rate",):
-                        # Log-uniform for LR
-                        log_lo = math.log(lo + 1e-12)
-                        log_hi = math.log(hi)
-                        config[param] = float(math.exp(rng.uniform(log_lo, log_hi)))
-                    else:
-                        config[param] = float(rng.uniform(lo, hi))
-            pop.append(config)
+                    # Centered mildly around current defaults for stability
+                    span = hi - lo
+                    cfg[param] = float(np.clip(cur + rng.uniform(-0.35, 0.35) * span, lo, hi))
+            pop.append(cfg)
         return pop
 
-    # -----------------------------------------------------------------------
-    # Evaluation trigger
-    # -----------------------------------------------------------------------
-
     def should_evaluate(self, step: int) -> bool:
-        if not self.enabled:
+        if not self.enabled or step <= 0:
             return False
-        return step - self._last_eval_step >= self.eval_every
+        return (step - self._last_eval_step) >= self.eval_every
 
-    # -----------------------------------------------------------------------
-    # Diagnostic summary (rich version)
-    # -----------------------------------------------------------------------
-
-    def compile_diagnostic_summary(self, ai_metrics: dict, bio_metrics: dict) -> str:
-        """Format current metrics as detailed natural language for the model."""
-        step = ai_metrics.get("step", 0)
-
-        # Spectral analysis: gradient norm distribution
-        gnorms = ai_metrics.get("gradient_norms", [])
-        gn_arr = [float(g) for g in gnorms if g is not None]
-        gn_mean = float(np.mean(gn_arr)) if gn_arr else 0.0
-        gn_std = float(np.std(gn_arr)) if gn_arr else 0.0
-        gn_min = float(np.min(gn_arr)) if gn_arr else 0.0
-        gn_max = float(np.max(gn_arr)) if gn_arr else 0.0
-
-        # Attention pattern description
-        attn_ent = ai_metrics.get("attention_entropy", [])
-        attn_mean = float(np.mean(attn_ent)) if attn_ent else 0.0
-        dead_heads = ai_metrics.get("dead_head_fraction", 0.0)
-
-        # Convergence trajectory
-        loss = ai_metrics.get("loss", 0.0)
-        adapt_speed = ai_metrics.get("adaptation_speed", 0.0)
-        perplexity = ai_metrics.get("perplexity", 1.0)
-
-        # LoRA rank status
-        lora_rank_util = ai_metrics.get("lora_rank_utilization", 0.0)
-        eff_rank = ai_metrics.get("effective_rank_normalized", 0.0)
-
-        lines = [
-            f"=== Training Diagnostics (Step {step}) ===",
-            "",
-            "--- Loss & Convergence ---",
-            f"  Loss: {loss:.4f}  |  Perplexity: {perplexity:.2f}",
-            f"  Loss delta: {ai_metrics.get('error_delta', 0):.4f}",
-            f"  Adaptation speed (loss slope): {adapt_speed:.6f}",
-            f"  Loss sharpness (variance): {ai_metrics.get('loss_sharpness', 0):.6f}",
-            f"  SAM sharpness: {ai_metrics.get('sam_sharpness', 0):.6f}",
-            f"  Curriculum difficulty: {ai_metrics.get('curriculum_difficulty', 1.0):.3f}",
-            "",
-            "--- Gradient Analysis (Spectral) ---",
-            f"  Gradient norm mean: {gn_mean:.4f}  std: {gn_std:.4f}  min: {gn_min:.4f}  max: {gn_max:.4f}",
-            f"  Gradient SNR: {ai_metrics.get('gradient_snr', 0):.4f}",
-            f"  Gradient direction coherence: {ai_metrics.get('gradient_direction_coherence', 0):.4f}",
-            f"  Clip rate: {ai_metrics.get('clip_rate', 0):.1%}",
-            f"  Meta-gradient alignment: {ai_metrics.get('meta_gradient_alignment', 0):.4f}",
-            "",
-            "--- Attention Patterns ---",
-            f"  Mean attention entropy: {attn_mean:.4f}",
-            f"  Attention head entropy: {ai_metrics.get('attention_head_entropy', 0):.4f}",
-            f"  Dead head fraction: {dead_heads:.3f}",
-            f"  Context utilisation (recent half): {ai_metrics.get('effective_context_ratio', 0):.4f}",
-            "",
-            "--- Weight & Rank ---",
-            f"  Effective rank normalized: {eff_rank:.4f}",
-            f"  LoRA rank utilization: {lora_rank_util:.3f}",
-            f"  Spectral radius: {ai_metrics.get('spectral_radius', 0):.4f}",
-            f"  Weight update velocity mean: {ai_metrics.get('weight_update_velocity_mean', 0):.6f}",
-            f"  Embedding drift: {ai_metrics.get('embedding_drift', 0):.6f}",
-            "",
-            "--- Forgetting & Retention ---",
-            f"  Forgetting score: {ai_metrics.get('forgetting_score', 0):.4f}",
-            f"  Knowledge retention: {ai_metrics.get('knowledge_retention', 1):.4f}",
-            f"  Replay benefit: {ai_metrics.get('replay_benefit', 0):.4f}",
-            f"  Distillation agreement: {ai_metrics.get('distillation_agreement', 0):.4f}",
-            "",
-            "--- Optimization State ---",
-            f"  Learning rate: {ai_metrics.get('effective_lr', 0):.6f}",
-            f"  Momentum velocity: {ai_metrics.get('momentum_velocity', 0):.4f}",
-            f"  Parameter efficiency: {ai_metrics.get('parameter_efficiency', 0):.4f}",
-            f"  Hessian trace estimate: {ai_metrics.get('hessian_trace_estimate', 0):.6f}",
-            "",
-            "--- Bio Reference ---",
-            f"  Bio sparsity: {bio_metrics.get('sparsity', 0):.4f}",
-            f"  Bio firing rate: {bio_metrics.get('mean_firing_rate', 0):.4f}",
-            f"  Bio population diversity: {bio_metrics.get('population_diversity', 0):.4f}",
-            f"  Bio attractor stability: {bio_metrics.get('attractor_variance', 0):.4f}",
-            f"  Bio brain state: {bio_metrics.get('brain_state', 'unknown')}",
-            f"  Bio dopamine: {bio_metrics.get('neuromodulator_levels', {}).get('dopamine', 0.5):.3f}",
-            "",
-            "=== Current Parameter Values ===",
-        ]
-
-        state = self.trainer.get_state()
-        for param in self.PARAM_NAMES:
-            if param in state:
-                lines.append(f"  {param}: {state[param]}")
-
-        lines.append("")
-        lines.append("=== Parameter Bounds ===")
-        for param, bounds in self.bounds.items():
-            if param in self.PARAM_NAMES:
-                lines.append(f"  {param}: [{bounds[0]}, {bounds[1]}]")
-
-        lines.append("")
-        lines.append("=== Optimization History ===")
-        lines.append(f"  Pareto front size: {len(self._pareto_front)}")
-        lines.append(f"  Evolutionary generation: {self._pop_gen}")
-        lines.append(f"  Modifications made: {len(self.history)}")
-
-        return "\n".join(lines)
-
-    # -----------------------------------------------------------------------
-    # Plateau detection & curriculum
-    # -----------------------------------------------------------------------
-
-    def _check_plateau(self, loss: float) -> bool:
-        """Detect loss plateau."""
-        self._plateau_detector_history.append(loss)
-        if len(self._plateau_detector_history) > self._plateau_steps:
-            self._plateau_detector_history = self._plateau_detector_history[-self._plateau_steps:]
-        if len(self._plateau_detector_history) >= self._plateau_steps:
-            recent = self._plateau_detector_history[-10:]
-            older = self._plateau_detector_history[:10]
-            improvement = abs(np.mean(older) - np.mean(recent))
-            return improvement < self._plateau_tolerance
-        return False
-
-    def _auto_curriculum(self, loss: float) -> Optional[str]:
-        """Suggest curriculum adjustment if plateau detected."""
-        if self._check_plateau(loss):
-            if self._curriculum_level < 3:
-                self._curriculum_level += 1
-                return f"Loss plateau detected. Increasing curriculum difficulty to level {self._curriculum_level}."
+    def observe_loss(self, current_loss: float) -> Optional[Modification]:
+        """Track loss every step so automatic rollback reacts promptly to spikes."""
+        if self._rollback_state is None or self._rollback_loss_at_change is None:
+            return None
+        loss = safe_float(current_loss)
+        self._rollback_loss_window.append(loss)
+        if len(self._rollback_loss_window) > self._rollback_window_size:
+            self._rollback_loss_window = self._rollback_loss_window[-self._rollback_window_size:]
+        if len(self._rollback_loss_window) >= 4 and self._rollback_loss_at_change > 0.05:
+            recent_avg = float(np.mean(self._rollback_loss_window[-4:]))
+            baseline = self._rollback_loss_at_change
+            if recent_avg > baseline * self._rollback_threshold:
+                return self.rollback(
+                    reason=f"Auto-rollback: 4-step loss {recent_avg:.3f} exceeded {self._rollback_threshold:.2f}× baseline {baseline:.3f}"
+                )
         return None
 
-    # -----------------------------------------------------------------------
-    # Pareto front update
-    # -----------------------------------------------------------------------
+    def rollback(self, reason: str = "Manual rollback to last safe checkpoint") -> Optional[Modification]:
+        """Restore the most recently snapshotted parameter configuration."""
+        if not self._rollback_state or self.trainer is None:
+            return None
+        state = self.trainer.get_state()
+        restored_param = "learning_rate"
+        old_val = safe_float(state.get(restored_param, 0.0))
+        new_val = safe_float(self._rollback_state.get(restored_param, old_val))
+        for param, val in self._rollback_state.items():
+            if val is not None:
+                cur = safe_float(state.get(param, val))
+                if abs(cur - float(val)) > 1e-10:
+                    restored_param, old_val, new_val = param, cur, float(val)
+                self.trainer.update_param(param, float(val))
+        if self.history and not self.history[-1].rolled_back:
+            self.history[-1].rolled_back = True
+        if self._pending_outcome is not None:
+            p_name, loss_before = self._pending_outcome
+            last_loss = self._rollback_loss_window[-1] if self._rollback_loss_window else loss_before * 1.3
+            self._record_outcome(p_name, loss_before, max(last_loss, loss_before * 1.1))
+            self._pending_outcome = None
+        self._rollback_count += 1
+        self._rollback_state = None
+        self._rollback_loss_at_change = None
+        self._rollback_loss_window.clear()
+        self._plan_queue.clear()
 
-    def _update_pareto_front(self, loss: float, forgetting: float, efficiency: float, params: dict, step: int):
-        """Update multi-objective Pareto front."""
-        point = ParetoPoint(
-            loss=loss,
-            forgetting=forgetting,
-            efficiency=efficiency,
-            parameters=copy.deepcopy(params),
-            step=step,
+        mod = Modification(
+            parameter=restored_param,
+            old_value=old_val,
+            new_value=new_val,
+            reason=reason,
+            timestamp=time.time(),
+            step=int(state.get("step", 0)),
+            confidence=1.0,
+            expected_improvement=0.0,
+            source="rollback",
+            rolled_back=True,
         )
-
-        # Check if point dominates any existing front members
-        dominated_indices = []
-        dominated_by_existing = False
-
-        for i, existing in enumerate(self._pareto_front):
-            # Does existing dominate new point? (lower loss, forgetting; higher efficiency)
-            if (existing.loss <= loss and existing.forgetting <= forgetting
-                    and existing.efficiency >= efficiency):
-                dominated_by_existing = True
-                break
-            # Does new point dominate existing?
-            if (loss <= existing.loss and forgetting <= existing.forgetting
-                    and efficiency >= existing.efficiency):
-                dominated_indices.append(i)
-
-        if not dominated_by_existing:
-            # Remove dominated points
-            self._pareto_front = [
-                p for i, p in enumerate(self._pareto_front)
-                if i not in dominated_indices
-            ]
-            self._pareto_front.append(point)
-
-        # Keep front bounded
-        if len(self._pareto_front) > 20:
-            # Keep the 20 most recent non-dominated points
-            self._pareto_front = sorted(self._pareto_front, key=lambda p: p.step)[-20:]
+        self.history.append(mod)
+        return mod
 
     # -----------------------------------------------------------------------
-    # Bayesian optimization
+    # Pareto front, GP surrogate, evolutionary breeding, confidence
     # -----------------------------------------------------------------------
-
-    def _gp_update(self, param_vector: np.ndarray, loss: float):
-        """Add an observation and refit the GP."""
-        self._gp_observations_X.append(param_vector.copy())
-        self._gp_observations_y.append(loss)
-
-        if len(self._gp_observations_X) >= 3:
-            X = np.array(self._gp_observations_X)
-            y = np.array(self._gp_observations_y)
-            # Normalize
-            y_mean = y.mean()
-            y_std = y.std() + 1e-10
-            y_norm = (y - y_mean) / y_std
-            try:
-                self._gp.fit(X, y_norm)
-                self._gp_fitted = True
-            except Exception:
-                pass
 
     def _param_to_vector(self, params: dict) -> np.ndarray:
-        """Convert parameter dict to normalized vector."""
         vec = []
         for param in self.PARAM_NAMES:
             lo, hi = self.bounds.get(param, [0.0, 1.0])
-            val = float(params.get(param, (lo + hi) / 2))
-            normalized = (val - lo) / (hi - lo + 1e-10)
-            vec.append(np.clip(normalized, 0.0, 1.0))
-        return np.array(vec, dtype=np.float32)
+            val = safe_float(params.get(param, 0.5 * (lo + hi)))
+            if param == "learning_rate":
+                llo, lhi = math.log(max(lo, 1e-8)), math.log(max(hi, 1e-7))
+                norm = (math.log(max(val, 1e-8)) - llo) / max(lhi - llo, 1e-8)
+            else:
+                norm = (val - lo) / max(hi - lo, 1e-8)
+            vec.append(float(np.clip(norm, 0.0, 1.0)))
+        return np.array(vec, dtype=np.float64)
 
-    def _suggest_next_params(self) -> Optional[Dict[str, float]]:
-        """Use EI to suggest next parameter set to try."""
-        if not self._gp_fitted or len(self._gp_observations_y) < 3:
+    def _vector_to_params(self, vec: np.ndarray) -> Dict[str, float]:
+        out: Dict[str, float] = {}
+        for i, param in enumerate(self.PARAM_NAMES):
+            lo, hi = self.bounds.get(param, [0.0, 1.0])
+            u = float(np.clip(vec[i], 0.0, 1.0))
+            if param == "learning_rate":
+                llo, lhi = math.log(max(lo, 1e-8)), math.log(max(hi, 1e-7))
+                out[param] = float(math.exp(llo + u * (lhi - llo)))
+            else:
+                out[param] = float(lo + u * (hi - lo))
+        return out
+
+    def _update_pareto_front(self, loss: float, forgetting: float, efficiency: float, params: dict, step: int) -> None:
+        pt = ParetoPoint(
+            loss=safe_float(loss),
+            forgetting=safe_float(forgetting),
+            efficiency=safe_float(efficiency),
+            parameters={p: safe_float(params.get(p, 0.0)) for p in self.PARAM_NAMES if p in params},
+            step=int(step),
+        )
+        dominated_idx = []
+        for i, ex in enumerate(self._pareto_front):
+            ex_dom = (
+                ex.loss <= pt.loss and ex.forgetting <= pt.forgetting and ex.efficiency >= pt.efficiency
+                and (ex.loss < pt.loss or ex.forgetting < pt.forgetting or ex.efficiency > pt.efficiency)
+            )
+            if ex_dom:
+                return
+            pt_dom = (
+                pt.loss <= ex.loss and pt.forgetting <= ex.forgetting and pt.efficiency >= ex.efficiency
+                and (pt.loss < ex.loss or pt.forgetting < ex.forgetting or pt.efficiency > ex.efficiency)
+            )
+            if pt_dom:
+                dominated_idx.append(i)
+        self._pareto_front = [p for i, p in enumerate(self._pareto_front) if i not in dominated_idx]
+        self._pareto_front.append(pt)
+        if len(self._pareto_front) > 24:
+            self._pareto_front = sorted(self._pareto_front, key=lambda p: p.loss)[:24]
+
+    def _gp_update(self, param_vec: np.ndarray, objective: float) -> None:
+        self._gp_X.append(param_vec.copy())
+        self._gp_y.append(safe_float(objective))
+        if len(self._gp_X) > 64:
+            self._gp_X = self._gp_X[-64:]
+            self._gp_y = self._gp_y[-64:]
+        if len(self._gp_X) >= 3:
+            X = np.array(self._gp_X, dtype=np.float64)
+            y = np.array(self._gp_y, dtype=np.float64)
+            y_norm = (y - y.mean()) / (y.std() + 1e-6)
+            self._gp.fit(X, y_norm)
+            self._gp_fitted = True
+
+    def _suggest_bayesian(self, current_params: dict) -> Optional[Dict[str, Any]]:
+        if not self._gp_fitted or len(self._gp_y) < 3:
             return None
-
-        try:
-            # Generate random candidates
-            rng = np.random.RandomState(self.step if hasattr(self, 'step') else 0)
-            n_candidates = 50
-            candidates = rng.rand(n_candidates, len(self.PARAM_NAMES)).astype(np.float32)
-
-            y_best = min(self._gp_observations_y)
-            y_mean = np.mean(self._gp_observations_y)
-            y_std = np.std(self._gp_observations_y) + 1e-10
-            y_best_norm = (y_best - y_mean) / y_std
-
-            # Compute EI (simple manual version without scipy)
-            means, stds = self._gp.predict(candidates)
-            improvements = y_best_norm - means
-            Z = improvements / (stds + 1e-10)
-            # Approximate normal CDF
-            ei = improvements * self._norm_cdf(Z) + stds * self._norm_pdf(Z)
-
-            best_idx = int(np.argmax(ei))
-            best_normalized = candidates[best_idx]
-
-            # Denormalize
-            params = {}
-            for i, param in enumerate(self.PARAM_NAMES):
-                lo, hi = self.bounds.get(param, [0.0, 1.0])
-                params[param] = float(lo + best_normalized[i] * (hi - lo))
-
-            return params
-        except Exception:
+        cur_vec = self._param_to_vector(current_params)
+        # Generate local single-parameter perturbations + global exploration candidates
+        candidates = []
+        param_choices = []
+        tunable = ["learning_rate", "weight_decay", "sam_rho", "distill_alpha", "replay_ratio", "ewc_lambda", "gradient_clip_norm", "llrd_factor"]
+        for p in tunable:
+            idx = self.PARAM_NAMES.index(p)
+            for delta in (-0.22, -0.10, 0.10, 0.22):
+                cand = cur_vec.copy()
+                cand[idx] = float(np.clip(cand[idx] + delta, 0.0, 1.0))
+                if abs(cand[idx] - cur_vec[idx]) > 1e-4:
+                    candidates.append(cand)
+                    param_choices.append(p)
+        if not candidates:
             return None
+        C = np.array(candidates, dtype=np.float64)
+        y = np.array(self._gp_y, dtype=np.float64)
+        y_best_norm = (y.min() - y.mean()) / (y.std() + 1e-6)
+        ei = self._gp.expected_improvement(C, float(y_best_norm), xi=0.01)
+        best_i = int(np.argmax(ei))
+        if ei[best_i] <= 1e-6:
+            return None
+        p_name = param_choices[best_i]
+        new_val = self._vector_to_params(C[best_i])[p_name]
+        return {
+            "parameter": p_name,
+            "new_value": new_val,
+            "reason": f"GP-EI acquisition peak (EI={ei[best_i]:.4f}) predicts lower composite loss.",
+            "expected_improvement": float(ei[best_i]),
+            "source": "bayesian",
+        }
 
-    @staticmethod
-    def _norm_cdf(x: np.ndarray) -> np.ndarray:
-        """Approximation of standard normal CDF."""
-        return 0.5 * (1.0 + np.sign(x) * np.sqrt(1 - np.exp(-x ** 2 * (2 / math.pi))))
+    def _evolve_population(self, current_params: dict, loss: float, forgetting: float) -> Optional[Dict[str, Any]]:
+        # Correct fitness: higher is better; penalize BOTH higher loss AND higher forgetting!
+        fitness = -(safe_float(loss) * (1.0 + max(0.0, safe_float(forgetting))))
+        idx = self._active_genome_idx % len(self._population)
+        self._population[idx] = {
+            p: safe_float(current_params.get(p, self._population[idx].get(p, 0.0)))
+            for p in self.PARAM_NAMES
+        }
+        self._population_fitness[idx] = fitness
+        self._active_genome_idx = (idx + 1) % len(self._population)
 
-    @staticmethod
-    def _norm_pdf(x: np.ndarray) -> np.ndarray:
-        """Standard normal PDF."""
-        return np.exp(-0.5 * x ** 2) / math.sqrt(2 * math.pi)
-
-    # -----------------------------------------------------------------------
-    # Evolutionary algorithm
-    # -----------------------------------------------------------------------
-
-    def _evolve_population(self, current_params: dict, current_loss: float):
-        """Update population fitness and breed next generation."""
-        state = self.trainer.get_state()
-        forgetting = float(state.get("forgetting_score", 0.0) if hasattr(state, "get") else 0.0)
-
-        # Update fitness of first population member (current params)
-        fitness = -current_loss * (1.0 - forgetting)
-        self._population_fitness[0] = fitness
-
-        # Every 10 evaluations, breed
-        if len(self.history) > 0 and len(self.history) % 10 == 0:
+        if all(f is not None for f in self._population_fitness):
             self._breed_population()
 
-    def _breed_population(self):
-        """Breed new population from top-2 parents using crossover + mutation."""
+        # Propose the highest-impact single-gene nudge toward the next unevaluated genome
+        target = self._population[self._active_genome_idx]
+        best_param, best_diff = "learning_rate", 0.0
+        for p in ("learning_rate", "sam_rho", "replay_ratio", "weight_decay", "distill_alpha", "ewc_lambda"):
+            lo, hi = self.bounds[p]
+            cur = safe_float(current_params.get(p, lo))
+            tgt = safe_float(target.get(p, cur))
+            diff = abs(tgt - cur) / max(hi - lo, 1e-8)
+            if diff > best_diff:
+                best_diff, best_param = diff, p
+        cur_v = safe_float(current_params.get(best_param, 0.0))
+        tgt_v = safe_float(target.get(best_param, cur_v))
+        blended = 0.65 * cur_v + 0.35 * tgt_v
+        return {
+            "parameter": best_param,
+            "new_value": blended,
+            "reason": f"Evolutionary gen {self._pop_gen}: probing genome #{self._active_genome_idx} (best fitness {max(f for f in self._population_fitness if f is not None):.3f}).",
+            "expected_improvement": 0.0,
+            "source": "evolutionary",
+        }
+
+    def _breed_population(self) -> None:
         self._pop_gen += 1
-        rng = np.random.RandomState(self._pop_gen)
-
-        # Sort by fitness
-        sorted_idx = sorted(range(len(self._population)),
-                            key=lambda i: self._population_fitness[i], reverse=True)
-
-        if len(sorted_idx) < 2:
-            return
-
-        parent1 = self._population[sorted_idx[0]]
-        parent2 = self._population[sorted_idx[1]]
-
-        new_pop = [parent1.copy(), parent2.copy()]  # Keep elites
-
-        for i in range(2, len(self._population)):
+        scored = [
+            (i, f if f is not None else -1e9) for i, f in enumerate(self._population_fitness)
+        ]
+        scored.sort(key=lambda x: x[1], reverse=True)
+        p1 = self._population[scored[0][0]]
+        p2 = self._population[scored[1][0]]
+        new_pop = [dict(p1), dict(p2)]
+        new_fit: List[Optional[float]] = [scored[0][1], scored[1][1]]
+        for _ in range(len(self._population) - 2):
             child = {}
             for param in self.PARAM_NAMES:
-                lo, hi = self.bounds.get(param, [0.0, 1.0])
-                # Crossover
-                alpha = rng.rand()
-                child_val = alpha * parent1.get(param, (lo + hi) / 2) + (1 - alpha) * parent2.get(param, (lo + hi) / 2)
-                # Mutation (10% chance)
-                if rng.rand() < 0.1:
-                    child_val += rng.randn() * (hi - lo) * 0.05
-                child[param] = float(np.clip(child_val, lo, hi))
+                lo, hi = self.bounds[param]
+                a = float(self._rng.rand())
+                val = a * p1[param] + (1.0 - a) * p2[param]
+                if self._rng.rand() < 0.25:
+                    val += float(self._rng.randn()) * (hi - lo) * 0.08
+                child[param] = float(np.clip(val, lo, hi))
             new_pop.append(child)
-
+            new_fit.append(None)
         self._population = new_pop
-        self._population_fitness = [self._population_fitness[sorted_idx[0]], self._population_fitness[sorted_idx[1]]] + [-float("inf")] * (len(self._population) - 2)
-
-    # -----------------------------------------------------------------------
-    # Confidence scoring
-    # -----------------------------------------------------------------------
+        self._population_fitness = new_fit
+        self._active_genome_idx = 2
 
     def _estimate_confidence(self, param: str) -> float:
-        """Estimate probability of improvement from modification history."""
-        history = self._confidence_history.get(param, [])
-        if len(history) < 2:
-            return 0.5  # No history — neutral confidence
+        hist = self._confidence_history.get(param, [])
+        if not hist:
+            return 0.65  # Optimistic-neutral prior so unexplored params can be tried
+        # Beta(2, 1.2) smoothed empirical win rate (loss_after < loss_before)
+        wins = sum(1 for before, after in hist if after < before)
+        return float((wins + 2.0) / (len(hist) + 3.2))
 
-        improvements = [before > after for before, after in history]
-        return float(sum(improvements)) / len(improvements)
+    def _record_outcome(self, param: str, loss_before: float, loss_after: float) -> None:
+        self._confidence_history.setdefault(param, []).append((safe_float(loss_before), safe_float(loss_after)))
+        if len(self._confidence_history[param]) > 24:
+            self._confidence_history[param] = self._confidence_history[param][-24:]
 
-    def _record_outcome(self, param: str, loss_before: float, loss_after: float):
-        """Record outcome of a modification for confidence tracking."""
-        self._confidence_history.setdefault(param, []).append((loss_before, loss_after))
-        if len(self._confidence_history[param]) > 20:
-            self._confidence_history[param] = self._confidence_history[param][-20:]
+    def _generate_plan(self, ai_metrics: dict, bio_metrics: dict) -> List[Dict[str, Any]]:
+        plan: List[Dict[str, Any]] = []
+        state = self.trainer.get_state() if self.trainer else {}
+        clip_rate = safe_float(ai_metrics.get("clip_rate", 0.0))
+        grad_snr = safe_float(ai_metrics.get("gradient_snr", 2.0))
+        forgetting = safe_float(ai_metrics.get("forgetting_score", 0.0))
+        sam_sharp = safe_float(ai_metrics.get("sam_sharpness", 0.0))
+        adapt = safe_float(ai_metrics.get("adaptation_speed", 0.0))
+        loss = safe_float(ai_metrics.get("loss", 0.0))
+        cur_lr = safe_float(state.get("learning_rate", 0.003))
 
-    # -----------------------------------------------------------------------
-    # Rollback
-    # -----------------------------------------------------------------------
+        if clip_rate > 0.45:
+            plan.append({
+                "parameter": "learning_rate",
+                "new_value": cur_lr * 0.78,
+                "reason": f"High gradient clipping rate ({clip_rate:.0%}) — dampening LR for stability.",
+                "source": "planner",
+            })
+        elif sam_sharp > 0.25:
+            plan.append({
+                "parameter": "sam_rho",
+                "new_value": safe_float(state.get("sam_rho", 0.03)) + 0.015,
+                "reason": f"Elevated SAM sharpness ({sam_sharp:.3f}) — widening perturbation radius toward flatter minima.",
+                "source": "planner",
+            })
+        elif grad_snr < 0.8 and loss > 0.5:
+            plan.append({
+                "parameter": "learning_rate",
+                "new_value": cur_lr * 0.85,
+                "reason": f"Low gradient SNR ({grad_snr:.2f}) — trimming learning rate to reduce variance.",
+                "source": "planner",
+            })
+        elif self._is_plateau() and loss > 0.4:
+            if adapt >= -0.002:
+                plan.append({
+                    "parameter": "learning_rate",
+                    "new_value": cur_lr * 1.18,
+                    "reason": "Loss plateau detected — nudging LR upward to escape flat basin.",
+                    "source": "planner",
+                })
 
-    def _save_rollback_state(self, current_loss: float):
-        """Save current trainer state for potential rollback."""
-        state = self.trainer.get_state()
-        self._rollback_state = {
-            param: state.get(param) for param in self.PARAM_NAMES
-            if state.get(param) is not None
-        }
-        self._rollback_loss_at_change = current_loss
-        self._rollback_loss_window = [current_loss]
+        if forgetting > 0.18:
+            plan.append({
+                "parameter": "ewc_lambda",
+                "new_value": max(0.3, safe_float(state.get("ewc_lambda", 0.25)) * 1.6),
+                "reason": f"Forgetting score {forgetting:.2f} — strengthening EWC Fisher consolidation.",
+                "source": "planner",
+            })
+            plan.append({
+                "parameter": "replay_ratio",
+                "new_value": min(0.7, safe_float(state.get("replay_ratio", 0.25)) + 0.10),
+                "reason": "Boosting experience replay share to protect earlier memories.",
+                "source": "planner",
+            })
 
-    def _check_and_rollback(self, current_loss: float) -> bool:
-        """Check if rollback is needed. Returns True if rollback was performed."""
-        if self._rollback_state is None or self._rollback_loss_at_change is None:
+        bio_state = str(bio_metrics.get("brain_state", "")) if bio_metrics else ""
+        if bio_state == "consolidating" and safe_float(state.get("distill_alpha", 0.0)) < 0.35:
+            plan.append({
+                "parameter": "distill_alpha",
+                "new_value": safe_float(state.get("distill_alpha", 0.08)) + 0.06,
+                "reason": "Bio cortex entered consolidating delta state — raising EMA teacher distillation.",
+                "source": "planner",
+            })
+
+        return plan[:3]
+
+    def _record_plateau(self, loss: float) -> bool:
+        if loss <= 0.0:
             return False
+        self._plateau_history.append(safe_float(loss))
+        if len(self._plateau_history) > 12:
+            self._plateau_history = self._plateau_history[-12:]
+        return self._is_plateau()
 
-        self._rollback_loss_window.append(current_loss)
-        if len(self._rollback_loss_window) > self._rollback_window_size:
-            self._rollback_loss_window = self._rollback_loss_window[-self._rollback_window_size:]
-
-        if len(self._rollback_loss_window) >= 5:
-            recent_avg = np.mean(self._rollback_loss_window[-5:])
-            if recent_avg > self._rollback_loss_at_change * self._rollback_threshold:
-                print(f"[self_modify] Rollback triggered: loss {recent_avg:.4f} > {self._rollback_loss_at_change * self._rollback_threshold:.4f}")
-                for param, val in self._rollback_state.items():
-                    if val is not None:
-                        self.trainer.update_param(param, val)
-                self._rollback_state = None
-                self._rollback_loss_at_change = None
-                return True
-
+    def _is_plateau(self) -> bool:
+        if len(self._plateau_history) >= 6:
+            older = float(np.mean(self._plateau_history[:3]))
+            newer = float(np.mean(self._plateau_history[-3:]))
+            return (older - newer) < 0.015
         return False
 
     # -----------------------------------------------------------------------
-    # Parameter interdependence
+    # Evaluation & application
     # -----------------------------------------------------------------------
 
-    def _apply_interdependence(self, changed_param: str, new_value: float):
-        """Apply interdependence rules when changing a parameter."""
-        rules = self.INTERDEPENDENCE.get(changed_param, [])
-        for dependent_param, scale in rules:
-            state = self.trainer.get_state()
-            current_val = state.get(dependent_param)
-            if current_val is not None:
-                adjusted_val = float(current_val) * scale
-                lo, hi = self.bounds.get(dependent_param, [0.0, float("inf")])
-                adjusted_val = float(np.clip(adjusted_val, lo, hi))
-                print(f"[self_modify] Interdependence: {changed_param}↑ → {dependent_param}: {current_val:.4f} → {adjusted_val:.4f}")
-                self.trainer.update_param(dependent_param, adjusted_val)
+    async def evaluate(self, ai_metrics: dict, bio_metrics: Optional[dict] = None) -> Optional[Modification]:
+        bio_metrics = bio_metrics or {}
+        step = int(ai_metrics.get("step", self.trainer.get_state().get("step", 0) if self.trainer else 0))
+        self._last_eval_step = step
+        self._eval_count += 1
+        current_loss = safe_float(ai_metrics.get("loss", 0.0))
+        forgetting = safe_float(ai_metrics.get("forgetting_score", 0.0))
+        efficiency = safe_float(ai_metrics.get("parameter_efficiency", 1.0))
 
-    # -----------------------------------------------------------------------
-    # Multi-step planning
-    # -----------------------------------------------------------------------
-
-    def _generate_plan(self, ai_metrics: dict) -> List[Dict]:
-        """Generate a 3-step modification plan based on current diagnostics."""
-        plan = []
-        loss = ai_metrics.get("loss", 0.0)
-        grad_snr = ai_metrics.get("gradient_snr", 1.0)
-        clip_rate = ai_metrics.get("clip_rate", 0.0)
-        forgetting = ai_metrics.get("forgetting_score", 0.0)
-        state = self.trainer.get_state()
-
-        # Step 1: Address most urgent issue
-        if clip_rate > 0.5:
-            plan.append({
-                "parameter": "gradient_clip_norm",
-                "new_value": min(self.bounds["gradient_clip_norm"][1],
-                                 float(state.get("gradient_clip_norm", 1.0)) * 0.7),
-                "reason": "High gradient clipping rate — reduce clip threshold",
-            })
-        elif grad_snr < 1.0:
-            current_lr = float(state.get("learning_rate", 1e-4))
-            plan.append({
-                "parameter": "learning_rate",
-                "new_value": max(self.bounds["learning_rate"][0], current_lr * 0.5),
-                "reason": "Low gradient SNR — reduce learning rate for stability",
-            })
-
-        # Step 2: Address forgetting
-        if forgetting > 0.3:
-            plan.append({
-                "parameter": "ewc_lambda",
-                "new_value": min(self.bounds["ewc_lambda"][1],
-                                 float(state.get("ewc_lambda", 0.1)) * 2.0),
-                "reason": "High forgetting — increase EWC lambda",
-            })
-
-        # Step 3: Fine-tune for efficiency
-        lora_util = ai_metrics.get("lora_rank_utilization", 0.5)
-        if lora_util < 0.3:
-            plan.append({
-                "parameter": "distill_alpha",
-                "new_value": min(self.bounds["distill_alpha"][1],
-                                 float(state.get("distill_alpha", 0.1)) * 1.5),
-                "reason": "Low LoRA rank utilization — increase distillation to regularize",
-            })
-
-        return plan[:3]  # Max 3 steps
-
-    # -----------------------------------------------------------------------
-    # Main evaluate loop
-    # -----------------------------------------------------------------------
-
-    async def evaluate(self, ai_metrics: dict, bio_metrics: dict) -> Optional[Modification]:
-        """Have the LLM analyze its diagnostics and optionally self-modify."""
-        self._last_eval_step = ai_metrics.get("step", 0)
-        current_loss = ai_metrics.get("loss", 0.0)
+        # Close out previous modification's delayed confidence outcome
+        if self._pending_outcome is not None:
+            p_name, loss_before = self._pending_outcome
+            self._record_outcome(p_name, loss_before, current_loss)
+            self._pending_outcome = None
 
         # Check rollback first
-        if self._check_and_rollback(current_loss):
-            return None
+        rb = self.observe_loss(current_loss)
+        if rb is not None:
+            return rb
 
-        # Update Pareto front
-        forgetting = ai_metrics.get("forgetting_score", 0.0)
-        efficiency = ai_metrics.get("parameter_efficiency", 0.0)
-        state_params = self.trainer.get_state()
-        self._update_pareto_front(current_loss, forgetting, efficiency, state_params, self._last_eval_step)
+        state_params = self.trainer.get_state() if self.trainer else {}
+        composite_obj = current_loss * (1.0 + max(0.0, forgetting)) + 0.5 * safe_float(ai_metrics.get("sam_sharpness", 0.0))
+        self._update_pareto_front(current_loss, forgetting, efficiency, state_params, step)
+        self._gp_update(self._param_to_vector(state_params), composite_obj)
+        evo_proposal = self._evolve_population(state_params, current_loss, forgetting)
 
-        # Update GP observation
-        param_vec = self._param_to_vector(state_params)
-        self._gp_update(param_vec, current_loss)
+        # Update curriculum tier on plateau
+        if self._record_plateau(current_loss) and self._curriculum_level < 3:
+            self._curriculum_level += 1
 
-        # Update evolutionary population
-        self._evolve_population(state_params, current_loss)
-
-        # Check if we have a pending plan step to execute
+        # Continue pending multi-step plan if one exists
         if self._plan_queue:
-            plan_step = self._plan_queue.pop(0)
-            return self._validate_and_apply(plan_step)
+            return self._validate_and_apply(self._plan_queue.pop(0), current_loss)
 
-        # Auto-curriculum
-        curriculum_msg = self._auto_curriculum(current_loss)
-        if curriculum_msg:
-            print(f"[self_modify] {curriculum_msg}")
+        proposal: Optional[Dict[str, Any]] = None
 
-        diagnostic_text = self.compile_diagnostic_summary(ai_metrics, bio_metrics)
+        if self.strategy == "llm" and _HAS_TORCH and isinstance(self.model, torch.nn.Module) and hasattr(self.model, "generate"):
+            prompt = self.compile_diagnostic_summary(ai_metrics, bio_metrics)
+            try:
+                loop = asyncio.get_running_loop()
+                proposal = await loop.run_in_executor(None, self._run_llm_eval, prompt)
+            except Exception:
+                proposal = None
 
-        system_prompt = (
-            "You are an AI model analyzing your own training diagnostics. "
-            "You have a tool called 'self_modify' that lets you adjust one training parameter. "
-            "Analyze the diagnostics carefully and decide whether a parameter adjustment would improve training. "
-            "Pay special attention to: gradient SNR (low → reduce LR), clip rate (high → reduce grad_clip_norm), "
-            "forgetting score (high → increase ewc_lambda), LoRA rank utilization (low → adjust distill_alpha), "
-            "SAM sharpness (high → reduce sam_rho or learning_rate). "
-            "If the metrics look healthy, do NOT make a change. "
-            "Only make one modification at a time. Be conservative. "
-            "Call self_modify with the parameter, new value, and reason."
-        )
+        if proposal is None:
+            plan = self._generate_plan(ai_metrics, bio_metrics)
+            if self.strategy == "planner":
+                if plan:
+                    proposal = plan[0]
+                    self._plan_queue = plan[1:3]
+            elif self.strategy == "bayesian":
+                proposal = self._suggest_bayesian(state_params) or (plan[0] if plan else evo_proposal)
+            elif self.strategy == "evolutionary":
+                proposal = evo_proposal
+            else:  # hybrid (default): urgent diagnostic plan -> GP-EI -> evolutionary probe
+                if plan:
+                    proposal = plan[0]
+                    self._plan_queue = plan[1:3]
+                else:
+                    gp_prop = self._suggest_bayesian(state_params)
+                    proposal = gp_prop if (gp_prop and self._eval_count % 3 != 0) else evo_proposal
 
-        prompt = f"{system_prompt}\n\n{diagnostic_text}\n\nAnalyze the diagnostics and decide whether to adjust a parameter:"
-
-        try:
-            result = await asyncio.get_event_loop().run_in_executor(
-                None, self._run_self_eval, prompt, current_loss
-            )
-            return result
-        except Exception as e:
-            print(f"[self_modify] Evaluation failed: {e}")
+        if proposal is None:
             return None
+        return self._validate_and_apply(proposal, current_loss)
 
-    def _run_self_eval(self, prompt: str, current_loss: float) -> Optional[Modification]:
-        """Run self-evaluation inference synchronously."""
-        print("[self_modify] Running self-evaluation inference...")
-        was_training = self.model.training
+    def _run_llm_eval(self, diagnostic_text: str) -> Optional[Dict[str, Any]]:
+        if not _HAS_TORCH or self.model is None or self.tokenizer is None:
+            return None
+        prompt = (
+            "You are an AI model analyzing your own training diagnostics. "
+            'Respond with a single JSON object {"parameter": "...", "new_value": 0.0, "reason": "..."} '
+            "if an adjustment will help, or NONE.\n\n" + diagnostic_text
+        )
+        was_training = bool(getattr(self.model, "training", False))
         self.model.eval()
-
         if self.hooks:
             self.hooks.enabled = False
-
         try:
-            import time as _t
-            t0 = _t.time()
-            enc = self.tokenizer(
-                prompt,
-                return_tensors="pt",
-                truncation=True,
-                max_length=1024,
-            ).to(self.model.device)
-            print(f"[self_modify] Tokenized: {enc['input_ids'].shape[1]} tokens ({_t.time()-t0:.1f}s)")
-
+            dev = next(self.model.parameters()).device
+            enc = self.tokenizer(prompt, return_tensors="pt", truncation=True, max_length=1024).to(dev)
             with torch.no_grad():
-                t1 = _t.time()
-                gen_ids = self.model.generate(
-                    **enc,
-                    max_new_tokens=100,
-                    temperature=0.3,
-                    do_sample=True,
-                    top_p=0.9,
-                    pad_token_id=self.tokenizer.pad_token_id,
+                out = self.model.generate(
+                    **enc, max_new_tokens=96, temperature=0.3, do_sample=True, top_p=0.9,
+                    pad_token_id=getattr(self.tokenizer, "pad_token_id", 0),
                 )
-                print(f"[self_modify] Generated {gen_ids.shape[1] - enc['input_ids'].shape[1]} tokens ({_t.time()-t1:.1f}s)")
-
-            response = self.tokenizer.decode(
-                gen_ids[0][enc["input_ids"].shape[1]:],
-                skip_special_tokens=True,
-            )
-            print(f"[self_modify] Response: {response[:120]}...")
-
-            mod = self._parse_modification(response, current_loss)
-            return mod
-
-        except Exception as e:
-            print(f"[self_modify] Generation failed: {e}")
+            resp = self.tokenizer.decode(out[0][enc["input_ids"].shape[1]:], skip_special_tokens=True)
+            m = re.search(r'\{[^{}]*"parameter"[^{}]*\}', resp, re.DOTALL)
+            if m:
+                data = json.loads(m.group())
+                data["source"] = "llm"
+                return data
+        except Exception:
             return None
         finally:
             if self.hooks:
                 self.hooks.enabled = True
             if was_training:
                 self.model.train()
-
-    # -----------------------------------------------------------------------
-    # Parsing
-    # -----------------------------------------------------------------------
-
-    def _parse_modification(self, response: str, current_loss: float) -> Optional[Modification]:
-        """Parse the model's response for a self_modify tool call."""
-        json_match = re.search(r'\{[^{}]*"parameter"[^{}]*\}', response, re.DOTALL)
-        if json_match:
-            try:
-                data = json.loads(json_match.group())
-                return self._validate_and_apply(data, current_loss)
-            except json.JSONDecodeError:
-                pass
-
-        param_match = re.search(r'parameter["\s:=]+(\w+)', response, re.IGNORECASE)
-        value_match = re.search(r'new_value["\s:=]+([\d.eE\-+]+)', response, re.IGNORECASE)
-        reason_match = re.search(r'reason["\s:=]+"?([^"}\n]+)', response, re.IGNORECASE)
-
-        if param_match and value_match:
-            try:
-                data = {
-                    "parameter": param_match.group(1),
-                    "new_value": float(value_match.group(1)),
-                    "reason": reason_match.group(1).strip() if reason_match else "Model-initiated adjustment",
-                }
-                return self._validate_and_apply(data, current_loss)
-            except (ValueError, IndexError):
-                pass
-
         return None
 
-    def _validate_and_apply(self, data: dict, current_loss: float = 0.0) -> Optional[Modification]:
-        """Validate bounds, check confidence, apply with rollback setup."""
-        param = data.get("parameter", "")
-        new_val = data.get("new_value")
-        reason = data.get("reason", "")
+    def _save_rollback_state(self, current_loss: float) -> None:
+        state = self.trainer.get_state() if self.trainer else {}
+        self._rollback_state = {
+            p: safe_float(state[p]) for p in self.PARAM_NAMES if p in state and state[p] is not None
+        }
+        self._rollback_loss_at_change = safe_float(current_loss)
+        self._rollback_loss_window = [safe_float(current_loss)]
 
-        if param not in self.bounds:
-            print(f"[self_modify] Unknown parameter: {param}")
+    def _validate_and_apply(self, data: dict, current_loss: float = 0.0) -> Optional[Modification]:
+        param = str(data.get("parameter", ""))
+        if param not in self.bounds or self.trainer is None:
+            return None
+        try:
+            new_val = float(data["new_value"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        if not math.isfinite(new_val):
             return None
 
         lo, hi = self.bounds[param]
-        if new_val is None:
-            return None
-
-        try:
-            new_val = float(new_val)
-        except (TypeError, ValueError):
-            return None
-
-        new_val = max(lo, min(hi, new_val))
-
-        # Confidence check
-        confidence = self._estimate_confidence(param)
-        if confidence < self._confidence_threshold and len(self._confidence_history.get(param, [])) >= 3:
-            print(f"[self_modify] Skipping {param} modification: confidence {confidence:.2f} < {self._confidence_threshold}")
-            return None
-
-        # Get current value
+        new_val = float(np.clip(new_val, lo, hi))
         state = self.trainer.get_state()
-        old_val = state.get(param, 0.0)
-        if old_val is None:
-            old_val = 0.0
+        old_val = safe_float(state.get(param, new_val))
+        if abs(new_val - old_val) <= max(1e-7, (hi - lo) * 1e-4):
+            return None
 
-        # Save rollback state
+        confidence = self._estimate_confidence(param)
+        if len(self._confidence_history.get(param, [])) >= 4 and confidence < self._confidence_threshold:
+            return None
+
         self._save_rollback_state(current_loss)
-
-        # Apply modification
         self.trainer.update_param(param, new_val)
 
-        # Apply interdependence rules
-        self._apply_interdependence(param, new_val)
+        # Interdependence nudges (only when primary parameter moved significantly upward)
+        if new_val > old_val * 1.12:
+            for dep, scale in self.INTERDEPENDENCE.get(param, []):
+                cur_d = safe_float(state.get(dep))
+                dlo, dhi = self.bounds.get(dep, [0.0, 10.0])
+                adj = float(np.clip(cur_d * scale, dlo, dhi))
+                self.trainer.update_param(dep, adj)
 
-        # Generate multi-step plan if this was step 1
-        if not self._plan_queue and len(self.history) % 5 == 0:
-            try:
-                ai_metrics = {}  # placeholder
-                plan = self._generate_plan({"loss": current_loss})
-                # Queue steps 2 and 3 (skip step 1 which we just did)
-                for plan_step in plan[1:]:
-                    if plan_step["parameter"] != param:
-                        self._plan_queue.append(plan_step)
-                self._plan_queue = self._plan_queue[:2]  # Max 2 pending steps
-            except Exception:
-                pass
-
+        self._pending_outcome = (param, safe_float(current_loss))
         mod = Modification(
             parameter=param,
-            old_value=float(old_val),
+            old_value=old_val,
             new_value=new_val,
-            reason=reason[:200],
+            reason=str(data.get("reason", "Adaptive adjustment"))[:220],
             timestamp=time.time(),
-            step=state.get("step", 0),
-            confidence=confidence,
-            expected_improvement=0.0,
+            step=int(state.get("step", 0)),
+            confidence=safe_float(confidence, ndigits=3),
+            expected_improvement=safe_float(data.get("expected_improvement", 0.0), ndigits=5),
+            source=str(data.get("source", self.strategy)),
         )
         self.history.append(mod)
-
-        print(f"[self_modify] Step {mod.step}: {param} {old_val:.6f} → {new_val:.6f} "
-              f"(confidence={confidence:.2f}) — \"{reason[:80]}\"")
-
-        # Update confidence history
-        self._record_outcome(param, current_loss, current_loss)  # will be updated at next check
-
+        if len(self.history) > 200:
+            self.history = self.history[-200:]
         return mod
 
-    # -----------------------------------------------------------------------
-    # Public API
-    # -----------------------------------------------------------------------
+    def apply_params(self, params: Dict[str, float], reason: str = "Applied Pareto/genome configuration") -> Optional[Modification]:
+        """Apply a full parameter snapshot (e.g., clicked from Pareto front) with rollback protection."""
+        if not self.trainer or not params:
+            return None
+        state = self.trainer.get_state()
+        self._save_rollback_state(safe_float(state.get("loss", 0.0)))
+        first_change = None
+        for p, v in params.items():
+            if p in self.bounds:
+                lo, hi = self.bounds[p]
+                nv = float(np.clip(safe_float(v), lo, hi))
+                ov = safe_float(state.get(p, nv))
+                if first_change is None and abs(nv - ov) > 1e-8:
+                    first_change = (p, ov, nv)
+                self.trainer.update_param(p, nv)
+        if first_change is None:
+            return None
+        p, ov, nv = first_change
+        mod = Modification(
+            parameter=p,
+            old_value=ov,
+            new_value=nv,
+            reason=reason[:220],
+            timestamp=time.time(),
+            step=int(state.get("step", 0)),
+            confidence=0.8,
+            expected_improvement=0.0,
+            source="pareto",
+        )
+        self.history.append(mod)
+        return mod
+
+    def compile_diagnostic_summary(self, ai_metrics: dict, bio_metrics: dict) -> str:
+        lines = [
+            f"=== Training Diagnostics (Step {ai_metrics.get('step', 0)}) ===",
+            f"Loss: {safe_float(ai_metrics.get('loss')):.4f} | PPL: {safe_float(ai_metrics.get('perplexity'), 1.0):.2f} | Acc: {safe_float(ai_metrics.get('accuracy')):.2%}",
+            f"Grad SNR: {safe_float(ai_metrics.get('gradient_snr')):.3f} | Clip rate: {safe_float(ai_metrics.get('clip_rate')):.1%} | SAM sharpness: {safe_float(ai_metrics.get('sam_sharpness')):.4f}",
+            f"Forgetting: {safe_float(ai_metrics.get('forgetting_score')):.3f} | CKA: {safe_float(ai_metrics.get('mean_cka')):.3f} | LoRA util: {safe_float(ai_metrics.get('lora_rank_utilization')):.3f}",
+            f"Bio state: {bio_metrics.get('brain_state', 'unknown')} | Hz: {safe_float(bio_metrics.get('mean_firing_rate')):.1f} | Sigma: {safe_float(bio_metrics.get('criticality_sigma'), 1.0):.3f}",
+        ]
+        return "\n".join(lines)
 
     def get_history(self) -> list:
-        """Return modification history as serializable dicts."""
         return [
             {
                 "parameter": m.parameter,
-                "old_value": m.old_value,
-                "new_value": m.new_value,
+                "old_value": safe_float(m.old_value),
+                "new_value": safe_float(m.new_value),
                 "reason": m.reason,
-                "timestamp": m.timestamp,
-                "step": m.step,
-                "confidence": m.confidence,
+                "timestamp": safe_float(m.timestamp),
+                "step": int(m.step),
+                "confidence": safe_float(m.confidence, ndigits=3),
+                "expected_improvement": safe_float(m.expected_improvement, ndigits=5),
+                "source": m.source,
+                "rolled_back": bool(m.rolled_back),
             }
             for m in self.history
         ]
 
     def get_optimization_state(self) -> dict:
-        """Return Pareto front, GP state, and population fitness."""
-        pareto = [
-            {
-                "loss": p.loss,
-                "forgetting": p.forgetting,
-                "efficiency": p.efficiency,
-                "step": p.step,
-            }
-            for p in self._pareto_front
-        ]
-
-        # GP predictions on current population
-        gp_means = []
-        gp_stds = []
+        gp_means: List[float] = []
+        gp_stds: List[float] = []
         if self._gp_fitted and self._population:
-            try:
-                X_pop = np.array([self._param_to_vector(p) for p in self._population])
-                means, stds = self._gp.predict(X_pop)
-                gp_means = means.tolist()
-                gp_stds = stds.tolist()
-            except Exception:
-                pass
+            X_pop = np.array([self._param_to_vector(p) for p in self._population], dtype=np.float64)
+            means, stds = self._gp.predict(X_pop)
+            gp_means = [safe_float(v, ndigits=4) for v in means]
+            gp_stds = [safe_float(v, ndigits=4) for v in stds]
 
         return {
-            "pareto_front": pareto,
+            "enabled": self.enabled,
+            "strategy": self.strategy,
+            "strategies": list(VALID_STRATEGIES),
+            "eval_every": self.eval_every,
+            "confidence_threshold": self._confidence_threshold,
+            "rollback_threshold": self._rollback_threshold,
+            "can_rollback": self._rollback_state is not None,
+            "rollback_count": int(self._rollback_count),
+            "eval_count": int(self._eval_count),
+            "gp_fitted": self._gp_fitted,
+            "gp_observations": len(self._gp_y),
+            "pareto_front": [
+                {
+                    "loss": safe_float(p.loss, ndigits=4),
+                    "forgetting": safe_float(p.forgetting, ndigits=4),
+                    "efficiency": safe_float(p.efficiency, ndigits=4),
+                    "step": int(p.step),
+                    "parameters": {k: safe_float(v) for k, v in p.parameters.items()},
+                }
+                for p in self._pareto_front
+            ],
             "gp_mean": gp_means,
             "gp_std": gp_stds,
-            "population_fitness": list(self._population_fitness),
-            "population": [copy.deepcopy(p) for p in self._population],
-            "evolutionary_generation": self._pop_gen,
-            "confidence_by_param": {
-                param: self._estimate_confidence(param)
-                for param in self.PARAM_NAMES
-            },
-            "curriculum_level": self._curriculum_level,
+            "population_fitness": [
+                safe_float(f, ndigits=4) if f is not None else None for f in self._population_fitness
+            ],
+            "active_genome_idx": int(self._active_genome_idx),
+            "population": [{k: safe_float(v) for k, v in g.items()} for g in self._population],
+            "evolutionary_generation": int(self._pop_gen),
+            "confidence_by_param": {p: safe_float(self._estimate_confidence(p), ndigits=3) for p in self.PARAM_NAMES},
+            "bounds": {p: list(self.bounds[p]) for p in self.PARAM_NAMES},
+            "interdependence": {k: [[d, s] for d, s in v] for k, v in self.INTERDEPENDENCE.items()},
+            "curriculum_level": int(self._curriculum_level),
             "pending_plan_steps": len(self._plan_queue),
+            "pending_plan": list(self._plan_queue),
+            "history_count": len(self.history),
         }
-
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-def _mean(lst: list) -> float:
-    """Safe mean of a list."""
-    return sum(lst) / len(lst) if lst else 0.0

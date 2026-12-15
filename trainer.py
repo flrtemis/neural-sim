@@ -337,8 +337,20 @@ class Trainer:
 
         return groups
 
+    def _model_device(self) -> torch.device:
+        dev = getattr(self.model, "device", None)
+        if dev is not None:
+            return dev
+        try:
+            return next(self.model.parameters()).device
+        except StopIteration:
+            return torch.device("cpu")
+
     def _init_ema_teacher(self):
-        """Initialize EMA teacher as a deep copy of the model (eval mode)."""
+        """Initialize EMA teacher as a deep copy of the model (eval mode), skipping quantized models."""
+        if getattr(self.model, "is_loaded_in_4bit", False) or getattr(self.model, "is_loaded_in_8bit", False):
+            self._ema_teacher = None
+            return
         try:
             self._ema_teacher = copy.deepcopy(self.model)
             self._ema_teacher.eval()
@@ -575,18 +587,22 @@ class Trainer:
             with torch.no_grad():
                 out_base = self.model(input_ids=input_ids, labels=input_ids)
                 loss_base = out_base.loss.item()
-            # Perturb weights slightly and measure loss change
+            # Perturb weights slightly and measure loss change (restore exact saved noise!)
             noise_scale = 0.001
-            for p in self.model.parameters():
+            noises = {}
+            for name, p in self.model.named_parameters():
                 if p.requires_grad:
-                    p.data.add_(torch.randn_like(p.data) * noise_scale)
-            with torch.no_grad():
-                out_perturbed = self.model(input_ids=input_ids, labels=input_ids)
-                loss_perturbed = out_perturbed.loss.item()
-            # Restore
-            for p in self.model.parameters():
-                if p.requires_grad:
-                    p.data.sub_(torch.randn_like(p.data) * noise_scale)
+                    eps = torch.randn_like(p.data) * noise_scale
+                    noises[name] = eps
+                    p.data.add_(eps)
+            try:
+                with torch.no_grad():
+                    out_perturbed = self.model(input_ids=input_ids, labels=input_ids)
+                    loss_perturbed = out_perturbed.loss.item()
+            finally:
+                for name, p in self.model.named_parameters():
+                    if name in noises:
+                        p.data.sub_(noises[name])
             sharpness = abs(loss_perturbed - loss_base)
             return sharpness
         except Exception:
@@ -757,23 +773,17 @@ class Trainer:
         loss = outputs.loss
         ewc_loss = self._ewc_loss()
 
-        # Distillation loss
-        distill_loss = torch.tensor(0.0, device=self.model.device)
-        if self._distill_alpha > 0 and self._ema_teacher is not None:
-            distill_loss = self._distillation_loss(outputs.logits.detach() if outputs.logits is not None else None, input_ids)
-            if isinstance(distill_loss, torch.Tensor) and not distill_loss.isnan():
+        # Distillation loss (keep student logits attached so gradients actually flow!)
+        distill_loss = torch.tensor(0.0, device=self._model_device())
+        if self._distill_alpha > 0 and self._ema_teacher is not None and outputs.logits is not None:
+            distill_loss = self._distillation_loss(outputs.logits, input_ids)
+            if isinstance(distill_loss, torch.Tensor) and torch.isfinite(distill_loss):
                 self._distill_loss = distill_loss.item()
             else:
-                distill_loss = torch.tensor(0.0, device=self.model.device)
+                distill_loss = torch.tensor(0.0, device=self._model_device())
 
         total_loss = loss + ewc_loss + self._distill_alpha * distill_loss
         total_loss.backward()
-
-        # Collect task gradients for PCGrad
-        task_grads = [
-            p.grad.clone() if p.grad is not None else None
-            for p in self.model.parameters() if p.requires_grad
-        ]
 
         # ==== SAM perturbation step ====
         self.optimizer.first_step(zero_grad=True)
@@ -785,19 +795,25 @@ class Trainer:
 
         self._sam_sharpness = abs(loss_sharp.item() - loss.item())
 
+        # Preserve SAM-perturbed gradients before computing optional replay gradients
+        sam_grads = [
+            p.grad.clone() if p.grad is not None else None
+            for p in self.model.parameters() if p.requires_grad
+        ]
+
         # ==== Replay buffer training (PCGrad) ====
         replay_grads = None
         if len(self._replay_buf) >= 4:
             replay_chunks = self._replay_buf.sample_random(k=4)
-            replay_loss_total = torch.tensor(0.0, device=self.model.device)
+            replay_loss_total = torch.tensor(0.0, device=self._model_device())
             for rc in replay_chunks:
-                rc_ids = rc.unsqueeze(0).to(self.model.device)
+                rc_ids = rc.unsqueeze(0).to(self._model_device())
                 out_r = self.model(input_ids=rc_ids, labels=rc_ids)
-                replay_loss_total += out_r.loss
+                replay_loss_total = replay_loss_total + out_r.loss
             replay_loss_total = replay_loss_total / len(replay_chunks)
             self._replay_loss = replay_loss_total.item()
 
-            # Get replay grads for PCGrad
+            # Get replay grads for PCGrad without losing SAM grads
             self._base_adamw.zero_grad()
             replay_loss_total.backward()
             replay_grads = [
@@ -805,12 +821,17 @@ class Trainer:
                 for p in self.model.parameters() if p.requires_grad
             ]
 
-        # ==== Gradient Surgery (PCGrad) ====
+        # ==== Gradient Surgery (PCGrad) on SAM gradients ====
+        param_list = [p for p in self.model.parameters() if p.requires_grad]
         if replay_grads is not None:
-            self._apply_gradient_surgery(task_grads, replay_grads)
-            # Write PCGrad-corrected gradients back
-            param_list = [p for p in self.model.parameters() if p.requires_grad]
-            for p, g in zip(param_list, task_grads):
+            self._apply_gradient_surgery(sam_grads, replay_grads)
+            for p, g, gr in zip(param_list, sam_grads, replay_grads):
+                if g is not None and gr is not None:
+                    p.grad = (1.0 - self._replay_ratio) * g + self._replay_ratio * gr
+                elif g is not None:
+                    p.grad = g
+        else:
+            for p, g in zip(param_list, sam_grads):
                 if g is not None:
                     p.grad = g
 
@@ -1054,13 +1075,18 @@ class Trainer:
         self._pause_event.set()
 
     def get_state(self) -> dict:
+        betas = self._base_adamw.param_groups[0].get("betas", (0.9, 0.999))
         return {
+            "backend": "pytorch-hf",
             "step": self.state.step,
             "loss": self.state.total_loss,
             "running": self.state.running,
             "paused": self.state.paused,
             "learning_rate": self._base_adamw.param_groups[0]["lr"],
             "weight_decay": self._base_adamw.param_groups[0].get("weight_decay", 0),
+            "beta1": betas[0],
+            "beta2": betas[1],
+            "dropout": self.train_cfg.get("dropout", 0.05),
             "gradient_clip_norm": self._grad_clip_norm,
             "ewc_lambda": self._ewc_lambda,
             "temperature": self.temperature,

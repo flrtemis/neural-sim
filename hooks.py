@@ -101,6 +101,9 @@ class HookManager:
         # For Fisher diagonal running estimate
         self._fisher_accum: Dict[int, float] = {}
         self._fisher_count: Dict[int, int] = {}
+        self._fwd_step = 0
+        self._cached_rank_ratio: Dict[int, float] = {}
+        self._svd_every = 10
 
         self._register_hooks()
 
@@ -125,11 +128,11 @@ class HookManager:
         blocks = []
         for name, module in self.model.named_modules():
             cls_name = type(module).__name__
-            if any(k in cls_name for k in ["DecoderLayer", "Qwen3DecoderLayer", "LlamaDecoderLayer"]):
+            if any(k in cls_name for k in ["DecoderLayer", "Qwen3DecoderLayer", "LlamaDecoderLayer", "GPT2Block", "TransformerBlock"]):
                 blocks.append((name, module))
         if not blocks:
             for name, module in self.model.named_modules():
-                if ".layers." in name and name.split(".")[-1].isdigit():
+                if (".layers." in name or ".h." in name or ".blocks." in name) and name.split(".")[-1].isdigit():
                     if not any(n == name for n, _ in blocks):
                         blocks.append((name, module))
         return blocks
@@ -180,9 +183,15 @@ class HookManager:
                             n_ch = min(64, channels.shape[-1])
                             ch_sample = channels[:, :n_ch].T  # [n_ch, seq]
                             if ch_sample.shape[1] > 1:
-                                corr = np.corrcoef(ch_sample)
-                                triu = corr[np.triu_indices_from(corr, k=1)]
-                                data["feature_corr_mean"] = float(np.abs(triu).mean())
+                                stds = ch_sample.std(axis=1)
+                                valid = stds > 1e-6
+                                if valid.sum() > 1:
+                                    corr = np.corrcoef(ch_sample[valid])
+                                    triu = corr[np.triu_indices_from(corr, k=1)]
+                                    triu = triu[np.isfinite(triu)]
+                                    data["feature_corr_mean"] = float(np.abs(triu).mean()) if triu.size else 0.0
+                                else:
+                                    data["feature_corr_mean"] = 0.0
                             else:
                                 data["feature_corr_mean"] = 0.0
                     except Exception:
@@ -256,24 +265,30 @@ class HookManager:
                             data["ln_var"] = w.var().item()
                             break
 
-                # Rank ratio via SVD on largest weight matrix in this layer
+                # Rank ratio via SVD on largest weight matrix in this layer (throttled)
                 try:
-                    best_w = None
-                    best_size = 0
-                    for pname, param in module.named_parameters():
-                        if param.dim() >= 2 and param.numel() > best_size:
-                            best_w = param.detach().float()
-                            best_size = param.numel()
-                    if best_w is not None and best_w.dim() == 2:
-                        # Limit size for speed
-                        max_dim = 256
-                        w_small = best_w[:max_dim, :max_dim].cpu()
-                        s = torch.linalg.svdvals(w_small)
-                        s_norm = s / (s.sum() + 1e-10)
-                        eff_rank = float(torch.exp(-(s_norm * torch.log(s_norm + 1e-10)).sum()).item())
-                        data["rank_ratio"] = eff_rank / min(w_small.shape)
+                    if layer_idx == 0:
+                        self._fwd_step += 1
+                    if layer_idx in self._cached_rank_ratio and (self._fwd_step % self._svd_every != 1):
+                        data["rank_ratio"] = self._cached_rank_ratio[layer_idx]
                     else:
-                        data["rank_ratio"] = 1.0
+                        best_w = None
+                        best_size = 0
+                        for pname, param in module.named_parameters():
+                            if param.dim() >= 2 and param.numel() > best_size:
+                                best_w = param.detach().float()
+                                best_size = param.numel()
+                        if best_w is not None and best_w.dim() == 2:
+                            max_dim = 256
+                            w_small = best_w[:max_dim, :max_dim].cpu()
+                            s = torch.linalg.svdvals(w_small)
+                            s_norm = s / (s.sum() + 1e-10)
+                            eff_rank = float(torch.exp(-(s_norm * torch.log(s_norm + 1e-10)).sum()).item())
+                            rr = eff_rank / min(w_small.shape)
+                            self._cached_rank_ratio[layer_idx] = rr
+                            data["rank_ratio"] = rr
+                        else:
+                            data["rank_ratio"] = 1.0
                 except Exception:
                     data["rank_ratio"] = 1.0
 

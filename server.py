@@ -1,51 +1,186 @@
 """
-server.py — FastAPI application with WebSocket hub for real-time metric streaming.
+server.py — Unified FastAPI + WebSocket server for Neural-Sim v2.
 
-Serves the static dashboard, provides REST endpoints for training/inference/params,
-and streams metrics over WebSocket at ~10Hz during training.
+Serves:
+  - /                 -> Neural-Sim v2 Dual-Brain Observatory (static/index.html)
+  - /3d               -> Walkable 3D ARTEMIS Command Center (dashboard_3d.html)
+  - /audio-dream-lab  -> Audio Dream Lab (audio_dream_lab.html)
+  - /static/*         -> Modular frontend CSS/JS & vendored Three.js
+  - /api/*            -> Training, inference, interpretability, bio interventions,
+                         bridge coupling, self-modification, dataset analysis,
+                         checkpoints, and experiment recording
+  - /ws               -> Real-time multiplexed WebSocket telemetry & control
 """
+
+from __future__ import annotations
 
 import asyncio
 import json
+import sys
 import time
-from pathlib import Path
+import uuid
 from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any, Dict, List, Optional
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, HTTPException
+import numpy as np
+import yaml
+from fastapi import FastAPI, File, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse, JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-# These get set by launch.py after model loading
-_trainer = None
-_bio_model = None
-_self_modify = None
-_metric_computer = None
-_config = None
-_ws_clients: list[WebSocket] = []
+ROOT_DIR = Path(__file__).parent.resolve()
+STATIC_DIR = ROOT_DIR / "static"
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+from bio_model import IzhikevichNetwork
+from corpora import CORPORA, SAMPLE_DATASETS, list_corpora, list_sample_datasets
+from dataset_analyzer import DatasetAnalyzer
+from metrics import MetricComputer, bio_to_dict, sanitize_json
+from micro_transformer import NumpyTrainer
+from neuro_bridge import NeuroBridge
+from self_modify import SelfModificationEngine
+
+
+# ---------------------------------------------------------------------------
+# Runtime globals (may be injected by launch.py or initialized in lifespan)
+# ---------------------------------------------------------------------------
+
+_trainer: Any = None
+_bio_model: Optional[IzhikevichNetwork] = None
+_self_modify: Optional[SelfModificationEngine] = None
+_metric_computer: Optional[MetricComputer] = None
+_bridge: Optional[NeuroBridge] = None
+_config: dict = {}
+_initialized: bool = False
+
+_ws_clients: List[WebSocket] = []
 _last_ai_metrics: dict = {}
 _last_bio_metrics: dict = {}
+_last_bridge_state: dict = {}
+_active_train_text: str = ""
+_active_train_task: Optional[asyncio.Task] = None
+_ambient_task: Optional[asyncio.Task] = None
+_bio_lock = asyncio.Lock()
+_experiments: List[dict] = []
 
 
-def set_components(trainer, bio_model, self_modify_engine, metric_computer, config):
-    global _trainer, _bio_model, _self_modify, _metric_computer, _config
+def _load_default_config(path: Optional[Path] = None) -> dict:
+    cfg_path = path or (ROOT_DIR / "config.yaml")
+    if cfg_path.exists():
+        with open(cfg_path, "r", encoding="utf-8") as f:
+            return yaml.safe_load(f) or {}
+    return {}
+
+
+def set_components(
+    trainer,
+    bio_model,
+    self_modify_engine,
+    metric_computer,
+    config: dict,
+    bridge: Optional[NeuroBridge] = None,
+) -> None:
+    global _trainer, _bio_model, _self_modify, _metric_computer, _config, _bridge, _last_bio_metrics, _last_bridge_state, _initialized
+    _initialized = True
     _trainer = trainer
     _bio_model = bio_model
     _self_modify = self_modify_engine
-    _metric_computer = metric_computer
-    _config = config
+    _metric_computer = metric_computer or MetricComputer(None, config)
+    _config = config or {}
+    _bridge = bridge or NeuroBridge(_config)
+    if _trainer is not None and hasattr(_trainer, "bio_gains_provider"):
+        _trainer.bio_gains_provider = lambda: (
+            _bridge.compute_bio_to_ai(_last_bio_metrics)
+            if _bridge is not None else {"lr_mult": 1.0, "noise_mult": 1.0, "sam_mult": 1.0, "ewc_mult": 1.0}
+        )
+    if _bio_model is not None and not _last_bio_metrics:
+        m = _bio_model.simulate_step(compute_full_metrics=True)
+        if m is not None:
+            _last_bio_metrics = bio_to_dict(m)
+    if _bridge is not None:
+        _last_bridge_state = dict(_bridge.last_state)
 
 
-# --- Request models ---
+def ensure_default_components() -> None:
+    """Initialize the pure-NumPy Transformer + Bio Cortex stack if not already configured."""
+    if _initialized:
+        return
+    cfg = _config or _load_default_config()
+    preset = cfg.get("runtime", {}).get("default_preset", "micro")
+    trainer = NumpyTrainer(cfg, preset=preset)
+    bio = IzhikevichNetwork(cfg)
+    bio.warmup(200)
+    bridge = NeuroBridge(cfg)
+    sm = SelfModificationEngine(trainer.model, trainer.tokenizer, trainer, cfg)
+    mc = MetricComputer(None, cfg)
+    set_components(trainer, bio, sm, mc, cfg, bridge=bridge)
+
+
+# ---------------------------------------------------------------------------
+# Strict JSON helpers
+# ---------------------------------------------------------------------------
+
+def _safe_json_response(payload: Any, status_code: int = 200) -> Response:
+    body = json.dumps(sanitize_json(payload), allow_nan=False)
+    return Response(content=body, media_type="application/json", status_code=status_code)
+
+
+async def _broadcast(message: dict) -> None:
+    if not _ws_clients:
+        return
+    text = json.dumps(sanitize_json(message), allow_nan=False)
+    dead: List[WebSocket] = []
+    for ws in list(_ws_clients):
+        try:
+            await ws.send_text(text)
+        except Exception:
+            dead.append(ws)
+    for ws in dead:
+        if ws in _ws_clients:
+            _ws_clients.remove(ws)
+
+
+# ---------------------------------------------------------------------------
+# Request schemas
+# ---------------------------------------------------------------------------
 
 class TrainRequest(BaseModel):
-    text: str
-    num_steps: int | None = None
+    text: str = Field(..., min_length=1, max_length=250_000)
+    num_steps: Optional[int] = Field(default=None, ge=1, le=5000)
+
+
+class QuickDemoRequest(BaseModel):
+    corpus_id: str = "neuro_ai"
+    num_steps: int = Field(default=180, ge=10, le=2000)
 
 
 class ChatRequest(BaseModel):
-    prompt: str
-    max_tokens: int = 128
+    prompt: str = Field(..., min_length=1, max_length=4000)
+    max_tokens: int = Field(default=100, ge=1, le=240)
+    temperature: Optional[float] = Field(default=None, ge=0.01, le=2.5)
+    top_k: int = Field(default=24, ge=1, le=256)
+    top_p: float = Field(default=0.92, ge=0.1, le=1.0)
+
+
+class InspectRequest(BaseModel):
+    text: str = Field(..., min_length=2, max_length=512)
+    max_tokens: int = Field(default=36, ge=2, le=96)
+
+
+class AblateRequest(BaseModel):
+    layer: int = Field(..., ge=0)
+    head: int = Field(..., ge=0)
+    ablated: bool
+
+
+class LandscapeRequest(BaseModel):
+    text: Optional[str] = None
+    grid_size: int = Field(default=11, ge=5, le=17)
+    radius: float = Field(default=0.28, ge=0.02, le=2.0)
 
 
 class ParamUpdate(BaseModel):
@@ -53,28 +188,162 @@ class ParamUpdate(BaseModel):
     value: float
 
 
-# --- Lifespan ---
+class BatchParamUpdate(BaseModel):
+    params: Dict[str, float]
+
+
+class PresetRequest(BaseModel):
+    preset: str
+
+
+class LoraModeRequest(BaseModel):
+    lora_only: bool
+
+
+class EwcSnapshotRequest(BaseModel):
+    text: Optional[str] = None
+    n_samples: int = Field(default=4, ge=1, le=16)
+
+
+class SleepConsolidateRequest(BaseModel):
+    ai_steps: int = Field(default=8, ge=0, le=40)
+    bio_steps: int = Field(default=80, ge=10, le=500)
+
+
+class StimulateRequest(BaseModel):
+    target: str = "frontal"
+    amplitude: float = Field(default=22.0, ge=-40.0, le=60.0)
+    duration_steps: int = Field(default=25, ge=1, le=500)
+    frequency_hz: float = Field(default=0.0, ge=0.0, le=120.0)
+    layer: str = "all"
+
+
+class LesionRequest(BaseModel):
+    lobe: str
+    lesioned: bool
+
+
+class PharmacologyRequest(BaseModel):
+    modulator: str
+    value: Optional[float] = None
+    locked: bool = True
+
+
+class ReceptorsRequest(BaseModel):
+    ampa: Optional[float] = None
+    nmda: Optional[float] = None
+    gaba: Optional[float] = None
+
+
+class BridgeRequest(BaseModel):
+    mode: Optional[str] = None
+    strength: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+
+
+class SelfModifyConfigRequest(BaseModel):
+    enabled: Optional[bool] = None
+    eval_every: Optional[int] = Field(default=None, ge=5, le=1000)
+    strategy: Optional[str] = None
+    confidence_threshold: Optional[float] = Field(default=None, ge=0.0, le=0.95)
+    rollback_threshold: Optional[float] = Field(default=None, ge=1.02, le=3.0)
+
+
+class ApplyParamsRequest(BaseModel):
+    params: Dict[str, float]
+    reason: str = "Applied configuration"
+
+
+class ExperimentSaveRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=120)
+    notes: str = Field(default="", max_length=1000)
+    series: Dict[str, List[float]] = Field(default_factory=dict)
+    meta: Dict[str, Any] = Field(default_factory=dict)
+
+
+# ---------------------------------------------------------------------------
+# Ambient idle bio ticker (polite: only runs while >= 1 WS client connected)
+# ---------------------------------------------------------------------------
+
+def _step_bio_sync(ext_current: Optional[np.ndarray] = None, subticks: int = 4) -> dict:
+    assert _bio_model is not None
+    for _ in range(max(1, subticks - 1)):
+        _bio_model.simulate_step(ext_current, compute_full_metrics=False)
+    m = _bio_model.simulate_step(ext_current, compute_full_metrics=True)
+    return bio_to_dict(m) if m is not None else {}
+
+
+async def _ambient_bio_loop() -> None:
+    hz = float(_config.get("server", {}).get("ambient_bio_hz", 8.0))
+    interval = 1.0 / max(1.0, min(20.0, hz))
+    loop = asyncio.get_running_loop()
+    global _last_bio_metrics, _last_bridge_state
+    while True:
+        try:
+            await asyncio.sleep(interval)
+            if not _ws_clients or _bio_model is None:
+                continue
+            if _trainer is not None and _trainer.state.running and not _trainer.state.paused:
+                continue
+            async with _bio_lock:
+                _bio_model.set_external_modulation(0.0, 0.0, 0.0, 0.0)
+                bio_dict = await loop.run_in_executor(None, _step_bio_sync, None, 4)
+            _last_bio_metrics = bio_dict
+            if _bridge is not None:
+                gains = _bridge.compute_bio_to_ai(bio_dict)
+                zero_mod = {"dopamine": 0.0, "acetylcholine": 0.0, "norepinephrine": 0.0, "serotonin": 0.0}
+                _last_bridge_state = _bridge.update_telemetry(_last_ai_metrics or {}, bio_dict, zero_mod, {}, gains)
+            await _broadcast({
+                "type": "metrics",
+                "ai": _last_ai_metrics,
+                "bio": bio_dict,
+                "bridge": _last_bridge_state,
+                "step": int(_trainer.state.step) if _trainer else 0,
+                "ambient": True,
+                "timestamp": time.time(),
+            })
+        except asyncio.CancelledError:
+            break
+        except Exception:
+            await asyncio.sleep(0.5)
+
+
+# ---------------------------------------------------------------------------
+# FastAPI lifespan & app
+# ---------------------------------------------------------------------------
 
 @asynccontextmanager
-async def lifespan(app: FastAPI):
-    print("[server] Neural Simulation server ready")
-    yield
-    print("[server] Shutting down...")
-    if _trainer:
-        _trainer.stop()
+async def lifespan(_app: FastAPI):
+    global _ambient_task
+    ensure_default_components()
+    _ambient_task = asyncio.create_task(_ambient_bio_loop())
+    print("[server] Neural-Sim v2 Observatory ready")
+    try:
+        yield
+    finally:
+        print("[server] Shutting down...")
+        if _ambient_task is not None:
+            _ambient_task.cancel()
+        if _trainer is not None:
+            _trainer.stop()
 
 
-# --- App ---
+app = FastAPI(title="Neural-Sim v2 Observatory", version="2.0.0", lifespan=lifespan)
 
-app = FastAPI(title="Neural Simulation", lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
-# Static files
-STATIC_DIR = Path(__file__).parent / "static"
 if STATIC_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 
-# --- Routes ---
+# ---------------------------------------------------------------------------
+# Page routes
+# ---------------------------------------------------------------------------
 
 @app.get("/")
 async def index():
@@ -84,251 +353,826 @@ async def index():
     return JSONResponse({"error": "Dashboard not found"}, status_code=404)
 
 
+@app.get("/3d")
+async def dashboard_3d():
+    p = ROOT_DIR / "dashboard_3d.html"
+    if p.exists():
+        return FileResponse(str(p))
+    raise HTTPException(404, "dashboard_3d.html not found")
+
+
+@app.get("/audio-dream-lab")
+@app.get("/audio_dream_lab.html")
+async def audio_dream_lab():
+    p = ROOT_DIR / "audio_dream_lab.html"
+    if p.exists():
+        return FileResponse(str(p))
+    raise HTTPException(404, "audio_dream_lab.html not found")
+
+
+@app.get("/session_validation.js")
+async def session_validation_js():
+    p = ROOT_DIR / "session_validation.js"
+    if p.exists():
+        return FileResponse(str(p), media_type="application/javascript")
+    raise HTTPException(404, "session_validation.js not found")
+
+
+# ---------------------------------------------------------------------------
+# Status, health, corpora
+# ---------------------------------------------------------------------------
+
+@app.get("/api/health")
+async def health():
+    return _safe_json_response({
+        "status": "ok",
+        "version": "2.0.0",
+        "backend": getattr(_trainer, "backend_name", "pytorch-hf") if _trainer else "none",
+        "ws_clients": len(_ws_clients),
+        "training_running": bool(_trainer.state.running) if _trainer else False,
+        "bio_step": _bio_model.step if _bio_model else 0,
+    })
+
+
 @app.get("/api/status")
 async def status():
     state = _trainer.get_state() if _trainer else {}
-    gpu_info = {}
+    gpu_info: dict = {}
     try:
         import torch
+        if torch.cuda.is_available():
+            props = torch.cuda.get_device_properties(0)
+            gpu_info = {
+                "name": torch.cuda.get_device_name(0),
+                "memory_allocated_mb": round(torch.cuda.memory_allocated() / 1024 / 1024),
+                "memory_reserved_mb": round(torch.cuda.memory_reserved() / 1024 / 1024),
+                "memory_total_mb": round(getattr(props, "total_memory", 0) / 1024 / 1024),
+            }
     except ModuleNotFoundError:
-        torch = None
-
-    if torch and torch.cuda.is_available():
-        gpu_info = {
-            "name": torch.cuda.get_device_name(0),
-            "memory_allocated_mb": round(torch.cuda.memory_allocated() / 1024 / 1024),
-            "memory_reserved_mb": round(torch.cuda.memory_reserved() / 1024 / 1024),
-            "memory_total_mb": round(getattr(torch.cuda.get_device_properties(0), 'total_memory', 0) / 1024 / 1024),
-        }
-    return {
+        pass
+    return _safe_json_response({
+        "status": "ok",
         "training": state,
+        "bio": _bio_model.get_state() if _bio_model else {},
+        "bridge": _bridge.last_state if _bridge else {},
         "gpu": gpu_info,
         "self_modify_enabled": _self_modify.enabled if _self_modify else False,
         "self_modify_history_count": len(_self_modify.history) if _self_modify else 0,
-    }
+        "self_modify": _self_modify.get_optimization_state() if _self_modify else {},
+        "ws_clients": len(_ws_clients),
+    })
 
 
-@app.post("/api/train")
-async def start_training(req: TrainRequest):
+@app.get("/api/corpora")
+async def get_corpora():
+    return _safe_json_response({
+        "corpora": list_corpora(),
+        "sample_datasets": list_sample_datasets(),
+    })
+
+
+@app.get("/api/sample-dataset/{filename}")
+async def get_sample_dataset(filename: str):
+    ds = SAMPLE_DATASETS.get(filename)
+    if not ds:
+        raise HTTPException(404, f"Unknown sample dataset '{filename}'")
+    return _safe_json_response(ds)
+
+
+# ---------------------------------------------------------------------------
+# Training & model endpoints
+# ---------------------------------------------------------------------------
+
+def _start_train_task(text: str, num_steps: Optional[int]) -> None:
+    global _active_train_task, _active_train_text
     if not _trainer:
         raise HTTPException(503, "Trainer not initialized")
     if _trainer.state.running:
         raise HTTPException(409, "Training already running")
+    _active_train_text = text
+    _active_train_task = asyncio.create_task(_training_loop(text, num_steps))
 
-    # Start training in background
-    asyncio.create_task(_training_loop(req.text, req.num_steps))
-    return {"status": "training_started", "text_length": len(req.text)}
+
+@app.post("/api/train")
+async def start_training(req: TrainRequest):
+    _start_train_task(req.text, req.num_steps)
+    return _safe_json_response({"status": "training_started", "text_length": len(req.text)})
+
+
+@app.post("/api/train/quick-demo")
+async def start_quick_demo(req: QuickDemoRequest):
+    corpus = CORPORA.get(req.corpus_id) or CORPORA["neuro_ai"]
+    if _trainer and _trainer.state.running:
+        _trainer.stop()
+        await asyncio.sleep(0.08)
+    _start_train_task(corpus["text"], req.num_steps)
+    return _safe_json_response({
+        "status": "training_started",
+        "corpus_id": req.corpus_id,
+        "title": corpus["title"],
+        "num_steps": req.num_steps,
+    })
 
 
 @app.post("/api/train/pause")
 async def pause_training():
     if _trainer:
         _trainer.pause()
-    return {"status": "paused"}
+        await _broadcast({"type": "train_state", "action": "paused"})
+    return _safe_json_response({"status": "paused"})
 
 
 @app.post("/api/train/resume")
 async def resume_training():
     if _trainer:
         _trainer.resume()
-    return {"status": "resumed"}
+        await _broadcast({"type": "train_state", "action": "resumed"})
+    return _safe_json_response({"status": "resumed"})
 
 
 @app.post("/api/train/stop")
 async def stop_training():
     if _trainer:
         _trainer.stop()
-    return {"status": "stopped"}
+        await _broadcast({"type": "train_state", "action": "stopped"})
+    return _safe_json_response({"status": "stopped"})
 
+
+@app.post("/api/model/preset")
+async def switch_model_preset(req: PresetRequest):
+    global _last_ai_metrics
+    if not isinstance(_trainer, NumpyTrainer):
+        raise HTTPException(400, "Preset switching is available only on the built-in NumPy Transformer backend.")
+    try:
+        state = _trainer.reset(req.preset)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    _last_ai_metrics = {}
+    if _self_modify:
+        _self_modify.model = _trainer.model
+        _self_modify.reset()
+    await _broadcast({"type": "model_reset", "state": state})
+    return _safe_json_response({"status": "ok", "state": state})
+
+
+@app.post("/api/model/reset")
+async def reset_model():
+    global _last_ai_metrics
+    if not isinstance(_trainer, NumpyTrainer):
+        raise HTTPException(400, "Model reset is supported on the built-in NumPy Transformer backend.")
+    state = _trainer.reset()
+    _last_ai_metrics = {}
+    if _self_modify:
+        _self_modify.model = _trainer.model
+        _self_modify.reset()
+    if _bridge:
+        _bridge.reset()
+    await _broadcast({"type": "model_reset", "state": state})
+    return _safe_json_response({"status": "ok", "state": state})
+
+
+@app.post("/api/model/lora-mode")
+async def set_lora_mode(req: LoraModeRequest):
+    if not isinstance(_trainer, NumpyTrainer):
+        raise HTTPException(400, "LoRA-only toggle is available on the built-in NumPy Transformer backend.")
+    state = _trainer.set_lora_only(req.lora_only)
+    return _safe_json_response({"status": "ok", "state": state})
+
+
+@app.post("/api/model/ewc-snapshot")
+async def ewc_snapshot(req: EwcSnapshotRequest):
+    if isinstance(_trainer, NumpyTrainer):
+        res = await asyncio.get_running_loop().run_in_executor(
+            None, lambda: _trainer.snapshot_ewc(req.text, n_samples=req.n_samples)
+        )
+        return _safe_json_response(res)
+    if _trainer and hasattr(_trainer, "compute_fisher") and req.text:
+        await asyncio.get_running_loop().run_in_executor(None, _trainer.compute_fisher, req.text)
+        return _safe_json_response({"status": "ok"})
+    raise HTTPException(400, "Provide text or train first to compute an EWC Fisher snapshot.")
+
+
+@app.post("/api/model/sleep-consolidate")
+async def sleep_consolidate(req: SleepConsolidateRequest):
+    """Trigger coordinated NREM slow-wave sleep replay across BOTH brains."""
+    bio_info = {}
+    if _bio_model:
+        async with _bio_lock:
+            bio_info = _bio_model.trigger_sleep_cycle(req.bio_steps)
+    await _broadcast({"type": "bio_event", "event": "sleep_start", **bio_info})
+    ai_info = {"steps": 0}
+    if isinstance(_trainer, NumpyTrainer) and req.ai_steps > 0 and not _trainer.state.running:
+        _trainer.on_metrics = _make_metrics_callback(_active_train_text or CORPORA["neuro_ai"]["text"])
+        ai_info = await _trainer.sleep_consolidate(req.ai_steps)
+    return _safe_json_response({"status": "ok", "bio": bio_info, "ai": ai_info})
+
+
+# ---------------------------------------------------------------------------
+# Inference & mechanistic interpretability
+# ---------------------------------------------------------------------------
 
 @app.post("/api/chat")
 async def chat(req: ChatRequest):
     if not _trainer:
         raise HTTPException(503, "Model not initialized")
-
+    if isinstance(_trainer, NumpyTrainer):
+        result = await _trainer.infer(
+            req.prompt, max_tokens=req.max_tokens, temperature=req.temperature, top_k=req.top_k, top_p=req.top_p
+        )
+        # Pulse bio cortex with the generated prompt/response tokens
+        if _bio_model is not None:
+            tids = _trainer.tokenizer.encode(req.prompt + result.get("text", ""))[:32]
+            curr = _bio_model.encode_text_to_current(tids)
+            async with _bio_lock:
+                _bio_model.simulate_step(curr, compute_full_metrics=False)
+        return _safe_json_response(result)
     result = await _trainer.infer(req.prompt, req.max_tokens)
-
-    # Also broadcast inference metrics if we have hook data
-    return {
-        "text": result["text"],
+    return _safe_json_response({
+        "text": result.get("text", ""),
         "attention_layers": len(result.get("attention_data", [])),
-    }
+    })
 
+
+@app.post("/api/inspect")
+async def inspect_prompt(req: InspectRequest):
+    if not isinstance(_trainer, NumpyTrainer):
+        raise HTTPException(400, "Attention & Logit Lens inspection requires the NumPy Transformer backend.")
+    res = await _trainer.inspect_prompt(req.text, max_tokens=req.max_tokens)
+    return _safe_json_response(res)
+
+
+@app.post("/api/ablate")
+async def ablate_head(req: AblateRequest):
+    if not isinstance(_trainer, NumpyTrainer):
+        raise HTTPException(400, "Live head ablation requires the NumPy Transformer backend.")
+    try:
+        mask = _trainer.set_ablation(req.layer, req.head, req.ablated)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return _safe_json_response({"status": "ok", "ablation_mask": mask})
+
+
+@app.post("/api/ablate/clear")
+async def clear_ablations():
+    if not isinstance(_trainer, NumpyTrainer):
+        raise HTTPException(400, "Live head ablation requires the NumPy Transformer backend.")
+    return _safe_json_response({"status": "ok", "ablation_mask": _trainer.clear_ablations()})
+
+
+@app.post("/api/landscape")
+async def loss_landscape(req: LandscapeRequest):
+    if not isinstance(_trainer, NumpyTrainer):
+        raise HTTPException(400, "2D loss landscape requires the NumPy Transformer backend.")
+    res = await _trainer.compute_landscape(req.text, grid_size=req.grid_size, radius=req.radius)
+    return _safe_json_response(res)
+
+
+@app.get("/api/checkpoint/export")
+async def export_checkpoint():
+    if not isinstance(_trainer, NumpyTrainer):
+        raise HTTPException(400, "Checkpoint export requires the NumPy Transformer backend.")
+    async with _trainer._inference_lock:
+        payload = _trainer.model.export_checkpoint_b64()
+        payload["step"] = _trainer.state.step
+        payload["loss"] = _trainer.state.total_loss
+        payload["exported_at"] = time.time()
+    return _safe_json_response(payload)
+
+
+@app.post("/api/checkpoint/import")
+async def import_checkpoint(payload: dict):
+    if not isinstance(_trainer, NumpyTrainer):
+        raise HTTPException(400, "Checkpoint import requires the NumPy Transformer backend.")
+    if _trainer.state.running:
+        raise HTTPException(409, "Stop training before importing a checkpoint.")
+    preset = payload.get("preset")
+    try:
+        async with _trainer._inference_lock:
+            if preset and preset != _trainer.preset_name:
+                _trainer._build_model(preset)
+            _trainer.model.load_checkpoint_b64(payload)
+            _trainer._ema_params = {k: v.copy() for k, v in _trainer.model.params.items()}
+            _trainer.state.step = int(payload.get("step", 0))
+            _trainer.state.total_loss = float(payload.get("loss", 0.0))
+    except Exception as exc:
+        raise HTTPException(400, f"Invalid checkpoint: {exc}") from exc
+    return _safe_json_response({"status": "ok", "state": _trainer.get_state()})
+
+
+# ---------------------------------------------------------------------------
+# Hyperparameters
+# ---------------------------------------------------------------------------
 
 @app.post("/api/param")
 async def update_param(req: ParamUpdate):
     if not _trainer:
         raise HTTPException(503, "Trainer not initialized")
     _trainer.update_param(req.name, req.value)
-    return {"status": "updated", "param": req.name, "value": req.value}
+    await _broadcast({"type": "param_updated", "name": req.name, "value": req.value})
+    return _safe_json_response({"status": "updated", "param": req.name, "value": req.value})
+
+
+@app.post("/api/params/batch")
+async def update_params_batch(req: BatchParamUpdate):
+    if not _trainer:
+        raise HTTPException(503, "Trainer not initialized")
+    for k, v in req.params.items():
+        _trainer.update_param(k, v)
+    return _safe_json_response({"status": "updated", "state": _trainer.get_state()})
+
+
+# ---------------------------------------------------------------------------
+# Biological cortex interventions
+# ---------------------------------------------------------------------------
+
+@app.get("/api/bio/state")
+async def bio_state():
+    if not _bio_model:
+        raise HTTPException(503, "Bio model not initialized")
+    return _safe_json_response(_bio_model.get_state())
+
+
+@app.get("/api/bio/positions")
+async def bio_positions():
+    if not _bio_model:
+        raise HTTPException(503, "Bio model not initialized")
+    return _safe_json_response({"positions": _bio_model.get_brain_positions()})
+
+
+@app.post("/api/bio/stimulate")
+async def bio_stimulate(req: StimulateRequest):
+    if not _bio_model:
+        raise HTTPException(503, "Bio model not initialized")
+    try:
+        async with _bio_lock:
+            stim = _bio_model.stimulate(
+                target=req.target,
+                amplitude=req.amplitude,
+                duration_steps=req.duration_steps,
+                frequency_hz=req.frequency_hz,
+                layer=req.layer,
+            )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    await _broadcast({"type": "bio_event", "event": "stimulate", **stim})
+    return _safe_json_response({"status": "ok", "stimulus": stim})
+
+
+@app.post("/api/bio/lesion")
+async def bio_lesion(req: LesionRequest):
+    if not _bio_model:
+        raise HTTPException(503, "Bio model not initialized")
+    try:
+        async with _bio_lock:
+            lesioned = _bio_model.set_lesion(req.lobe, req.lesioned)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    await _broadcast({"type": "bio_event", "event": "lesion", "lobe": req.lobe, "lesioned": req.lesioned, "lesioned_lobes": lesioned})
+    return _safe_json_response({"status": "ok", "lesioned_lobes": lesioned})
+
+
+@app.post("/api/bio/preset")
+async def bio_preset(req: PresetRequest):
+    if not _bio_model:
+        raise HTTPException(503, "Bio model not initialized")
+    try:
+        async with _bio_lock:
+            st = _bio_model.apply_preset(req.preset)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    await _broadcast({"type": "bio_event", "event": "preset", "preset": req.preset, "state": st})
+    return _safe_json_response({"status": "ok", "state": st})
+
+
+@app.post("/api/bio/pharmacology")
+async def bio_pharmacology(req: PharmacologyRequest):
+    if not _bio_model:
+        raise HTTPException(503, "Bio model not initialized")
+    try:
+        async with _bio_lock:
+            st = _bio_model.set_pharmacology(req.modulator, req.value, locked=req.locked)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return _safe_json_response({"status": "ok", "state": st})
+
+
+@app.post("/api/bio/receptors")
+async def bio_receptors(req: ReceptorsRequest):
+    if not _bio_model:
+        raise HTTPException(503, "Bio model not initialized")
+    async with _bio_lock:
+        gains = _bio_model.set_receptor_gains(ampa=req.ampa, nmda=req.nmda, gaba=req.gaba)
+    return _safe_json_response({"status": "ok", "receptor_gains": gains})
+
+
+@app.post("/api/bio/sleep")
+async def bio_sleep(duration_steps: int = 80):
+    if not _bio_model:
+        raise HTTPException(503, "Bio model not initialized")
+    async with _bio_lock:
+        info = _bio_model.trigger_sleep_cycle(duration_steps)
+    await _broadcast({"type": "bio_event", "event": "sleep_start", **info})
+    return _safe_json_response({"status": "ok", **info})
+
+
+@app.post("/api/bio/reset")
+async def bio_reset():
+    global _last_bio_metrics
+    if not _bio_model:
+        raise HTTPException(503, "Bio model not initialized")
+    loop = asyncio.get_running_loop()
+    async with _bio_lock:
+        await loop.run_in_executor(None, lambda: _bio_model.reset(warmup=True))
+        m = await loop.run_in_executor(None, _bio_model.simulate_step, None, True)
+        _last_bio_metrics = bio_to_dict(m) if m else {}
+    return _safe_json_response({"status": "ok", "state": _bio_model.get_state()})
+
+
+# ---------------------------------------------------------------------------
+# Neuro-Bridge coupling
+# ---------------------------------------------------------------------------
+
+@app.get("/api/bridge")
+async def get_bridge():
+    if not _bridge:
+        raise HTTPException(503, "Bridge not initialized")
+    return _safe_json_response(_bridge.last_state)
+
+
+@app.post("/api/bridge")
+async def configure_bridge(req: BridgeRequest):
+    if not _bridge:
+        raise HTTPException(503, "Bridge not initialized")
+    try:
+        st = _bridge.configure(mode=req.mode, strength=req.strength)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    await _broadcast({"type": "bridge_updated", "bridge": st})
+    return _safe_json_response(st)
+
+
+# ---------------------------------------------------------------------------
+# Self-modification & meta-optimization
+# ---------------------------------------------------------------------------
+
+def _mod_event_payload(mod) -> dict:
+    return {
+        "type": "self_modify_event",
+        "parameter": mod.parameter,
+        "old_value": mod.old_value,
+        "new_value": mod.new_value,
+        "reason": mod.reason,
+        "step": mod.step,
+        "confidence": getattr(mod, "confidence", 0.5),
+        "expected_improvement": getattr(mod, "expected_improvement", 0.0),
+        "source": getattr(mod, "source", "hybrid"),
+        "rolled_back": getattr(mod, "rolled_back", False),
+        "timestamp": mod.timestamp,
+    }
 
 
 @app.post("/api/self_modify")
 async def trigger_self_modify():
-    """Manually trigger a self-modification evaluation cycle."""
     if not _self_modify or not _trainer:
         raise HTTPException(503, "Self-modification engine not initialized")
+    ai = _last_ai_metrics or {
+        "step": _trainer.state.step,
+        "loss": _trainer.state.total_loss,
+        "forgetting_score": _trainer.get_state().get("forgetting_score", 0.0),
+    }
+    mod = await _self_modify.evaluate(ai, _last_bio_metrics or {})
+    if mod is not None:
+        ev = _mod_event_payload(mod)
+        await _broadcast(ev)
+        return _safe_json_response({"status": "modified", "modification": ev, "state": _self_modify.get_optimization_state()})
+    return _safe_json_response({"status": "no_change", "state": _self_modify.get_optimization_state()})
 
-    # Need recent metrics
-    state = _trainer.get_state()
-    # Use last known metrics or compute fresh ones
-    return {"status": "triggered", "note": "Will evaluate on next training step"}
+
+@app.post("/api/self_modify/config")
+async def config_self_modify(req: SelfModifyConfigRequest):
+    if not _self_modify:
+        raise HTTPException(503, "Self-modification engine not initialized")
+    try:
+        st = _self_modify.configure(
+            enabled=req.enabled,
+            eval_every=req.eval_every,
+            strategy=req.strategy,
+            confidence_threshold=req.confidence_threshold,
+            rollback_threshold=req.rollback_threshold,
+        )
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    return _safe_json_response(st)
 
 
 @app.get("/api/self_modify/history")
 async def self_modify_history():
+    return _safe_json_response({"history": _self_modify.get_history() if _self_modify else []})
+
+
+@app.get("/api/self_modify/state")
+async def self_modify_state():
+    return _safe_json_response(_self_modify.get_optimization_state() if _self_modify else {})
+
+
+@app.post("/api/self_modify/rollback")
+async def self_modify_rollback():
     if not _self_modify:
-        return {"history": []}
-    return {"history": _self_modify.get_history()}
+        raise HTTPException(503, "Self-modification engine not initialized")
+    mod = _self_modify.rollback()
+    if mod is None:
+        raise HTTPException(400, "No rollback checkpoint available.")
+    ev = _mod_event_payload(mod)
+    await _broadcast(ev)
+    return _safe_json_response({"status": "rolled_back", "modification": ev, "state": _self_modify.get_optimization_state()})
 
 
-# --- WebSocket ---
+@app.post("/api/self_modify/apply")
+async def self_modify_apply(req: ApplyParamsRequest):
+    if not _self_modify:
+        raise HTTPException(503, "Self-modification engine not initialized")
+    mod = _self_modify.apply_params(req.params, reason=req.reason)
+    if mod is not None:
+        await _broadcast(_mod_event_payload(mod))
+    return _safe_json_response({"status": "ok", "training": _trainer.get_state() if _trainer else {}})
+
+
+@app.post("/api/self_modify/reset")
+async def self_modify_reset():
+    if not _self_modify:
+        raise HTTPException(503, "Self-modification engine not initialized")
+    _self_modify.reset()
+    return _safe_json_response({"status": "ok", "state": _self_modify.get_optimization_state()})
+
+
+# ---------------------------------------------------------------------------
+# Dataset Cognitive Analyzer
+# ---------------------------------------------------------------------------
+
+def _extract_trainable_text(raw: bytes, filename: str) -> str:
+    txt = raw.decode("utf-8", errors="replace")
+    return txt[:40_000]
+
+
+@app.post("/api/analyze-dataset")
+async def analyze_dataset(file: UploadFile = File(...), max_frames: int = 120):
+    max_bytes = int(_config.get("server", {}).get("max_upload_bytes", 10 * 1024 * 1024))
+    content = await file.read(max_bytes + 1)
+    if len(content) > max_bytes:
+        raise HTTPException(413, f"File exceeds {max_bytes // (1024 * 1024)} MiB upload limit.")
+    filename = file.filename or "dataset.txt"
+    frames: List[dict] = []
+
+    async def collect(json_str: str):
+        obj = json.loads(json_str)
+        if obj.get("type") == "cognitive_frame":
+            frames.append(obj)
+
+    analyzer = DatasetAnalyzer()
+    await analyzer.analyze(content, filename, collect, delay_scale=0.0, max_frames=int(np.clip(max_frames, 20, 400)))
+    summary = analyzer.get_summary()
+    if frames:
+        await _broadcast(frames[-1])
+    await _broadcast({"type": "analysis_complete", "filename": filename, "summary": summary})
+    return _safe_json_response({
+        "status": "ok",
+        "filename": filename,
+        "frames": frames,
+        "summary": summary,
+        "frame_count": len(frames),
+        "trainable_preview": _extract_trainable_text(content, filename)[:2000],
+        "trainable_text": _extract_trainable_text(content, filename),
+    })
+
+
+@app.post("/api/analyze-dataset-stream")
+async def analyze_dataset_stream(file: UploadFile = File(...)):
+    max_bytes = int(_config.get("server", {}).get("max_upload_bytes", 10 * 1024 * 1024))
+    content = await file.read(max_bytes + 1)
+    if len(content) > max_bytes:
+        raise HTTPException(413, "File too large.")
+    filename = file.filename or "dataset.txt"
+
+    async def event_gen():
+        queue: asyncio.Queue[Optional[str]] = asyncio.Queue()
+
+        async def push(s: str):
+            await queue.put(s)
+
+        async def run():
+            try:
+                analyzer = DatasetAnalyzer()
+                await analyzer.analyze(content, filename, push, delay_scale=0.3, max_frames=160)
+            finally:
+                await queue.put(None)
+
+        task = asyncio.create_task(run())
+        try:
+            while True:
+                item = await queue.get()
+                if item is None:
+                    break
+                yield f"data: {item}\n\n"
+        finally:
+            if not task.done():
+                task.cancel()
+
+    return StreamingResponse(
+        event_gen(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+# ---------------------------------------------------------------------------
+# Experiments
+# ---------------------------------------------------------------------------
+
+@app.get("/api/experiments")
+async def list_experiments():
+    return _safe_json_response({"experiments": _experiments})
+
+
+@app.post("/api/experiments")
+async def save_experiment(req: ExperimentSaveRequest):
+    exp = {
+        "id": str(uuid.uuid4())[:8],
+        "name": req.name,
+        "notes": req.notes,
+        "created_at": time.time(),
+        "series": req.series,
+        "meta": req.meta,
+    }
+    _experiments.insert(0, exp)
+    if len(_experiments) > 32:
+        del _experiments[32:]
+    return _safe_json_response({"status": "ok", "experiment": exp})
+
+
+@app.delete("/api/experiments/{exp_id}")
+async def delete_experiment(exp_id: str):
+    global _experiments
+    before = len(_experiments)
+    _experiments = [e for e in _experiments if e["id"] != exp_id]
+    if len(_experiments) == before:
+        raise HTTPException(404, "Experiment not found")
+    return _safe_json_response({"status": "deleted", "id": exp_id})
+
+
+# ---------------------------------------------------------------------------
+# WebSocket
+# ---------------------------------------------------------------------------
 
 @app.websocket("/ws")
 async def websocket_endpoint(ws: WebSocket):
     await ws.accept()
     _ws_clients.append(ws)
-    print(f"[server] WebSocket client connected ({len(_ws_clients)} total)")
-
     try:
+        # Send immediate initial snapshot so the dashboard paints alive on frame 1
+        await ws.send_text(json.dumps(sanitize_json({
+            "type": "hello",
+            "training": _trainer.get_state() if _trainer else {},
+            "bio_state": _bio_model.get_state() if _bio_model else {},
+            "ai": _last_ai_metrics,
+            "bio": _last_bio_metrics,
+            "bridge": _last_bridge_state,
+            "self_modify": _self_modify.get_optimization_state() if _self_modify else {},
+            "history": _self_modify.get_history()[-30:] if _self_modify else [],
+        }), allow_nan=False))
+
         while True:
-            # Receive messages from client
-            data = await ws.receive_text()
+            raw = await ws.receive_text()
             try:
-                msg = json.loads(data)
+                msg = json.loads(raw)
                 await _handle_ws_message(ws, msg)
             except json.JSONDecodeError:
-                await ws.send_json({"type": "error", "message": "Invalid JSON"})
-    except WebSocketDisconnect:
-        _ws_clients.remove(ws)
-        print(f"[server] WebSocket client disconnected ({len(_ws_clients)} remaining)")
-    except Exception:
+                await ws.send_text(json.dumps({"type": "error", "message": "Invalid JSON"}))
+    except (WebSocketDisconnect, Exception):
+        pass
+    finally:
         if ws in _ws_clients:
             _ws_clients.remove(ws)
 
 
-async def _handle_ws_message(ws: WebSocket, msg: dict):
-    """Handle incoming WebSocket messages from the client."""
+async def _handle_ws_message(ws: WebSocket, msg: dict) -> None:
     msg_type = msg.get("type")
-
-    if msg_type == "set_param":
-        if _trainer:
-            _trainer.update_param(msg["name"], msg["value"])
-            await _broadcast({"type": "param_updated", "name": msg["name"], "value": msg["value"]})
-
-    elif msg_type == "chat":
-        if _trainer:
-            result = await _trainer.infer(msg.get("prompt", ""), msg.get("max_tokens", 128))
-            await ws.send_json({
-                "type": "chat_response",
-                "text": result["text"],
-            })
-
-    elif msg_type == "train_data":
-        if _trainer and not _trainer.state.running:
-            asyncio.create_task(_training_loop(msg.get("text", ""), msg.get("num_steps")))
-            await ws.send_json({"type": "status", "message": "Training started"})
-
-    elif msg_type == "train_control":
+    if msg_type == "ping":
+        await ws.send_text(json.dumps({"type": "pong", "t": time.time()}))
+    elif msg_type == "set_param" and _trainer:
+        _trainer.update_param(str(msg["name"]), float(msg["value"]))
+        await _broadcast({"type": "param_updated", "name": msg["name"], "value": msg["value"]})
+    elif msg_type == "chat" and _trainer:
+        res = await _trainer.infer(str(msg.get("prompt", "")), int(msg.get("max_tokens", 100)))
+        await ws.send_text(json.dumps(sanitize_json({"type": "chat_response", **res}), allow_nan=False))
+    elif msg_type == "train_data" and _trainer and not _trainer.state.running:
+        text = str(msg.get("text", ""))
+        if text:
+            _start_train_task(text, msg.get("num_steps"))
+    elif msg_type == "train_control" and _trainer:
         action = msg.get("action")
-        if _trainer:
-            if action == "pause":
-                _trainer.pause()
-            elif action == "resume":
-                _trainer.resume()
-            elif action == "stop":
-                _trainer.stop()
-            await _broadcast({"type": "train_state", "action": action})
-
-    elif msg_type == "request_self_modify":
-        print(f"[server] Self-modify requested. Has metrics: {bool(_last_ai_metrics)}")
-        if _self_modify and _trainer:
-            ai = _last_ai_metrics or {}
-            bio = _last_bio_metrics or {}
-            if not ai:
-                await _broadcast({"type": "error", "message": "No metrics yet — run at least one training step first"})
-            else:
-                try:
-                    mod = await _self_modify.evaluate(ai, bio)
-                    if mod:
-                        await _broadcast({
-                            "type": "self_modify_event",
-                            "parameter": mod.parameter,
-                            "old_value": mod.old_value,
-                            "new_value": mod.new_value,
-                            "reason": mod.reason,
-                            "step": mod.step,
-                        })
-                    else:
-                        await _broadcast({"type": "status", "message": "Self-modify: model found no issues to fix"})
-                except Exception as e:
-                    print(f"[server] Self-modify error: {e}")
-                    await _broadcast({"type": "error", "message": f"Self-modify failed: {e}"})
-
-
-async def _broadcast(message: dict):
-    """Broadcast a message to all connected WebSocket clients."""
-    dead = []
-    for ws in _ws_clients:
+        if action == "pause":
+            _trainer.pause()
+        elif action == "resume":
+            _trainer.resume()
+        elif action == "stop":
+            _trainer.stop()
+        await _broadcast({"type": "train_state", "action": action})
+    elif msg_type == "stimulate" and _bio_model:
         try:
-            await ws.send_json(message)
-        except Exception:
-            dead.append(ws)
-    for ws in dead:
-        _ws_clients.remove(ws)
+            async with _bio_lock:
+                stim = _bio_model.stimulate(
+                    target=str(msg.get("target", "frontal")),
+                    amplitude=float(msg.get("amplitude", 22.0)),
+                    duration_steps=int(msg.get("duration_steps", 25)),
+                    frequency_hz=float(msg.get("frequency_hz", 0.0)),
+                    layer=str(msg.get("layer", "all")),
+                )
+            await _broadcast({"type": "bio_event", "event": "stimulate", **stim})
+        except ValueError:
+            pass
+    elif msg_type == "request_self_modify" and _self_modify and _trainer:
+        ai = _last_ai_metrics or {"step": _trainer.state.step, "loss": _trainer.state.total_loss}
+        mod = await _self_modify.evaluate(ai, _last_bio_metrics or {})
+        if mod is not None:
+            await _broadcast(_mod_event_payload(mod))
+        else:
+            await ws.send_text(json.dumps({"type": "status", "message": "Self-modify: no adjustment needed"}))
 
 
-# --- Training loop with metric broadcasting ---
+# ---------------------------------------------------------------------------
+# Coupled training loop callback
+# ---------------------------------------------------------------------------
 
-async def _training_loop(text: str, num_steps: int | None = None):
-    """Run training with metric emission to WebSocket clients."""
-    if not _trainer or not _bio_model:
-        return
-
-    # Set up metric callback
-    last_bio_metrics = {}
+def _make_metrics_callback(text: str):
+    loop = asyncio.get_running_loop()
 
     async def on_metrics(ai_metrics: dict, step: int):
-        nonlocal last_bio_metrics
-        global _last_ai_metrics, _last_bio_metrics
-
-        # Run bio model step synchronized with AI
-        token_ids = []
-        if _trainer.tokenizer:
-            enc = _trainer.tokenizer(text[:200], truncation=True, max_length=50)
-            token_ids = enc["input_ids"]
-
-        current = _bio_model.encode_text_to_current(token_ids)
-        bio_m = _bio_model.simulate_step(current)
-        bio_dict = _metric_computer.bio_to_dict(bio_m)
-        last_bio_metrics = bio_dict
+        global _last_ai_metrics, _last_bio_metrics, _last_bridge_state
         _last_ai_metrics = ai_metrics
-        _last_bio_metrics = bio_dict
 
-        # Broadcast combined metrics
-        await _broadcast({
+        bio_dict: dict = _last_bio_metrics
+        if _bio_model is not None:
+            mod_drive, lobe_drive = (
+                _bridge.compute_ai_to_bio(ai_metrics)
+                if _bridge is not None
+                else ({"dopamine": 0.0, "acetylcholine": 0.0, "norepinephrine": 0.0, "serotonin": 0.0}, {})
+            )
+            token_ids = []
+            if _trainer and _trainer.tokenizer:
+                offset = (step * 11) % max(1, len(text))
+                enc = _trainer.tokenizer(text[offset:offset + 120] or text[:120], truncation=True, max_length=40)
+                token_ids = enc["input_ids"]
+            tok_curr = _bio_model.encode_text_to_current(token_ids)
+            lobe_curr = _bio_model.encode_lobe_drive(lobe_drive)
+            total_curr = tok_curr * 0.55 + lobe_curr * 0.65
+            async with _bio_lock:
+                _bio_model.set_external_modulation(**mod_drive)
+                bio_dict = await loop.run_in_executor(None, _step_bio_sync, total_curr, 5)
+            _last_bio_metrics = bio_dict
+            if _bridge is not None:
+                gains = _bridge.compute_bio_to_ai(bio_dict)
+                _last_bridge_state = _bridge.update_telemetry(ai_metrics, bio_dict, mod_drive, lobe_drive, gains)
+
+        # Prompt rollback monitor & scheduled autonomous self-modification
+        opt_state = None
+        if _self_modify is not None:
+            rb = _self_modify.observe_loss(ai_metrics.get("loss", 0.0))
+            if rb is not None:
+                await _broadcast(_mod_event_payload(rb))
+                opt_state = _self_modify.get_optimization_state()
+            elif _self_modify.should_evaluate(step):
+                mod = await _self_modify.evaluate(ai_metrics, bio_dict)
+                if mod is not None:
+                    await _broadcast(_mod_event_payload(mod))
+                    if _bio_model is not None:
+                        async with _bio_lock:
+                            _bio_model.stimulate("thalamus", amplitude=14.0, duration_steps=10)
+                opt_state = _self_modify.get_optimization_state()
+
+        payload: dict = {
             "type": "metrics",
             "ai": ai_metrics,
             "bio": bio_dict,
+            "bridge": _last_bridge_state,
             "step": step,
+            "ambient": False,
             "timestamp": time.time(),
-        })
+        }
+        if opt_state is not None:
+            payload["self_modify"] = opt_state
+        await _broadcast(payload)
 
-        # Check self-modification
-        if _self_modify and _self_modify.should_evaluate(step):
-            mod = await _self_modify.evaluate(ai_metrics, bio_dict)
-            if mod:
-                await _broadcast({
-                    "type": "self_modify_event",
-                    "parameter": mod.parameter,
-                    "old_value": mod.old_value,
-                    "new_value": mod.new_value,
-                    "reason": mod.reason,
-                    "step": mod.step,
-                })
+    return on_metrics
 
-    _trainer.on_metrics = on_metrics
 
+async def _training_loop(text: str, num_steps: Optional[int] = None) -> None:
+    if not _trainer:
+        return
+    _trainer.on_metrics = _make_metrics_callback(text)
     await _broadcast({"type": "train_state", "action": "started"})
-    await _trainer.train_on_text(text, num_steps)
-    await _broadcast({"type": "train_state", "action": "completed"})
+    try:
+        await _trainer.train_on_text(text, num_steps)
+    except Exception as exc:
+        await _broadcast({"type": "error", "message": f"Training error: {exc}"})
+    finally:
+        await _broadcast({"type": "train_state", "action": "completed"})
