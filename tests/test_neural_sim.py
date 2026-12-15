@@ -447,19 +447,24 @@ def test_dashboard_3d_static_integrity():
     import re
 
     html = (ROOT / "dashboard_3d.html").read_text(encoding="utf-8")
+    gal_js = (ROOT / "static" / "js" / "file_galaxy.js").read_text(encoding="utf-8")
+    gal_core = (ROOT / "static" / "js" / "file_galaxy_core.js").read_text(encoding="utf-8")
     assert "cdn.jsdelivr.net" not in html
     assert 'preload="auto"' not in html
+    for mod in (gal_js, gal_core):
+        assert "http://" not in mod and "https://" not in mod
 
     # No duplicate id="..." attributes on a single opening tag
     for tag in re.findall(r"<[a-zA-Z][^>]*>", html):
         ids_in_tag = re.findall(r'\bid="[^"]*"', tag)
         assert len(ids_in_tag) <= 1, f"Duplicate id attribute in tag: {tag[:120]}"
 
-    # Every inline on* function call must be exported onto window (except built-ins)
+    # Every inline on* function call must be exported onto window (in dashboard_3d.html or file_galaxy.js)
     script_match = re.search(r'<script type="module">(.*?)</script>', html, re.S)
     assert script_match is not None
     script = script_match.group(1)
-    exported = set(re.findall(r"window\.([A-Za-z_$][A-Za-z0-9_$]*)\s*=", script))
+    combined_js = script + "\n" + gal_js
+    exported = set(re.findall(r"window\.([A-Za-z_$][A-Za-z0-9_$]*)\s*=", combined_js))
     builtins = {"document", "window", "event", "this", "console", "history", "location"}
     inline_vals = re.findall(r'\bon[a-z]+="([^"]+)"', html)
     missing = set()
@@ -468,4 +473,11 @@ def test_dashboard_3d_static_integrity():
             if fn not in builtins and fn not in exported:
                 missing.add(fn)
     assert not missing, f"Inline handlers missing window export: {sorted(missing)}"
+
+    # Every static DOM ID queried in dashboard_3d.html or file_galaxy.js must exist in dashboard_3d.html
+    html_ids = set(re.findall(r'\bid="([^"]+)"', html))
+    queried = set(re.findall(r"getElementById\(\s*['\"]([^'\"]+)['\"]\s*\)", script))
+    queried |= set(re.findall(r"\$\(\s*['\"]([^'\"]+)['\"]\s*\)", gal_js))
+    missing_ids = sorted(queried - html_ids)
+    assert not missing_ids, f"Missing DOM IDs referenced by /3d JS: {missing_ids}"
 

@@ -529,9 +529,12 @@ def _build_local_galaxy(max_files: int) -> dict:
                 continue
             full_path = os.path.join(dirpath, fname)
             try:
-                size = int(os.path.getsize(full_path))
+                st = os.stat(full_path)
+                size = int(st.st_size)
+                mtime_ms = int(st.st_mtime * 1000)
             except OSError:
                 size = 0
+                mtime_ms = 0
             _, ext = os.path.splitext(fname)
             ext = ext.lower()
             src = _classify_galaxy_file(rel_posix, ext)
@@ -547,7 +550,7 @@ def _build_local_galaxy(max_files: int) -> dict:
             jy = (int.from_bytes(fh[4:8], "big") / 0xFFFFFFFF - 0.5) * 0.35
             jz = (int.from_bytes(fh[8:12], "big") / 0xFFFFFFFF - 0.5) * 0.22
 
-            files.append({
+            entry = {
                 "n": fname,
                 "p": rel_posix,
                 "ext": ext,
@@ -556,7 +559,10 @@ def _build_local_galaxy(max_files: int) -> dict:
                 "x": round(bx + jx, 5),
                 "y": round(by + jy, 5),
                 "z": round(bz + jz, 5),
-            })
+            }
+            if mtime_ms > 0:
+                entry["m"] = mtime_ms
+            files.append(entry)
 
     sources = {}
     for key, (label, color) in _GALAXY_SOURCE_META.items():

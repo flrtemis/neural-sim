@@ -167,6 +167,8 @@ def main() -> int:
             "/static/js/audio_input.js",
             "/static/js/brain3d.js",
             "/static/js/charts.js",
+            "/static/js/file_galaxy.js",
+            "/static/js/file_galaxy_core.js",
             "/static/vendor/three.module.min.js",
             "/static/vendor/OrbitControls.js",
             "/static/vendor/addons/controls/PointerLockControls.js",
