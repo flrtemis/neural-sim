@@ -25,7 +25,7 @@
   - 6-tab observatory served at `/` with vendored Three.js 0.170.0 + OrbitControls (plus Canvas2D fallback), AI Brain ↔ 3D Transformer Lattice GLSL morph, live MRI cross-section slice, TMS shockwaves, click-to-stimulate raycasting, 70+ searchable live metrics, Transformer interpretability lab, Bio Cortex & pharmacology lab, Self-Modify Pareto/population rack, Cognitive Dataset Analyzer with 1-click train, Experiment Recorder & Comparator, and optional Web Audio EEG sonification.
   - Preserved `/3d` (`dashboard_3d.html`) and `/audio-dream-lab` (`audio_dream_lab.html` + `session_validation.js`).
   - Polite ambient idle bio loop pauses when zero WebSocket clients are connected.
-- **Hugging Face Space & Docker Packaging**: Added `Dockerfile` (port `7860`, non-root user, healthcheck), `requirements.txt`, `requirements-gpu.txt`, `.gitignore`, `.dockerignore`, HF Space YAML frontmatter in `README.md`, `scripts/deploy_hf_space.sh`, and `.github/workflows/deploy-hf-space.yml`.
+- **Dependencies & Ignore Rules**: Added `requirements.txt`, `requirements-gpu.txt`, and `.gitignore`.
 - **Automated Verification (`tests/test_neural_sim.py`)**: Added 10 pytest integration & mathematical verification tests covering biophysics, finite-difference gradients, convergence, interpretability, checkpoints, CKA, bridge coupling, self-modification, and FastAPI REST + WebSocket endpoints (alongside the existing 7 Node `session_validation.test.cjs` tests).
 
 ---
