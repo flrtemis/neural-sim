@@ -538,8 +538,8 @@ def _build_local_galaxy(max_files: int) -> dict:
             counts[src] = counts.get(src, 0) + 1
 
             # Deterministic directory-clustered coordinates for the 4-arm spiral remap
-            dh = hashlib.sha256(f"{src}:{rel_dir}".encode("utf-8")).digest()
-            fh = hashlib.sha256(rel_posix.encode("utf-8")).digest()
+            dh = hashlib.sha256(f"{src}:{rel_dir}".encode("utf-8", errors="replace")).digest()
+            fh = hashlib.sha256(rel_posix.encode("utf-8", errors="replace")).digest()
             bx = int.from_bytes(dh[0:4], "big") / 0xFFFFFFFF
             by = int.from_bytes(dh[4:8], "big") / 0xFFFFFFFF
             bz = int.from_bytes(dh[8:12], "big") / 0xFFFFFFFF
