@@ -7,7 +7,7 @@ on:
       - arena/694f85d5-neural-sim
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: build-windows-${{ github.ref }}
@@ -76,3 +76,58 @@ jobs:
             dist/NeuralSim.exe.sha256
           if-no-files-found: error
           retention-days: 90
+
+      - name: Publish permanent public GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = "v2.0.0"
+          $item = Get-Item "dist/NeuralSim.exe"
+          $mb = [math]::Round($item.Length / 1MB, 1)
+          $hash = (Get-FileHash -Path $item.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          $directUrl = "https://github.com/$env:GITHUB_REPOSITORY/releases/latest/download/NeuralSim.exe"
+
+          $notes = @"
+          ### [Download NeuralSim.exe ($mb MB — Windows 64-bit)]($directUrl)
+
+          Free, open-source, runs completely on your own PC — no account, no unzipping, no Python install, no API key, and works offline.
+
+          #### How to run
+          1. Click the **Download NeuralSim.exe** link above.
+          2. Double-click **NeuralSim.exe** once it finishes downloading. *(If Windows shows a screen saying it protected your PC because this is a free, unsigned app, click **More info** and then **Run anyway**.)*
+          3. Wait a few seconds — Neural-Sim will open automatically in your web browser. Close the window whenever you are finished.
+
+          <details>
+          <summary>Advanced options & file details</summary>
+
+          - **File:** ``NeuralSim.exe`` ($($item.Length) bytes / $mb MB)
+          - **SHA-256:** ``$hash``
+          - **Commit:** ``$env:GITHUB_SHA``
+          - **Included:** Full Neural-Sim v2 Observatory (1,090-neuron spiking cortex + pure-NumPy Transformer), offline 3D view (``/3d``), Audio Dream Lab (``/audio-dream-lab``), and local audio upload.
+          - **Run without auto-opening a browser / for other local apps:** ``NeuralSim.exe --no-browser --host 0.0.0.0 --port 7860``
+          - **Custom settings:** Place a ``config.yaml`` file next to ``NeuralSim.exe``, or pass ``--config path\to\config.yaml``.
+          - **Optional PyTorch GPU fine-tuning:** Not bundled inside the standalone executable; run from source with ``requirements-gpu.txt``.
+          </details>
+          "@
+          $notes | Set-Content -Path "dist/release-notes.md" -Encoding utf8
+
+          $prev = $ErrorActionPreference
+          $ErrorActionPreference = "Continue"
+          gh release view $tag > $null 2>&1
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $prev
+
+          if ($exists) {
+            gh release upload $tag dist/NeuralSim.exe dist/NeuralSim.exe.sha256 --clobber
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            gh release edit $tag --title "Neural-Sim v2.0.0 (Windows)" --notes-file dist/release-notes.md --latest
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            gh release create $tag dist/NeuralSim.exe dist/NeuralSim.exe.sha256 `
+              --target "$env:GITHUB_SHA" `
+              --title "Neural-Sim v2.0.0 (Windows)" `
+              --notes-file dist/release-notes.md `
+              --latest
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }

@@ -1,5 +1,7 @@
 # Neural-Sim v2 — Coupled Bio-Digital Mind Observatory
 
+**[Download NeuralSim.exe for Windows (direct download — no login, no unzipping, works offline)](https://github.com/flrtemis/neural-sim/releases/latest/download/NeuralSim.exe)** · [All release notes](https://github.com/flrtemis/neural-sim/releases/latest)
+
 **Neural-Sim v2** runs two genuinely simulated, bidirectionally coupled neural systems side-by-side in real time inside a unified web observatory — with **zero required GPU or external model downloads** for instant CPU & Hugging Face Spaces deployment, plus full optional PyTorch/HuggingFace LoRA support for large GPU models (Qwen3-8B, Llama3, GPT-2).
 
 ## What's Inside
@@ -68,7 +70,7 @@ python launch.py --backend torch --model /path/to/Qwen3-8B
   NeuralSim.exe --version
   ```
   You can also drop a custom `config.yaml` next to `NeuralSim.exe` to override the bundled defaults without rebuilding, or set `NEURAL_SIM_NO_BROWSER=1`.
-- **Download from GitHub Actions:** The `.github/workflows/build-windows.yml` workflow builds, tests, and uploads `NeuralSim.exe` plus `NeuralSim.exe.sha256` as the `NeuralSim-windows-x64` artifact on `windows-latest`. *(Because it is unsigned, Windows SmartScreen may show a warning until you click **More info → Run anyway**.)*
+- **Direct download (no GitHub account, no unzipping, never expires):** Download **`NeuralSim.exe`** directly from the [latest GitHub Release](https://github.com/flrtemis/neural-sim/releases/latest) ([1-click download](https://github.com/flrtemis/neural-sim/releases/latest/download/NeuralSim.exe)). *(Because it is free and unsigned, Windows may show a prompt — click **More info → Run anyway**.)*
 - **Build locally on Windows (from source):**
   ```bat
   scripts\build_windows.bat
