@@ -6,6 +6,7 @@ import {
 } from "./charts.js";
 import { HYPERPARAM_SPECS, METRICS_CATALOG, METRIC_CATEGORIES, extractScalar } from "./metrics_catalog.js";
 import { NeuroSonifier } from "./sonify.js";
+import { LocalAudioAnalyzer, describeAudioSample, isAudioFile } from "./audio_input.js";
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -65,6 +66,12 @@ let wsRetry = 1000;
 const eegScope = new EEGScope(200);
 const spikeRaster = new SpikeRaster(180);
 const sonifier = new NeuroSonifier();
+let audioAnalyzer = null;
+let audioDrive3D = true;
+let audioFeedCortex = false;
+let audioWasActive = false;
+let lastAudioUiAt = 0;
+let lastAudioWsAt = 0;
 let landscapeViewer = null;
 let dirtyRender = false;
 let lastFrameAt = 0;
@@ -106,6 +113,12 @@ function switchTab(name) {
   state.activeTab = name;
   document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
   document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === `view-${name}`));
+  if (name === "audio") {
+    const frame = $("iframe-audio-lab");
+    if (frame && !frame.getAttribute("src") && frame.dataset.src) {
+      frame.setAttribute("src", frame.dataset.src);
+    }
+  }
   requestAnimationFrame(() => renderActiveTab(true));
 }
 
@@ -709,8 +722,87 @@ function renderActiveTab(force = false) {
   updateMetricInspector();
 }
 
+function sendAudioFeaturesWS(sample, active = true) {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  if (!active || !sample) {
+    ws.send(JSON.stringify({ type: "audio_features", active: false }));
+    return;
+  }
+  ws.send(JSON.stringify({
+    type: "audio_features",
+    active: true,
+    energy: Number(sample.energy.toFixed(4)),
+    low: Number(sample.low.toFixed(4)),
+    mid: Number(sample.mid.toFixed(4)),
+    high: Number(sample.high.toFixed(4)),
+    flux: Number(sample.flux.toFixed(4)),
+    activation: Number(sample.activation.toFixed(4)),
+  }));
+}
+
+function updateAudioMeters(sample) {
+  const vals = sample
+    ? { energy: sample.energy, low: sample.low, mid: sample.mid, high: sample.high, flux: sample.flux, act: sample.activation }
+    : { energy: 0, low: 0, mid: 0, high: 0, flux: 0, act: 0 };
+  for (const [k, v] of Object.entries(vals)) {
+    const fill = $(`am-${k}`), lbl = $(`amv-${k}`);
+    if (fill) fill.style.width = `${Math.round(v * 100)}%`;
+    if (lbl) lbl.textContent = v.toFixed(2);
+  }
+  const tag = $("audio-state-tag");
+  if (tag && audioAnalyzer?.fileName) {
+    const desc = describeAudioSample(sample);
+    tag.style.display = "inline-flex";
+    tag.textContent = desc.tag;
+  }
+}
+
+function updateAudioPrivacyPill() {
+  const pill = $("audio-privacy-pill");
+  if (!pill) return;
+  if (audioFeedCortex) {
+    pill.textContent = "Local audio · sending 6 band numbers";
+    pill.classList.add("streaming");
+  } else {
+    pill.textContent = "Local only · no upload";
+    pill.classList.remove("streaming");
+  }
+}
+
+function loadLocalAudioFile(file) {
+  if (!file || !audioAnalyzer) return;
+  audioAnalyzer.loadFile(file);
+  $("audio-deck-title").textContent = file.name;
+  $("audio-deck-sub").textContent = "Loaded locally in your browser (never uploaded). Press Play to drive the 3D brains.";
+  $("audio-deck-player").hidden = false;
+  updateAudioMeters(null);
+  switchTab("observatory");
+  logEvent("AUDIO", `Loaded local track “${file.name}” (browser-only)`, "bio");
+  toast(`Loaded “${file.name}” locally — press Play!`, "ok");
+}
+
 function rafTick(now) {
   requestAnimationFrame(rafTick);
+  if (audioAnalyzer && audioAnalyzer.isPlaying()) {
+    const sample = audioAnalyzer.readFeatures();
+    if (sample) {
+      audioWasActive = true;
+      if (stage) stage.setAudioFeatures(audioDrive3D ? sample : null);
+      if (now - lastAudioUiAt >= 80) {
+        lastAudioUiAt = now;
+        updateAudioMeters(sample);
+      }
+      if (audioFeedCortex && now - lastAudioWsAt >= 160) {
+        lastAudioWsAt = now;
+        sendAudioFeaturesWS(sample, true);
+      }
+    }
+  } else if (audioWasActive) {
+    audioWasActive = false;
+    if (stage) stage.setAudioFeatures(null);
+    updateAudioMeters(null);
+    if (audioFeedCortex) sendAudioFeaturesWS(null, false);
+  }
   if ((dirtyRender && now - lastFrameAt >= 85) || (state.activeTab === "bio" && now - lastFrameAt >= 120)) {
     dirtyRender = false;
     lastFrameAt = now;
@@ -796,6 +888,10 @@ async function toggleAblate(layer, head) {
 
 // ── Dataset Analyzer ───────────────────────────────────────────────
 async function runDatasetFile(file) {
+  if (isAudioFile(file)) {
+    loadLocalAudioFile(file);
+    return;
+  }
   const fd = new FormData();
   fd.append("file", file);
   toast(`Analyzing ${file.name}…`);
@@ -972,8 +1068,8 @@ function bindUI() {
   window.addEventListener("keydown", (e) => {
     if (e.key === "Escape") return closeModal();
     if (["INPUT", "TEXTAREA", "SELECT"].includes(e.target.tagName)) return;
-    const tabs = ["observatory", "diagnostics", "transformer", "bio", "selfmod", "datasets"];
-    if (e.key >= "1" && e.key <= "6") switchTab(tabs[Number(e.key) - 1]);
+    const tabs = ["observatory", "diagnostics", "transformer", "bio", "selfmod", "datasets", "audio"];
+    if (e.key >= "1" && e.key <= "7") switchTab(tabs[Number(e.key) - 1]);
     if (e.key === " " && state.training.running) { e.preventDefault(); $("btn-pause-resume").click(); }
   });
 
@@ -1001,9 +1097,72 @@ function bindUI() {
       toast(`Sleep consolidation done (AI ${r.ai?.steps || 0} steps)`, "ok");
     } catch (e) { toast(e.message, "err"); }
   });
+  $("btn-upload-audio").addEventListener("click", () => $("file-audio-local").click());
+  $("btn-ds-audio").addEventListener("click", () => $("file-audio-local").click());
+  $("btn-open-audio-tab").addEventListener("click", () => switchTab("audio"));
+  $("btn-open-audio-tab-ds").addEventListener("click", () => switchTab("audio"));
+
+  const faudio = $("file-audio-local");
+  faudio.addEventListener("change", (e) => {
+    const f = e.target.files && e.target.files[0];
+    if (f) loadLocalAudioFile(f);
+    e.target.value = "";
+  });
+  const adeck = $("audio-deck");
+  adeck.addEventListener("dragover", (e) => { e.preventDefault(); adeck.classList.add("drag"); });
+  adeck.addEventListener("dragleave", () => adeck.classList.remove("drag"));
+  adeck.addEventListener("drop", (e) => {
+    e.preventDefault();
+    adeck.classList.remove("drag");
+    const f = e.dataTransfer?.files?.[0];
+    if (!f) return;
+    if (!isAudioFile(f)) {
+      toast("Drop an audio file (MP3, WAV, OGG, FLAC, M4A) — or use Datasets & Runs for CSV/JSON.", "warn");
+      return;
+    }
+    loadLocalAudioFile(f);
+  });
+  $("chk-audio-3d").addEventListener("change", (e) => {
+    audioDrive3D = e.target.checked;
+    if (!audioDrive3D && stage) stage.setAudioFeatures(null);
+  });
+  $("chk-audio-cortex").addEventListener("change", (e) => {
+    audioFeedCortex = e.target.checked;
+    updateAudioPrivacyPill();
+    if (!audioFeedCortex) sendAudioFeaturesWS(null, false);
+  });
+  $("btn-audio-clear").addEventListener("click", () => {
+    if (audioAnalyzer) audioAnalyzer.clear();
+    audioWasActive = false;
+    if (stage) stage.setAudioFeatures(null);
+    if (audioFeedCortex) sendAudioFeaturesWS(null, false);
+    $("audio-deck-player").hidden = true;
+    $("audio-state-tag").style.display = "none";
+    $("audio-deck-title").textContent = "Audio-Reactive Input";
+    $("audio-deck-sub").textContent = "Choose or drop a local audio file (MP3, WAV, OGG, FLAC, M4A) to drive the 3D brains in real time. Audio stays in your browser.";
+    updateAudioMeters(null);
+  });
+  $("audio-player").addEventListener("play", async () => {
+    try {
+      await audioAnalyzer?.ensureGraph();
+      $("audio-deck-sub").textContent = "Playing locally in your browser — extracting RMS energy, low/mid/high bands, and spectral flux.";
+    } catch (err) {
+      toast(err.message || "Unable to start Web Audio analysis", "err");
+    }
+  });
+  $("audio-player").addEventListener("pause", () => {
+    if (audioAnalyzer?.fileName) $("audio-deck-sub").textContent = "Paused · press Play to resume live analysis.";
+  });
+  $("audio-player").addEventListener("ended", () => {
+    if (audioAnalyzer?.fileName) $("audio-deck-sub").textContent = "Playback finished · replay or choose another local audio file.";
+  });
+  $("audio-player").addEventListener("error", () => {
+    if (audioAnalyzer?.fileName) toast("Could not decode that audio file in this browser.", "err");
+  });
+
   $("btn-sonify").addEventListener("click", () => {
     const on = sonifier.toggle();
-    $("btn-sonify").textContent = on ? "♪ Audio On" : "♪ Audio Off";
+    $("btn-sonify").textContent = on ? "♪ EEG Synth On" : "♪ EEG Synth Off";
     $("btn-sonify").classList.toggle("active", on);
   });
   $("btn-help").addEventListener("click", () => {
@@ -1017,7 +1176,7 @@ function bindUI() {
         <li><strong>Neuro-Bridge</strong> — Closed-loop modulation between AI loss/entropy/gradients and Bio neuromodulators/criticality/lobe currents.</li>
         <li><strong>Self-Modify Engine</strong> — Hybrid diagnostic planner, RBF Gaussian Process Expected Improvement, multi-objective Pareto front, evolutionary population, delayed confidence scoring, and auto-rollback.</li>
       </ul>
-      <p class="card-sub">Shortcuts: <code>1–6</code> switch views · <code>Space</code> pause/resume · <code>Esc</code> close dialog · Click the Bio brain to deliver a live TMS pulse.</p>
+      <p class="card-sub">Shortcuts: <code>1–7</code> switch views · <code>Space</code> pause/resume · <code>Esc</code> close dialog · Click the Bio brain to deliver a live TMS pulse.</p>
       <p class="card-sub">Interactive OpenAPI docs available at <a href="/docs" target="_blank">/docs</a> · GPU/PyTorch mode: <code>python launch.py --backend torch --model &lt;path-or-hf-id&gt;</code></p>
     `);
   });
@@ -1369,6 +1528,7 @@ async function boot() {
   buildDiagnosticsWidgets();
   buildBioWidgets();
   buildHyperparamRack();
+  audioAnalyzer = new LocalAudioAnalyzer($("audio-player"));
   bindUI();
 
   const urlPts = Number(new URLSearchParams(window.location.search).get("brainPoints")) || 8192;

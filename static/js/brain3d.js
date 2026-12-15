@@ -295,6 +295,11 @@ export class DualBrainStage {
     this._clockStart = performance.now();
     this._bioAct = [0.35, 0.35, 0.35, 0.35, 0.35, 0.4, 0.3];
     this._aiAct = [0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.3];
+    this._bioActOut = [...this._bioAct];
+    this._aiActOut = [...this._aiAct];
+    this._audio = null;
+    this._lastAudio = null;
+    this._audioMix = 0.0;
     this._lesions = [0, 0, 0, 0, 0, 0, 0];
     this._sleep = 0;
     this._a2bFlux = 0.25;
@@ -628,6 +633,14 @@ export class DualBrainStage {
   triggerSelfModifyRipple() {
     this._rippleTime = (performance.now() - this._clockStart) / 1000;
   }
+  setAudioFeatures(sample) {
+    if (sample && Number.isFinite(sample.energy)) {
+      this._audio = sample;
+      this._lastAudio = sample;
+    } else {
+      this._audio = null;
+    }
+  }
   updateMetrics(ai, bio, bridge) {
     if (bio) {
       const lr = bio.lobe_rates || {};
@@ -697,9 +710,39 @@ export class DualBrainStage {
 
     this.morphCurrent += (this.morphTarget - this.morphCurrent) * 0.08;
 
+    const targetMix = this._audio ? 1.0 : 0.0;
+    this._audioMix += (targetMix - this._audioMix) * (this._audio ? 0.22 : 0.07);
+    const activeAudio = this._audio || this._lastAudio;
+    if (this._audioMix > 0.004 && activeAudio) {
+      const s = activeAudio;
+      const m = this._audioMix;
+      const clamp01 = (v) => Math.max(0.08, Math.min(1.0, v));
+      // Same 7-lobe feature drive mapping as Audio Dream Lab
+      const drives = [
+        clamp01(0.08 + s.flux * 0.46 + s.high * 0.34 + s.activation * 0.22), // frontal
+        clamp01(0.08 + s.mid * 0.46 + s.energy * 0.28 + s.activation * 0.22), // parietal
+        clamp01(0.08 + s.low * 0.50 + s.activation * 0.36),                   // temporal
+        clamp01(0.08 + s.high * 0.54 + s.flux * 0.28),                        // occipital
+        clamp01(0.08 + s.activation * 0.76 + s.low * 0.16),                   // limbic
+        clamp01(0.08 + s.energy * 0.56 + s.low * 0.16),                       // thalamus
+        clamp01(0.08 + s.low * 0.52 + s.activation * 0.20),                   // cerebellum
+      ];
+      for (let i = 0; i < 7; i++) {
+        this._bioActOut[i] = this._bioAct[i] * (1 - m * 0.65) + drives[i] * (m * 0.65) + m * drives[i] * 0.28;
+        this._bioActOut[i] = Math.min(1.0, this._bioActOut[i]);
+        const aiDrive = drives[(i + 2) % 7];
+        this._aiActOut[i] = Math.min(1.0, this._aiAct[i] * (1 - m * 0.5) + aiDrive * (m * 0.65));
+      }
+    } else {
+      for (let i = 0; i < 7; i++) {
+        this._bioActOut[i] = this._bioAct[i];
+        this._aiActOut[i] = this._aiAct[i];
+      }
+    }
+
     const bu = this.bioPoints.material.uniforms;
     bu.uTime.value = t;
-    bu.uRegionAct.value = this._bioAct;
+    bu.uRegionAct.value = this._bioActOut;
     bu.uLesion.value = this._lesions;
     bu.uSliceAxis.value = this.sliceAxis;
     bu.uSlicePos.value = this.slicePos;
@@ -711,18 +754,19 @@ export class DualBrainStage {
     const au = this.aiPoints.material.uniforms;
     au.uTime.value = t;
     au.uMorph.value = this.morphCurrent;
-    au.uRegionAct.value = this._aiAct;
+    au.uRegionAct.value = this._aiActOut;
     au.uSliceAxis.value = this.sliceAxis;
     au.uSlicePos.value = this.slicePos;
     au.uRippleAge.value = t - this._rippleTime;
 
-    this.bioArcs.material.opacity = 0.06 + (this._bioAct[0] || 0.3) * 0.14;
-    this.aiArcs.material.opacity = (0.06 + (this._aiAct[0] || 0.3) * 0.16) * (1.0 - this.morphCurrent * 0.8);
+    const audioBoost = activeAudio ? this._audioMix * activeAudio.activation : 0;
+    this.bioArcs.material.opacity = 0.06 + (this._bioActOut[0] || 0.3) * 0.14 + audioBoost * 0.08;
+    this.aiArcs.material.opacity = (0.06 + (this._aiActOut[0] || 0.3) * 0.16 + audioBoost * 0.08) * (1.0 - this.morphCurrent * 0.8);
 
     // Update corpus callosum pulse beads
-    const hasBridge = this._a2bFlux + this._b2aFlux > 0.02;
-    this.callosumMat.opacity = hasBridge ? (0.08 + this._coherence * 0.22) : 0.03;
-    this.pulseMat.opacity = hasBridge ? (0.45 + Math.min(0.55, (this._a2bFlux + this._b2aFlux) * 0.6)) : 0.0;
+    const hasBridge = this._a2bFlux + this._b2aFlux + audioBoost > 0.02;
+    this.callosumMat.opacity = hasBridge ? Math.min(0.6, 0.08 + this._coherence * 0.22 + audioBoost * 0.18) : 0.03;
+    this.pulseMat.opacity = hasBridge ? Math.min(1.0, 0.45 + Math.min(0.55, (this._a2bFlux + this._b2aFlux + audioBoost) * 0.6)) : 0.0;
     if (hasBridge) {
       for (let i = 0; i < this._fibers.length; i++) {
         const f = this._fibers[i];

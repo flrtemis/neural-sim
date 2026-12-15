@@ -749,6 +749,142 @@ canvas.viz { display: block; width: 100%; border-radius: 8px; background: rgba(4
 .preset-btn strong { display: block; font-size: 11px; color: var(--text); }
 .preset-btn span { display: block; font-size: 9.5px; color: var(--muted); margin-top: 2px; line-height: 1.25; }
 
+/* ── Local Audio-Reactive Deck & Embedded Audio Dream Lab ───────── */
+.audio-deck {
+  margin-top: 12px;
+  padding: 10px 14px;
+  border-color: rgba(113, 226, 232, 0.22);
+  background: linear-gradient(135deg, rgba(16, 26, 46, 0.92), rgba(11, 18, 32, 0.96));
+  transition: border-color 0.16s ease, box-shadow 0.16s ease;
+}
+.audio-deck.drag {
+  border-color: rgba(56, 217, 245, 0.8);
+  box-shadow: 0 0 0 2px rgba(56, 217, 245, 0.18);
+}
+.audio-deck-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.audio-deck-info {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1 1 280px;
+}
+.audio-deck-icon {
+  width: 30px;
+  height: 30px;
+  flex: 0 0 auto;
+  border-radius: 9px;
+  display: grid;
+  place-items: center;
+  border: 1px solid rgba(113, 226, 232, 0.38);
+  background: rgba(56, 217, 245, 0.1);
+  color: #71e2e8;
+  font-size: 16px;
+}
+.audio-deck-info strong {
+  font-size: 12.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 340px;
+}
+.audio-privacy {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(52, 211, 153, 0.3);
+  background: rgba(52, 211, 153, 0.08);
+  color: #8ce9be;
+  font-size: 9.5px;
+  font-weight: 750;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+.audio-privacy.streaming {
+  border-color: rgba(251, 191, 36, 0.4);
+  background: rgba(251, 191, 36, 0.1);
+  color: #fde68a;
+}
+.audio-deck-actions { gap: 8px; flex-wrap: wrap; flex-shrink: 0; }
+.audio-deck-player {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+.audio-deck-player[hidden] { display: none; }
+.audio-deck-player audio {
+  height: 34px;
+  width: min(310px, 100%);
+  flex: 0 1 310px;
+}
+.audio-meters {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(66px, 1fr));
+  gap: 8px;
+  flex: 1 1 320px;
+}
+.audio-meter {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.audio-meter span {
+  font-size: 9px;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--muted);
+  font-weight: 700;
+}
+.audio-meter em {
+  font-style: normal;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+}
+.am-track {
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(148, 180, 232, 0.12);
+  overflow: hidden;
+}
+.am-fill {
+  height: 100%;
+  width: 0%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #38d9f5, #bd91ff);
+  transition: width 0.06s linear;
+}
+.audio-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--text-dim);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.audio-lab-frame {
+  display: block;
+  width: 100%;
+  height: calc(100vh - 185px);
+  min-height: 760px;
+  border: 0;
+  background: #090d16;
+}
+
 /* ── Responsive ─────────────────────────────────────────────────── */
 @media (max-width: 1160px) {
   .grid-obs-bottom { grid-template-columns: 1fr 1fr; }
@@ -756,6 +892,8 @@ canvas.viz { display: block; width: 100%; border-radius: 8px; background: rgba(4
 }
 @media (max-width: 760px) {
   .grid-obs-bottom, .grid-2 { grid-template-columns: 1fr; }
+  .audio-meters { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .audio-deck-player audio { width: 100%; flex-basis: 100%; }
   .stage-card { height: 340px; }
   .stage-label { min-width: 120px; padding: 5px 8px; }
   .topbar, .tabbar, .main { padding-left: 10px; padding-right: 10px; }

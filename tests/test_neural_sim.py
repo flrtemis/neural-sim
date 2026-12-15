@@ -273,11 +273,19 @@ def test_server_endpoints_and_websocket():
 
     server._initialized = False
     with TestClient(server.app) as client:
-        assert client.get("/").status_code == 200
-        assert "NEURAL-SIM" in client.get("/").text
+        home = client.get("/")
+        assert home.status_code == 200
+        assert "NEURAL-SIM" in home.text
+        assert 'id="file-audio-local"' in home.text
+        assert 'accept="audio/*"' in home.text
+        assert 'data-tab="audio"' in home.text
         assert client.get("/3d").status_code == 200
-        assert client.get("/audio-dream-lab").status_code == 200
+        assert client.get("/dashboard_3d.html").status_code == 200
+        adl = client.get("/audio-dream-lab")
+        assert adl.status_code == 200 and 'id="fileInput"' in adl.text and 'accept="audio/*"' in adl.text
+        assert client.get("/audio_dream_lab.html").status_code == 200
         assert client.get("/session_validation.js").status_code == 200
+        assert client.get("/static/js/audio_input.js").status_code == 200
 
         h = client.get("/api/health").json()
         assert h["status"] == "ok" and h["backend"] == "numpy-transformer"
@@ -339,11 +347,20 @@ def test_server_endpoints_and_websocket():
         assert any(e["id"] == exp["id"] for e in client.get("/api/experiments").json()["experiments"])
         assert client.delete(f"/api/experiments/{exp['id']}").status_code == 200
 
-        # WebSocket hello + ping
+        # WebSocket hello + ping + optional scalar audio_features drive
         with client.websocket_connect("/ws") as ws:
             hello = json.loads(ws.receive_text())
             assert hello["type"] == "hello"
             assert hello["bio_state"]["n_neurons"] == 1090
+            ws.send_text(json.dumps({
+                "type": "audio_features",
+                "energy": 0.8,
+                "low": 99.0,
+                "mid": -4.0,
+                "high": "bad",
+                "flux": 0.5,
+                "activation": 0.75,
+            }))
             ws.send_text(json.dumps({"type": "ping"}))
             for _ in range(5):
                 reply = json.loads(ws.receive_text())
@@ -351,6 +368,19 @@ def test_server_endpoints_and_websocket():
                     break
             else:
                 pytest.fail("Did not receive pong on WebSocket")
+            assert server._audio_drive is not None
+            assert server._audio_drive["low"] == 1.0
+            assert server._audio_drive["mid"] == 0.0
+            assert server._audio_drive["high"] == 0.0
+            drive = server._current_audio_drive()
+            assert drive is not None and drive[1]["temporal"] > 0.0
+            ws.send_text(json.dumps({"type": "audio_features", "active": False}))
+            ws.send_text(json.dumps({"type": "ping"}))
+            for _ in range(5):
+                reply = json.loads(ws.receive_text())
+                if reply["type"] == "pong":
+                    break
+            assert server._audio_drive is None
 
 
 def test_sanitize_json_handles_nan_and_inf():

@@ -4,6 +4,7 @@ server.py — Unified FastAPI + WebSocket server for Neural-Sim v2.
 Serves:
   - /                 -> Neural-Sim v2 Dual-Brain Observatory (static/index.html)
   - /3d               -> Walkable 3D ARTEMIS Command Center (dashboard_3d.html)
+  - /dashboard_3d.html-> Alias for /3d (used by Audio Dream Lab footer link)
   - /audio-dream-lab  -> Audio Dream Lab (audio_dream_lab.html)
   - /static/*         -> Modular frontend CSS/JS & vendored Three.js
   - /api/*            -> Training, inference, interpretability, bio interventions,
@@ -16,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import sys
 import time
 import uuid
@@ -66,6 +68,51 @@ _active_train_task: Optional[asyncio.Task] = None
 _ambient_task: Optional[asyncio.Task] = None
 _bio_lock = asyncio.Lock()
 _experiments: List[dict] = []
+_audio_drive: Optional[Dict[str, float]] = None
+_AUDIO_DRIVE_TTL = 1.5
+
+
+def _clamp01(val: Any) -> float:
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(f):
+        return 0.0
+    return max(0.0, min(1.0, f))
+
+
+def _current_audio_drive():
+    """Return optional transient (mod_delta, lobe_drive) from recent client scalar features."""
+    global _audio_drive
+    d = _audio_drive
+    if not d:
+        return None
+    if time.monotonic() - d["ts"] > _AUDIO_DRIVE_TTL:
+        _audio_drive = None
+        return None
+    e = d["energy"]
+    lo = d["low"]
+    mid = d["mid"]
+    hi = d["high"]
+    flux = d["flux"]
+    act = d["activation"]
+    lobe_drive = {
+        "temporal": 0.45 * lo + 0.35 * mid + 0.25 * act,
+        "thalamus": 0.45 * e + 0.20 * flux,
+        "limbic": 0.55 * act + 0.15 * lo,
+        "frontal": 0.35 * flux + 0.25 * hi,
+        "parietal": 0.30 * mid + 0.15 * e,
+        "occipital": 0.28 * hi + 0.15 * flux,
+        "cerebellum": 0.38 * lo + 0.15 * act,
+    }
+    mod_delta = {
+        "dopamine": 0.14 * act,
+        "acetylcholine": 0.16 * flux + 0.08 * mid,
+        "norepinephrine": 0.16 * e + 0.10 * flux,
+        "serotonin": 0.08 * (1.0 - flux) * e,
+    }
+    return mod_delta, lobe_drive
 
 
 def _load_default_config(path: Optional[Path] = None) -> dict:
@@ -284,9 +331,17 @@ async def _ambient_bio_loop() -> None:
                 continue
             if _trainer is not None and _trainer.state.running and not _trainer.state.paused:
                 continue
-            async with _bio_lock:
-                _bio_model.set_external_modulation(0.0, 0.0, 0.0, 0.0)
-                bio_dict = await loop.run_in_executor(None, _step_bio_sync, None, 4)
+            audio = _current_audio_drive()
+            if audio is not None:
+                a_mod, a_lobes = audio
+                a_curr = _bio_model.encode_lobe_drive(a_lobes) * 0.85
+                async with _bio_lock:
+                    _bio_model.set_external_modulation(**a_mod)
+                    bio_dict = await loop.run_in_executor(None, _step_bio_sync, a_curr, 4)
+            else:
+                async with _bio_lock:
+                    _bio_model.set_external_modulation(0.0, 0.0, 0.0, 0.0)
+                    bio_dict = await loop.run_in_executor(None, _step_bio_sync, None, 4)
             _last_bio_metrics = bio_dict
             if _bridge is not None:
                 gains = _bridge.compute_bio_to_ai(bio_dict)
@@ -354,6 +409,7 @@ async def index():
 
 
 @app.get("/3d")
+@app.get("/dashboard_3d.html")
 async def dashboard_3d():
     p = ROOT_DIR / "dashboard_3d.html"
     if p.exists():
@@ -1052,6 +1108,9 @@ async def websocket_endpoint(ws: WebSocket):
     finally:
         if ws in _ws_clients:
             _ws_clients.remove(ws)
+        if not _ws_clients:
+            global _audio_drive
+            _audio_drive = None
 
 
 async def _handle_ws_message(ws: WebSocket, msg: dict) -> None:
@@ -1090,6 +1149,20 @@ async def _handle_ws_message(ws: WebSocket, msg: dict) -> None:
             await _broadcast({"type": "bio_event", "event": "stimulate", **stim})
         except ValueError:
             pass
+    elif msg_type == "audio_features":
+        global _audio_drive
+        if msg.get("active") is False:
+            _audio_drive = None
+        else:
+            _audio_drive = {
+                "ts": time.monotonic(),
+                "energy": _clamp01(msg.get("energy", 0.0)),
+                "low": _clamp01(msg.get("low", 0.0)),
+                "mid": _clamp01(msg.get("mid", 0.0)),
+                "high": _clamp01(msg.get("high", 0.0)),
+                "flux": _clamp01(msg.get("flux", 0.0)),
+                "activation": _clamp01(msg.get("activation", 0.0)),
+            }
     elif msg_type == "request_self_modify" and _self_modify and _trainer:
         ai = _last_ai_metrics or {"step": _trainer.state.step, "loss": _trainer.state.total_loss}
         mod = await _self_modify.evaluate(ai, _last_bio_metrics or {})
@@ -1125,6 +1198,11 @@ def _make_metrics_callback(text: str):
             tok_curr = _bio_model.encode_text_to_current(token_ids)
             lobe_curr = _bio_model.encode_lobe_drive(lobe_drive)
             total_curr = tok_curr * 0.55 + lobe_curr * 0.65
+            audio = _current_audio_drive()
+            if audio is not None:
+                a_mod, a_lobes = audio
+                total_curr = total_curr + _bio_model.encode_lobe_drive(a_lobes) * 0.55
+                mod_drive = {k: float(mod_drive.get(k, 0.0)) + a_mod.get(k, 0.0) for k in ("dopamine", "acetylcholine", "norepinephrine", "serotonin")}
             async with _bio_lock:
                 _bio_model.set_external_modulation(**mod_drive)
                 bio_dict = await loop.run_in_executor(None, _step_bio_sync, total_curr, 5)

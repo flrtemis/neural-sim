@@ -40,7 +40,8 @@
       <button class="btn sm" id="btn-pause-resume" disabled>⏸ Pause</button>
       <button class="btn danger sm" id="btn-stop" disabled>■ Stop</button>
       <button class="btn opt sm" id="btn-sleep-top" title="Coordinated NREM slow-wave replay consolidation">☾ Sleep Replay</button>
-      <button class="btn ghost sm" id="btn-sonify" title="Toggle gentle EEG Web Audio sonification">♪ Audio Off</button>
+      <button class="btn bio sm" id="btn-upload-audio" title="Load a local audio file (stays in your browser — never uploaded)">＋ Audio</button>
+      <button class="btn ghost sm" id="btn-sonify" title="Toggle gentle EEG Web Audio synthesizer">♪ EEG Synth Off</button>
     </div>
   </header>
 
@@ -53,10 +54,11 @@
       <button class="tab-btn" data-tab="bio">Bio Cortex &amp; Pharm <span class="kbd">4</span></button>
       <button class="tab-btn" data-tab="selfmod">Self-Modify <span class="kbd">5</span></button>
       <button class="tab-btn" data-tab="datasets">Datasets &amp; Runs <span class="kbd">6</span></button>
+      <button class="tab-btn" data-tab="audio">Audio Dream Lab <span class="kbd">7</span></button>
     </div>
     <div class="ext-links">
       <a class="ext-link" href="/3d" target="_blank" rel="noopener">↗ 3D Walkable Lab</a>
-      <a class="ext-link" href="/audio-dream-lab" target="_blank" rel="noopener">↗ Audio Dream Lab</a>
+      <a class="ext-link" href="/audio-dream-lab" target="_blank" rel="noopener">↗ Audio Lab Standalone</a>
       <button class="ext-link" id="btn-help" style="cursor:pointer;">? About / API</button>
     </div>
   </nav>
@@ -118,6 +120,48 @@
             </select>
           </div>
           <div class="stage-hint">Drag to orbit · Scroll to zoom · Click Bio brain for live TMS pulse</div>
+        </div>
+      </div>
+
+      <!-- Local Audio-Reactive Input Strip -->
+      <div class="card audio-deck" id="audio-deck" aria-label="Local audio file input">
+        <div class="audio-deck-bar">
+          <div class="audio-deck-info">
+            <span class="audio-deck-icon" aria-hidden="true">∿</span>
+            <div style="min-width:0;">
+              <div class="row" style="gap:8px;flex-wrap:wrap;">
+                <strong id="audio-deck-title">Audio-Reactive Input</strong>
+                <span class="audio-privacy" id="audio-privacy-pill">Local only · no upload</span>
+                <span class="badge opt" id="audio-state-tag" style="display:none;">STANDBY</span>
+              </div>
+              <div class="card-sub" id="audio-deck-sub">Choose or drop a local audio file (MP3, WAV, OGG, FLAC, M4A) to drive the 3D brains in real time. Audio stays in your browser.</div>
+            </div>
+          </div>
+          <div class="row audio-deck-actions">
+            <input type="file" id="file-audio-local" accept="audio/*" hidden />
+            <label class="btn primary sm" for="file-audio-local" style="cursor:pointer;">＋ Choose audio</label>
+            <button class="btn ghost sm" id="btn-open-audio-tab" type="button" title="Open the full Audio Dream Lab with felt-peak markers, timeline, and JSON export/import">Full Audio Dream Lab</button>
+          </div>
+        </div>
+        <div class="audio-deck-player" id="audio-deck-player" hidden>
+          <audio id="audio-player" controls preload="metadata" aria-label="Local audio playback"></audio>
+          <div class="audio-meters" aria-label="Live audio feature levels">
+            <div class="audio-meter"><span>Energy</span><div class="am-track"><div class="am-fill" id="am-energy"></div></div><em id="amv-energy">0.00</em></div>
+            <div class="audio-meter"><span>Low</span><div class="am-track"><div class="am-fill" id="am-low"></div></div><em id="amv-low">0.00</em></div>
+            <div class="audio-meter"><span>Mid</span><div class="am-track"><div class="am-fill" id="am-mid"></div></div><em id="amv-mid">0.00</em></div>
+            <div class="audio-meter"><span>High</span><div class="am-track"><div class="am-fill" id="am-high"></div></div><em id="amv-high">0.00</em></div>
+            <div class="audio-meter"><span>Flux</span><div class="am-track"><div class="am-fill" id="am-flux"></div></div><em id="amv-flux">0.00</em></div>
+            <div class="audio-meter"><span>Act</span><div class="am-track"><div class="am-fill" id="am-act"></div></div><em id="amv-act">0.00</em></div>
+          </div>
+          <div class="row" style="gap:10px;flex-wrap:wrap;flex-shrink:0;">
+            <label class="audio-toggle" title="Animate the dual 3D brain point clouds from live browser audio features">
+              <input type="checkbox" id="chk-audio-3d" checked /> Drive 3D Brains
+            </label>
+            <label class="audio-toggle" title="Optional: sends only 6 numeric band levels (0–1) over WebSocket to stimulate the spiking cortex — your audio file is never uploaded">
+              <input type="checkbox" id="chk-audio-cortex" /> Feed Cortex <span class="card-sub">(6 numbers)</span>
+            </label>
+            <button class="btn ghost sm" id="btn-audio-clear" type="button" title="Unload audio file">✕ Clear</button>
+          </div>
         </div>
       </div>
 
@@ -585,14 +629,15 @@
             <div class="card-body stack" style="gap:10px;">
               <div class="dropzone" id="ds-dropzone">
                 <div style="font-size:20px;margin-bottom:4px;">◈</div>
-                <div><strong>Drop a CSV, JSON, TSV, or TXT file</strong> or click to browse</div>
-                <div class="card-sub" style="margin-top:3px;">Streams through encoding → pattern detection → integration → consolidation → insight</div>
-                <input type="file" id="file-dataset" accept=".csv,.json,.jsonl,.tsv,.txt,.py,.md" hidden />
+                <div><strong>Drop a CSV, JSON, TSV, TXT, or audio file</strong> or click to browse</div>
+                <div class="card-sub" style="margin-top:3px;">Data files stream through 5 cognitive phases · Audio files open locally in your browser (never uploaded)</div>
+                <input type="file" id="file-dataset" accept=".csv,.json,.jsonl,.tsv,.txt,.py,.md,audio/*" hidden />
               </div>
               <div class="row">
                 <span class="card-sub">Built-in samples:</span>
                 <button class="btn sm" data-sample-ds="eeg_sleep_study.csv">eeg_sleep_study.csv</button>
                 <button class="btn sm" data-sample-ds="neural_scaling.json">neural_scaling.json</button>
+                <button class="btn bio sm" id="btn-ds-audio" type="button">＋ Load Audio File</button>
               </div>
               <div id="ds-result" style="display:none;" class="stack">
                 <div class="row-between">
@@ -634,7 +679,10 @@
                   <strong>Audio Dream Lab</strong>
                   <div class="card-sub">Private local-only Web Audio visualizer with felt-peak markers &amp; validated JSON session export/import.</div>
                 </div>
-                <a class="btn bio sm" href="/audio-dream-lab" target="_blank" rel="noopener">Open Audio Lab ↗</a>
+                <div class="row">
+                  <button class="btn bio sm" id="btn-open-audio-tab-ds" type="button">Open Tab</button>
+                  <a class="btn ghost sm" href="/audio-dream-lab" target="_blank" rel="noopener">Standalone ↗</a>
+                </div>
               </div>
             </div>
           </div>
@@ -672,6 +720,23 @@
             </div>
           </div>
         </div>
+      </div>
+    </section>
+
+    <!-- ══════════════════════════════════════════════════════════════ -->
+    <!-- 7. AUDIO DREAM LAB (EMBEDDED LOCAL-ONLY PROTOTYPE)             -->
+    <!-- ══════════════════════════════════════════════════════════════ -->
+    <section class="view" id="view-audio">
+      <div class="card" style="overflow:hidden;">
+        <div class="card-head" style="padding:10px 14px;border-bottom:1px solid var(--line);">
+          <div class="row" style="gap:10px;flex-wrap:wrap;">
+            <div class="card-title"><span class="dot bio"></span>Audio Dream Lab</div>
+            <span class="audio-privacy">Local only · no upload</span>
+            <span class="card-sub">Full synchrony prototype from the previous branch: procedural audio field, 8,192-point brain cloud, felt-peak markers, 60 s timeline, and validated JSON session export/import.</span>
+          </div>
+          <a class="btn ghost sm" href="/audio-dream-lab" target="_blank" rel="noopener">Open standalone ↗</a>
+        </div>
+        <iframe id="iframe-audio-lab" class="audio-lab-frame" data-src="/audio_dream_lab.html" title="Audio Dream Lab — Local audio synchrony prototype"></iframe>
       </div>
     </section>
   </main>
