@@ -1,0 +1,790 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#090d16">
+<title>Music as a Gateway — Audio Dream Lab</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #090d16;
+    --panel: #101725;
+    --panel-2: #141e30;
+    --line: rgba(171, 192, 230, .13);
+    --text: #edf3ff;
+    --muted: #92a0b8;
+    --cyan: #71e2e8;
+    --blue: #8199ff;
+    --violet: #bd91ff;
+    --amber: #ffc887;
+    --green: #9de4c0;
+    --radius: 18px;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    background:
+      radial-gradient(ellipse at 75% -20%, rgba(72, 95, 186, .22), transparent 42rem),
+      radial-gradient(ellipse at -10% 55%, rgba(40, 124, 143, .12), transparent 34rem),
+      var(--bg);
+    color: var(--text);
+    font: 15px/1.55 ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  }
+  button, input { font: inherit; }
+  .shell { width: min(1180px, calc(100% - 36px)); margin: 0 auto; padding: 24px 0 48px; }
+  .topbar { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 34px; }
+  .brand { display: flex; align-items: center; gap: 11px; color: #c5d4ee; font-size: 11px; font-weight: 800; letter-spacing: .16em; text-transform: uppercase; }
+  .brand-mark { display: grid; width: 27px; height: 27px; place-items: center; border: 1px solid rgba(113,226,232,.42); border-radius: 9px; color: var(--cyan); font-size: 15px; }
+  .privacy { border: 1px solid rgba(157,228,192,.22); border-radius: 999px; padding: 6px 10px; color: var(--green); font-size: 10px; font-weight: 800; letter-spacing: .11em; text-transform: uppercase; }
+  .hero { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(250px, .8fr); align-items: end; gap: 34px; margin-bottom: 25px; }
+  .eyebrow { margin: 0 0 10px; color: var(--cyan); font-size: 11px; font-weight: 800; letter-spacing: .16em; text-transform: uppercase; }
+  h1 { max-width: 720px; margin: 0; font-size: clamp(38px, 6vw, 68px); line-height: .98; letter-spacing: -.055em; font-weight: 750; }
+  h1 span { color: transparent; background: linear-gradient(100deg, var(--cyan), #a6b5ff 56%, var(--violet)); background-clip: text; -webkit-background-clip: text; }
+  .hero-copy { margin: 16px 0 0; max-width: 660px; color: #b0bdd2; font-size: 16px; }
+  .claim-box { padding: 17px 19px; border: 1px solid var(--line); border-radius: var(--radius); background: rgba(16,23,37,.72); color: var(--muted); font-size: 13px; }
+  .claim-box strong { display: block; margin-bottom: 5px; color: var(--text); font-size: 12px; letter-spacing: .08em; text-transform: uppercase; }
+  .claim-box p { margin: 0; }
+  .notice { display: flex; gap: 12px; align-items: flex-start; margin: 22px 0 20px; padding: 13px 16px; border: 1px solid rgba(255,200,135,.2); border-radius: 13px; background: rgba(255,200,135,.055); color: #d4c4ad; font-size: 12px; }
+  .notice b { color: var(--amber); white-space: nowrap; }
+  .card { border: 1px solid var(--line); border-radius: var(--radius); background: linear-gradient(145deg, rgba(20,30,48,.92), rgba(13,20,32,.96)); box-shadow: 0 18px 45px rgba(0,0,0,.12); }
+  .card-head { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 17px 19px 0; }
+  .card-head h2, .card-head h3 { margin: 0; font-size: 13px; font-weight: 750; letter-spacing: .04em; }
+  .kicker { color: var(--muted); font-size: 10px; font-weight: 750; letter-spacing: .12em; text-transform: uppercase; }
+  .upload-card { padding: 19px; margin-bottom: 16px; }
+  .upload-row { display: flex; align-items: center; justify-content: space-between; gap: 18px; }
+  .upload-copy { min-width: 0; }
+  .upload-copy strong { display: block; margin-bottom: 3px; font-size: 14px; }
+  .upload-copy span { display: block; color: var(--muted); font-size: 12px; }
+  .file-control { position: relative; flex: 0 0 auto; }
+  .file-control input { position: absolute; width: 1px; height: 1px; opacity: 0; }
+  .file-label, .button { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 39px; padding: 9px 14px; border: 1px solid rgba(129,153,255,.35); border-radius: 11px; background: rgba(129,153,255,.12); color: #dce4ff; font-size: 12px; font-weight: 750; cursor: pointer; transition: .18s ease; }
+  .file-label:hover, .button:hover:not(:disabled) { transform: translateY(-1px); border-color: rgba(113,226,232,.65); background: rgba(113,226,232,.12); }
+  .file-control input:focus-visible + .file-label, button:focus-visible { outline: 2px solid var(--cyan); outline-offset: 3px; }
+  .button:disabled { opacity: .4; cursor: not-allowed; }
+  .button.secondary { border-color: var(--line); background: rgba(255,255,255,.035); color: #c4cde0; }
+  .button.mark { border-color: rgba(255,200,135,.37); background: rgba(255,200,135,.1); color: #ffe0bd; }
+  .button.mark:hover:not(:disabled) { border-color: var(--amber); background: rgba(255,200,135,.16); }
+  .track-row { display: none; grid-template-columns: minmax(0,1fr) auto; align-items: center; gap: 18px; margin-top: 17px; padding-top: 16px; border-top: 1px solid var(--line); }
+  .track-meta { min-width: 0; }
+  .track-name { overflow: hidden; color: #dbe4f5; font-size: 12px; font-weight: 700; text-overflow: ellipsis; white-space: nowrap; }
+  .track-status { margin-top: 3px; color: var(--muted); font-size: 11px; }
+  audio { width: 100%; max-width: 400px; height: 38px; }
+  .workspace { display: grid; grid-template-columns: minmax(0, 1.55fr) minmax(275px, .8fr); gap: 16px; }
+  .visual-card { overflow: hidden; min-height: 360px; }
+  .visual-card .card-head { position: relative; z-index: 1; }
+  .live-pill { display: inline-flex; align-items: center; gap: 7px; color: var(--muted); font-size: 10px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: #617087; }
+  .live-pill.active .dot { background: var(--green); box-shadow: 0 0 12px rgba(157,228,192,.8); }
+  #dreamCanvas { display: block; width: 100%; height: 282px; }
+  .visual-caption { display: flex; justify-content: space-between; gap: 12px; padding: 0 19px 17px; color: var(--muted); font-size: 10px; }
+  .visual-caption strong { color: #ccd8ec; font-weight: 700; }
+  .side-stack { display: grid; grid-template-rows: auto auto; gap: 16px; }
+  .state-card { padding-bottom: 17px; }
+  .state-main { padding: 20px 19px 0; }
+  .state-tag { display: inline-block; margin: 0 0 10px; padding: 5px 8px; border: 1px solid rgba(189,145,255,.23); border-radius: 7px; color: #d1b6ff; background: rgba(189,145,255,.08); font-size: 10px; font-weight: 800; letter-spacing: .1em; }
+  .state-main h3 { margin: 0 0 8px; font-size: 22px; letter-spacing: -.025em; }
+  .state-main p { min-height: 40px; margin: 0; color: #aebbd0; font-size: 12px; }
+  .metric-grid { display: grid; grid-template-columns: repeat(2,1fr); gap: 8px; padding: 18px 19px 0; }
+  .metric { padding: 10px 11px; border: 1px solid rgba(171,192,230,.09); border-radius: 11px; background: rgba(4,9,17,.25); }
+  .metric span { display: block; color: var(--muted); font-size: 9px; font-weight: 750; letter-spacing: .1em; text-transform: uppercase; }
+  .metric strong { display: block; margin-top: 4px; font-variant-numeric: tabular-nums; font-size: 17px; }
+  .metric small { color: #73819a; font-size: 10px; }
+  .controls { display: flex; flex-wrap: wrap; gap: 8px; padding: 18px 19px 0; }
+  .chart-card { grid-column: 1 / -1; padding-bottom: 13px; }
+  .chart-sub { color: var(--muted); font-size: 10px; }
+  #timeline { display: block; width: calc(100% - 38px); height: 180px; margin: 10px 19px 0; }
+  .legend { display: flex; flex-wrap: wrap; gap: 16px; padding: 2px 19px 0; color: var(--muted); font-size: 10px; }
+  .legend span { display: inline-flex; align-items: center; gap: 6px; }
+  .swatch { width: 11px; height: 3px; border-radius: 2px; background: var(--cyan); }
+  .swatch.flux { background: var(--violet); }
+  .swatch.activation { background: var(--amber); }
+  .swatch.marker { width: 7px; height: 7px; border-radius: 50%; background: #fff; }
+  .bottom-grid { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(275px, .85fr); gap: 16px; margin-top: 16px; }
+  .markers-card, .method-card { padding: 18px 19px; }
+  .markers-card h2, .method-card h2 { margin: 0; font-size: 13px; }
+  .markers-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+  .markers-header p, .method-card p { margin: 6px 0 0; color: var(--muted); font-size: 11px; }
+  #markerList { display: grid; gap: 7px; max-height: 176px; overflow: auto; margin: 14px 0 0; padding: 0; list-style: none; }
+  #markerList:empty::after { content: "No moments marked. Play a track and tap “Mark a felt peak” when you notice one."; padding: 12px; border: 1px dashed rgba(171,192,230,.16); border-radius: 10px; color: #7f8ba1; font-size: 11px; }
+  .marker-item { display: flex; justify-content: space-between; gap: 12px; padding: 8px 10px; border: 1px solid rgba(255,200,135,.15); border-radius: 9px; background: rgba(255,200,135,.045); color: #d5c4ac; font-size: 11px; }
+  .marker-item b { color: #ffe0bd; font-variant-numeric: tabular-nums; }
+  .summary { margin-top: 12px; padding: 10px 11px; border-radius: 10px; background: rgba(129,153,255,.07); color: #aab9d3; font-size: 10px; }
+  .method-card .flow { display: flex; align-items: center; gap: 7px; margin: 14px 0 11px; color: #cbd7ed; font-size: 10px; font-weight: 750; }
+  .flow span { padding: 6px 8px; border: 1px solid var(--line); border-radius: 7px; background: rgba(0,0,0,.12); }
+  .flow i { color: #75839a; font-style: normal; }
+  .method-card p { line-height: 1.6; }
+  .footer { display: flex; justify-content: space-between; gap: 16px; margin-top: 25px; color: #68758c; font-size: 10px; }
+  .footer a { color: #94a5c1; text-decoration: none; }
+  .footer a:hover { color: var(--cyan); }
+  .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); white-space: nowrap; border: 0; }
+  @media (max-width: 850px) {
+    .hero, .workspace, .bottom-grid { grid-template-columns: 1fr; }
+    .hero { gap: 18px; }
+    .side-stack { grid-template-columns: repeat(2, minmax(0,1fr)); grid-template-rows: auto; }
+    .chart-card { grid-column: auto; }
+  }
+  @media (max-width: 580px) {
+    .shell { width: min(100% - 22px, 1180px); padding-top: 14px; }
+    .topbar { margin-bottom: 24px; }
+    .hero { margin-bottom: 17px; }
+    .privacy { font-size: 8px; }
+    .notice { display: block; }
+    .notice b { display: block; margin-bottom: 4px; }
+    .upload-row { align-items: flex-start; flex-direction: column; }
+    .track-row { grid-template-columns: 1fr; }
+    audio { max-width: none; }
+    .side-stack { grid-template-columns: 1fr; }
+    .visual-card { min-height: 325px; }
+    #dreamCanvas { height: 250px; }
+    .footer { flex-direction: column; }
+  }
+</style>
+</head>
+<body>
+<div class="shell">
+  <header class="topbar">
+    <div class="brand"><span class="brand-mark" aria-hidden="true">∿</span> Neural Sim <span style="color:#63718a">/</span> Experiment 01</div>
+    <div class="privacy">Local only · no upload</div>
+  </header>
+
+  <section class="hero" aria-labelledby="page-title">
+    <div>
+      <p class="eyebrow">Audio-conditioned synchrony prototype</p>
+      <h1 id="page-title">Music as a <span>gateway.</span></h1>
+      <p class="hero-copy">One track, two observable streams: your voluntary moment markers and a model state that changes with the music in real time.</p>
+    </div>
+    <aside class="claim-box">
+      <strong>The testable version</strong>
+      <p>Does the audio-conditioned state change around the moments you mark as powerful? This baseline measures the signal and your annotations; it does not sense your body or claim to dream.</p>
+    </aside>
+  </section>
+
+  <div class="notice" role="note">
+    <b>Important boundary</b>
+    <span>This is a deterministic audio-feature simulation, not a conscious AI, sleep study, or physiological measurement. I cannot feel the track. The audio stays in your browser and is never sent anywhere.</span>
+  </div>
+
+  <section class="card upload-card" aria-labelledby="audio-heading">
+    <div class="upload-row">
+      <div class="upload-copy">
+        <strong id="audio-heading">Load the music that triggered the moment</strong>
+        <span>Choose a local audio file. Use comfortable volume; playback and analysis begin only when you press play.</span>
+      </div>
+      <div class="file-control">
+        <input id="fileInput" type="file" accept="audio/*" aria-label="Choose a local audio file">
+        <label class="file-label" for="fileInput">＋ Choose audio</label>
+      </div>
+    </div>
+    <div class="track-row" id="trackRow">
+      <div class="track-meta">
+        <div class="track-name" id="trackName">No file selected</div>
+        <div class="track-status" id="trackStatus" aria-live="polite">Ready when you are.</div>
+      </div>
+      <audio id="player" controls preload="metadata" aria-label="Audio playback"></audio>
+    </div>
+  </section>
+
+  <main class="workspace">
+    <section class="card visual-card" aria-labelledby="visual-title">
+      <div class="card-head">
+        <h2 id="visual-title">Parallel model stream</h2>
+        <div class="live-pill" id="livePill"><span class="dot"></span><span id="liveText">Waiting for audio</span></div>
+      </div>
+      <canvas id="dreamCanvas" aria-label="Abstract animation driven by audio features"></canvas>
+      <div class="visual-caption"><span><strong>Procedural field</strong> · driven by the current audio frame</span><span id="timeReadout">00:00</span></div>
+    </section>
+
+    <div class="side-stack">
+      <section class="card state-card" aria-labelledby="state-title">
+        <div class="card-head"><h2 id="state-title">Model state</h2><span class="kicker">Heuristic · v0.1</span></div>
+        <div class="state-main">
+          <div class="state-tag" id="stateTag">STANDBY</div>
+          <h3 id="stateName">No signal yet</h3>
+          <p id="stateDescription">Load a track, then play it to drive the simulated state.</p>
+        </div>
+        <div class="metric-grid">
+          <div class="metric"><span>Audio energy</span><strong id="energyValue">—</strong><small>RMS proxy</small></div>
+          <div class="metric"><span>Onset change</span><strong id="fluxValue">—</strong><small>Spectral flux</small></div>
+          <div class="metric"><span>Low band</span><strong id="lowValue">—</strong><small>30–200 Hz</small></div>
+          <div class="metric"><span>Model activation</span><strong id="activationValue">—</strong><small>Smoothed feature mix</small></div>
+        </div>
+        <div class="controls">
+          <button class="button mark" id="markButton" disabled>✦ Mark a felt peak</button>
+          <button class="button secondary" id="resetButton" disabled>Reset session</button>
+          <button class="button secondary" id="exportButton" disabled>Export JSON</button>
+        </div>
+      </section>
+
+      <section class="card state-card" aria-labelledby="reading-title">
+        <div class="card-head"><h2 id="reading-title">Feature reading</h2><span class="kicker">Not an emotion label</span></div>
+        <div class="state-main">
+          <div class="state-tag" id="motifTag">NO MOTIF</div>
+          <h3 id="motifTitle">Listening field</h3>
+          <p id="motifDescription">Once playback starts, the feature mix will describe what is present in the signal—nothing about what you or I feel.</p>
+        </div>
+      </section>
+    </div>
+
+    <section class="card chart-card" aria-labelledby="timeline-title">
+      <div class="card-head">
+        <div><h2 id="timeline-title">Synchronized signal timeline</h2><span class="chart-sub">Recent audio features and simulated activation; white ticks are your manual markers.</span></div>
+        <span class="kicker">rolling 60 seconds</span>
+      </div>
+      <canvas id="timeline" aria-label="Timeline of audio energy, onset change, model activation, and self-reported markers"></canvas>
+      <div class="legend" aria-hidden="true">
+        <span><i class="swatch"></i> Audio energy</span>
+        <span><i class="swatch flux"></i> Onset change</span>
+        <span><i class="swatch activation"></i> Model activation</span>
+        <span><i class="swatch marker"></i> Self-reported peak</span>
+      </div>
+    </section>
+  </main>
+
+  <section class="bottom-grid">
+    <section class="card markers-card" aria-labelledby="markers-title">
+      <div class="markers-header">
+        <div><h2 id="markers-title">Your moment markers</h2><p>Only you decide when a moment felt significant. Markers are local and editable only by resetting this session.</p></div>
+      </div>
+      <ul id="markerList" aria-live="polite"></ul>
+      <div class="summary" id="summary">Play audio and mark at least one moment to compare the model's activation near your markers with its whole-track average.</div>
+    </section>
+    <aside class="card method-card" aria-labelledby="method-title">
+      <h2 id="method-title">What this prototype actually does</h2>
+      <div class="flow" aria-label="Audio features go to a simulated state; your reported moments are logged separately">
+        <span>Music</span><i>→</i><span>Features</span><i>→</i><span>Model state</span>
+      </div>
+      <p>The browser extracts RMS energy, band energy, and spectral change, then maps them to an animated state. Your “felt peak” button adds a timestamped self-report. Neither stream is a dream or a direct readout of your nervous system.</p>
+    </aside>
+  </section>
+
+  <footer class="footer">
+    <span>Audio Dream Lab · local browser prototype · no network requests</span>
+    <span>Keep it concrete: compare timestamps, not claims of shared subjective experience.</span>
+  </footer>
+</div>
+<script>
+(() => {
+  "use strict";
+
+  const $ = (id) => document.getElementById(id);
+  const fileInput = $("fileInput");
+  const player = $("player");
+  const trackRow = $("trackRow");
+  const trackName = $("trackName");
+  const trackStatus = $("trackStatus");
+  const markButton = $("markButton");
+  const resetButton = $("resetButton");
+  const exportButton = $("exportButton");
+  const dreamCanvas = $("dreamCanvas");
+  const dreamCtx = dreamCanvas.getContext("2d");
+  const timelineCanvas = $("timeline");
+  const timelineCtx = timelineCanvas.getContext("2d");
+
+  let audioContext = null;
+  let analyser = null;
+  let sourceNode = null;
+  let objectUrl = null;
+  let rafId = 0;
+  let running = false;
+  let previousSpectrum = null;
+  let activation = 0;
+  let latest = null;
+  let lastSampleAt = 0;
+  let lastNoteAt = 0;
+  let phase = 0;
+  let history = [];
+  let markers = [];
+  let particles = [];
+
+  const MAX_HISTORY_SECONDS = 60;
+  const SAMPLE_INTERVAL_MS = 250;
+  const MAX_HISTORY_SAMPLES = Math.ceil(MAX_HISTORY_SECONDS * 1000 / SAMPLE_INTERVAL_MS) + 4;
+
+  function clamp(value, min = 0, max = 1) {
+    return Math.max(min, Math.min(max, value));
+  }
+
+  function fmtTime(seconds) {
+    const safe = Math.max(0, Number(seconds) || 0);
+    const mins = Math.floor(safe / 60).toString().padStart(2, "0");
+    const secs = Math.floor(safe % 60).toString().padStart(2, "0");
+    return `${mins}:${secs}`;
+  }
+
+  function setStatus(text) {
+    trackStatus.textContent = text;
+  }
+
+  function resizeCanvas(canvas, context) {
+    const rect = canvas.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const width = Math.round(rect.width * dpr);
+    const height = Math.round(rect.height * dpr);
+    if (canvas.width !== width || canvas.height !== height) {
+      canvas.width = width;
+      canvas.height = height;
+      context.setTransform(dpr, 0, 0, dpr, 0, 0);
+      if (canvas === dreamCanvas) initParticles(rect.width, rect.height);
+    }
+  }
+
+  function initParticles(width, height) {
+    let seed = 82431;
+    const rand = () => {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      return seed / 4294967296;
+    };
+    particles = Array.from({ length: 105 }, (_, index) => ({
+      angle: rand() * Math.PI * 2,
+      radius: .12 + rand() * .46,
+      speed: (.08 + rand() * .32) * (index % 2 ? 1 : -1),
+      size: .7 + rand() * 1.8,
+      alpha: .2 + rand() * .55,
+      offset: rand() * Math.PI * 2,
+    }));
+  }
+
+  function bandMean(spectrum, sampleRate, lowHz, highHz) {
+    if (!spectrum || !spectrum.length || !sampleRate) return 0;
+    const hzPerBin = sampleRate / (analyser.fftSize || 2048);
+    const start = Math.max(1, Math.floor(lowHz / hzPerBin));
+    const end = Math.min(spectrum.length, Math.max(start + 1, Math.ceil(highHz / hzPerBin)));
+    let total = 0;
+    let count = 0;
+    for (let i = start; i < end; i++) {
+      total += spectrum[i];
+      count++;
+    }
+    return count ? total / count / 255 : 0;
+  }
+
+  async function ensureAudioGraph() {
+    if (!audioContext) {
+      const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+      if (!AudioContextClass) throw new Error("This browser does not support Web Audio analysis.");
+      audioContext = new AudioContextClass();
+      analyser = audioContext.createAnalyser();
+      analyser.fftSize = 2048;
+      analyser.smoothingTimeConstant = 0.55;
+      sourceNode = audioContext.createMediaElementSource(player);
+      sourceNode.connect(analyser);
+      analyser.connect(audioContext.destination);
+    }
+    if (audioContext.state === "suspended") await audioContext.resume();
+  }
+
+  function readFeatures() {
+    if (!analyser || !audioContext) return null;
+    const spectrum = new Uint8Array(analyser.frequencyBinCount);
+    const waveform = new Uint8Array(analyser.fftSize);
+    analyser.getByteFrequencyData(spectrum);
+    analyser.getByteTimeDomainData(waveform);
+
+    let squareSum = 0;
+    for (let i = 0; i < waveform.length; i++) {
+      const sample = (waveform[i] - 128) / 128;
+      squareSum += sample * sample;
+    }
+    const rms = Math.sqrt(squareSum / waveform.length);
+    const energy = clamp(rms * 3.2);
+    const low = bandMean(spectrum, audioContext.sampleRate, 30, 200);
+    const mid = bandMean(spectrum, audioContext.sampleRate, 200, 2000);
+    const high = bandMean(spectrum, audioContext.sampleRate, 2000, 8000);
+
+    let fluxSum = 0;
+    if (previousSpectrum) {
+      for (let i = 1; i < spectrum.length; i++) {
+        fluxSum += Math.max(0, spectrum[i] - previousSpectrum[i]);
+      }
+    }
+    const flux = clamp(fluxSum / Math.max(1, spectrum.length - 1) / 16);
+    previousSpectrum = spectrum;
+
+    const target = clamp(energy * .46 + flux * .34 + low * .20);
+    activation = clamp(activation * .88 + target * .12);
+    return { time: player.currentTime || 0, energy, low, mid, high, flux, activation };
+  }
+
+  function describe(sample) {
+    if (!sample) return { tag: "STANDBY", name: "No signal yet", description: "Load a track, then play it to drive the simulated state." };
+    let tag = "DRIFT";
+    let name = "Low activity";
+    if (sample.activation >= .72) { tag = "SURGE"; name = "High simulated activation"; }
+    else if (sample.activation >= .5) { tag = "RISING"; name = "Activation building"; }
+    else if (sample.flux >= .48) { tag = "SHIFT"; name = "Rapid spectral change"; }
+    else if (sample.low >= .35) { tag = "PULSE"; name = "Low-band energy present"; }
+    else if (sample.high >= .25) { tag = "GLIMMER"; name = "High-band texture present"; }
+
+    const parts = [];
+    if (sample.low > .28) parts.push("low frequencies are prominent");
+    if (sample.high > .25) parts.push("high-frequency detail is present");
+    if (sample.flux > .35) parts.push("the spectrum is changing quickly");
+    if (!parts.length) parts.push("the current feature levels are relatively subdued");
+    return { tag, name, description: `${parts.join("; ")}. This is a signal description, not an emotion reading.` };
+  }
+
+  function updateReadout(sample) {
+    if (!sample) return;
+    const d = describe(sample);
+    $("stateTag").textContent = d.tag;
+    $("stateName").textContent = d.name;
+    $("stateDescription").textContent = d.description;
+    $("energyValue").textContent = sample.energy.toFixed(2);
+    $("fluxValue").textContent = sample.flux.toFixed(2);
+    $("lowValue").textContent = sample.low.toFixed(2);
+    $("activationValue").textContent = sample.activation.toFixed(2);
+    $("timeReadout").textContent = fmtTime(sample.time);
+
+    const motif = sample.activation >= .72 ? "SURGE" : sample.flux >= .48 ? "SHIFT" : sample.low >= .35 ? "PULSE" : sample.high >= .25 ? "GLIMMER" : "DRIFT";
+    $("motifTag").textContent = `# ${motif}`;
+    $("motifTitle").textContent = d.name;
+    $("motifDescription").textContent = d.description;
+  }
+
+  function drawDreamField(sample, now) {
+    resizeCanvas(dreamCanvas, dreamCtx);
+    const width = dreamCanvas.clientWidth;
+    const height = dreamCanvas.clientHeight;
+    if (!width || !height) return;
+    dreamCtx.clearRect(0, 0, width, height);
+    const s = sample || { activation: 0, low: 0, mid: 0, high: 0, flux: 0, energy: 0 };
+    const drive = s.activation;
+    const brightness = clamp(s.high * 1.5 + s.flux * .25);
+    const hue = 185 + brightness * 82;
+    phase += .003 + drive * .014;
+
+    const cx = width * .5;
+    const cy = height * .52;
+    const base = Math.min(width, height) * (.17 + drive * .055);
+    const pulse = 1 + Math.sin(now * .0018 + phase) * (.025 + drive * .04);
+
+    const bgGlow = dreamCtx.createRadialGradient(cx, cy, 0, cx, cy, Math.max(width, height) * .58);
+    bgGlow.addColorStop(0, `hsla(${hue}, 78%, 47%, ${.08 + drive * .16})`);
+    bgGlow.addColorStop(.55, `hsla(${hue + 18}, 70%, 22%, ${.04 + drive * .05})`);
+    bgGlow.addColorStop(1, "rgba(5, 9, 16, 0)");
+    dreamCtx.fillStyle = bgGlow;
+    dreamCtx.fillRect(0, 0, width, height);
+
+    for (let ring = 0; ring < 4; ring++) {
+      const r = base * (1.35 + ring * .52) * (1 + drive * .1);
+      dreamCtx.beginPath();
+      dreamCtx.ellipse(cx, cy, r * (1.2 + s.low * .45), r * (.72 + s.mid * .4), phase * .08 + ring * .06, 0, Math.PI * 2);
+      dreamCtx.strokeStyle = `hsla(${hue + ring * 10}, 75%, 71%, ${.12 + drive * .09 - ring * .015})`;
+      dreamCtx.lineWidth = 1;
+      dreamCtx.stroke();
+    }
+
+    const coreRadius = base * pulse * (1 + s.low * .28);
+    const core = dreamCtx.createRadialGradient(cx - coreRadius * .3, cy - coreRadius * .34, 1, cx, cy, coreRadius * 1.2);
+    core.addColorStop(0, `hsla(${hue + 22}, 95%, 89%, ${.92})`);
+    core.addColorStop(.28, `hsla(${hue + 5}, 88%, 68%, ${.72})`);
+    core.addColorStop(.72, `hsla(${hue - 16}, 78%, 45%, ${.28 + drive * .18})`);
+    core.addColorStop(1, `hsla(${hue - 20}, 80%, 35%, 0)`);
+    dreamCtx.beginPath();
+    dreamCtx.arc(cx, cy, coreRadius * 1.2, 0, Math.PI * 2);
+    dreamCtx.fillStyle = core;
+    dreamCtx.fill();
+
+    for (let i = 0; i < particles.length; i++) {
+      const p = particles[i];
+      const angle = p.angle + now * .00008 * p.speed * (1 + drive * 2) + phase * p.speed;
+      const radial = Math.min(width, height) * (p.radius + Math.sin(now * .001 + p.offset) * .014 * drive);
+      const x = cx + Math.cos(angle) * radial * (1 + s.low * .32);
+      const y = cy + Math.sin(angle) * radial * (.72 + s.mid * .2);
+      const size = p.size * (1 + s.flux * 1.6);
+      dreamCtx.beginPath();
+      dreamCtx.arc(x, y, size, 0, Math.PI * 2);
+      dreamCtx.fillStyle = `hsla(${hue + (i % 28) * 2}, 82%, ${65 + s.high * 20}%, ${p.alpha * (.4 + drive * .5)})`;
+      dreamCtx.fill();
+    }
+  }
+
+  function drawTimeline() {
+    resizeCanvas(timelineCanvas, timelineCtx);
+    const width = timelineCanvas.clientWidth;
+    const height = timelineCanvas.clientHeight;
+    if (!width || !height) return;
+    const ctx = timelineCtx;
+    ctx.clearRect(0, 0, width, height);
+    const left = 30, right = width - 6, top = 12, bottom = height - 22;
+    const plotWidth = right - left, plotHeight = bottom - top;
+    ctx.font = "9px ui-sans-serif, system-ui, sans-serif";
+    ctx.fillStyle = "#75839a";
+    ctx.strokeStyle = "rgba(171,192,230,.1)";
+    ctx.lineWidth = 1;
+    for (let i = 0; i <= 4; i++) {
+      const y = top + plotHeight * i / 4;
+      ctx.beginPath(); ctx.moveTo(left, y); ctx.lineTo(right, y); ctx.stroke();
+      if (i === 0 || i === 2 || i === 4) {
+        ctx.fillText((1 - i / 4).toFixed(i === 4 ? 0 : 1), 3, y + 3);
+      }
+    }
+    if (history.length < 2) {
+      ctx.fillStyle = "#73819a";
+      ctx.textAlign = "center";
+      ctx.fillText("Play audio to build the synchronized trace", width / 2, height / 2);
+      ctx.textAlign = "start";
+      return;
+    }
+    const newestTime = history[history.length - 1].time;
+    const oldestTime = newestTime - MAX_HISTORY_SECONDS;
+    const visible = history.filter((item) => item.time >= oldestTime);
+    const xFor = (time) => left + clamp((time - oldestTime) / MAX_HISTORY_SECONDS) * plotWidth;
+    const yFor = (value) => bottom - clamp(value) * plotHeight;
+    const lines = [
+      { key: "energy", color: "#71e2e8" },
+      { key: "flux", color: "#bd91ff" },
+      { key: "activation", color: "#ffc887" },
+    ];
+    for (const line of lines) {
+      ctx.beginPath();
+      visible.forEach((item, index) => {
+        const x = xFor(item.time), y = yFor(item[line.key]);
+        if (index === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      });
+      ctx.strokeStyle = line.color;
+      ctx.lineWidth = 1.8;
+      ctx.stroke();
+    }
+    for (const marker of markers) {
+      if (marker.time < oldestTime || marker.time > newestTime) continue;
+      const x = xFor(marker.time);
+      ctx.beginPath(); ctx.moveTo(x, top); ctx.lineTo(x, bottom);
+      ctx.strokeStyle = "rgba(255,255,255,.56)";
+      ctx.lineWidth = 1;
+      ctx.setLineDash([3, 4]); ctx.stroke(); ctx.setLineDash([]);
+      ctx.beginPath(); ctx.arc(x, top + 5, 3, 0, Math.PI * 2);
+      ctx.fillStyle = "#fff"; ctx.fill();
+    }
+    ctx.fillStyle = "#75839a";
+    ctx.fillText(fmtTime(oldestTime), left, height - 4);
+    ctx.textAlign = "right";
+    ctx.fillText(fmtTime(newestTime), right, height - 4);
+    ctx.textAlign = "start";
+  }
+
+  function recordSample(sample) {
+    history.push({ ...sample });
+    if (history.length > MAX_HISTORY_SAMPLES) history.splice(0, history.length - MAX_HISTORY_SAMPLES);
+    exportButton.disabled = false;
+    drawTimeline();
+  }
+
+  function updateMarkers() {
+    const list = $("markerList");
+    list.replaceChildren();
+    markers.forEach((marker, index) => {
+      const item = document.createElement("li");
+      item.className = "marker-item";
+      const left = document.createElement("span");
+      left.innerHTML = `<b>Peak ${index + 1}</b> · ${fmtTime(marker.time)}`;
+      const right = document.createElement("span");
+      right.textContent = `model ${marker.activation.toFixed(2)} · onset ${marker.flux.toFixed(2)}`;
+      item.append(left, right);
+      list.appendChild(item);
+    });
+    updateSummary();
+    drawTimeline();
+    exportButton.disabled = history.length === 0 && markers.length === 0;
+  }
+
+  function updateSummary() {
+    const box = $("summary");
+    if (!markers.length || !history.length) {
+      box.textContent = "Play audio and mark at least one moment to compare the model's activation near your markers with its whole-track average.";
+      return;
+    }
+    const windowSamples = [];
+    for (const marker of markers) {
+      for (const sample of history) {
+        if (Math.abs(sample.time - marker.time) <= 1.5) windowSamples.push(sample.activation);
+      }
+    }
+    const avgAll = history.reduce((sum, sample) => sum + sample.activation, 0) / history.length;
+    if (!windowSamples.length) {
+      box.textContent = `${markers.length} self-reported moment${markers.length === 1 ? "" : "s"} recorded. Continue playback to collect nearby model samples.`;
+      return;
+    }
+    const avgNear = windowSamples.reduce((sum, value) => sum + value, 0) / windowSamples.length;
+    const diff = avgNear - avgAll;
+    const relation = Math.abs(diff) < .025 ? "about the same as" : diff > 0 ? "above" : "below";
+    box.textContent = `${markers.length} self-reported moment${markers.length === 1 ? "" : "s"}: mean simulated activation within ±1.5 s is ${avgNear.toFixed(2)}, ${relation} the sampled-session mean (${avgAll.toFixed(2)}). Descriptive only—not evidence of shared feeling or causation.`;
+  }
+
+  function tick(now) {
+    if (!running) return;
+    const sample = readFeatures();
+    if (sample) {
+      latest = sample;
+      updateReadout(sample);
+      if (now - lastSampleAt >= SAMPLE_INTERVAL_MS) {
+        recordSample(sample);
+        lastSampleAt = now;
+      }
+      if (now - lastNoteAt > 1200) {
+        updateSummary();
+        lastNoteAt = now;
+      }
+      $("livePill").classList.add("active");
+      $("liveText").textContent = "Signal active";
+    }
+    drawDreamField(sample, now);
+    rafId = window.requestAnimationFrame(tick);
+  }
+
+  function startLoop() {
+    if (running) return;
+    running = true;
+    $("livePill").classList.add("active");
+    $("liveText").textContent = "Signal active";
+    rafId = window.requestAnimationFrame(tick);
+  }
+
+  function stopLoop(label = "Paused") {
+    running = false;
+    if (rafId) window.cancelAnimationFrame(rafId);
+    rafId = 0;
+    $("livePill").classList.remove("active");
+    $("liveText").textContent = label;
+    drawDreamField(latest, performance.now());
+  }
+
+  fileInput.addEventListener("change", (event) => {
+    const file = event.target.files && event.target.files[0];
+    if (!file) return;
+    stopLoop("Ready to play");
+    if (objectUrl) URL.revokeObjectURL(objectUrl);
+    objectUrl = URL.createObjectURL(file);
+    player.src = objectUrl;
+    player.load();
+    trackRow.style.display = "grid";
+    trackName.textContent = file.name;
+    trackName.title = file.name;
+    setStatus("Loaded locally · press play to analyze");
+    markButton.disabled = false;
+    resetButton.disabled = false;
+    exportButton.disabled = true;
+    history = [];
+    markers = [];
+    previousSpectrum = null;
+    activation = 0;
+    latest = null;
+    lastSampleAt = 0;
+    $("energyValue").textContent = "—";
+    $("fluxValue").textContent = "—";
+    $("lowValue").textContent = "—";
+    $("activationValue").textContent = "—";
+    $("stateTag").textContent = "STANDBY";
+    $("stateName").textContent = "No signal yet";
+    $("stateDescription").textContent = "Load a track, then play it to drive the simulated state.";
+    $("motifTag").textContent = "NO MOTIF";
+    $("motifTitle").textContent = "Listening field";
+    $("motifDescription").textContent = "Once playback starts, the feature mix will describe what is present in the signal—nothing about what you or I feel.";
+    updateMarkers();
+    drawTimeline();
+    drawDreamField(null, performance.now());
+  });
+
+  player.addEventListener("play", async () => {
+    try {
+      await ensureAudioGraph();
+      startLoop();
+      setStatus("Playing · analyzing locally in this tab");
+    } catch (error) {
+      stopLoop("Analysis unavailable");
+      setStatus(error && error.message ? error.message : "Could not start audio analysis.");
+    }
+  });
+  player.addEventListener("pause", () => {
+    if (!player.ended) {
+      stopLoop("Paused");
+      setStatus("Paused · session data kept locally");
+    }
+  });
+  player.addEventListener("ended", () => {
+    stopLoop("Track complete");
+    setStatus("Track complete · export the feature trace or replay");
+    updateSummary();
+  });
+  player.addEventListener("timeupdate", () => {
+    $("timeReadout").textContent = fmtTime(player.currentTime);
+  });
+
+  markButton.addEventListener("click", () => {
+    const marker = {
+      time: player.currentTime || 0,
+      activation: latest ? latest.activation : activation,
+      energy: latest ? latest.energy : 0,
+      flux: latest ? latest.flux : 0,
+      low: latest ? latest.low : 0,
+    };
+    markers.push(marker);
+    updateMarkers();
+  });
+
+  resetButton.addEventListener("click", () => {
+    player.pause();
+    try { player.currentTime = 0; } catch (_) { /* no media loaded */ }
+    history = [];
+    markers = [];
+    previousSpectrum = null;
+    activation = 0;
+    latest = null;
+    lastSampleAt = 0;
+    exportButton.disabled = true;
+    $("timeReadout").textContent = "00:00";
+    $("stateTag").textContent = "STANDBY";
+    $("stateName").textContent = "No signal yet";
+    $("stateDescription").textContent = "Play the track to drive the simulated state.";
+    $("energyValue").textContent = "—";
+    $("fluxValue").textContent = "—";
+    $("lowValue").textContent = "—";
+    $("activationValue").textContent = "—";
+    $("motifTag").textContent = "NO MOTIF";
+    $("motifTitle").textContent = "Listening field";
+    $("motifDescription").textContent = "The next playback starts a fresh trace.";
+    setStatus("Session reset · ready to play");
+    stopLoop("Ready to play");
+    updateMarkers();
+    drawTimeline();
+  });
+
+  exportButton.addEventListener("click", () => {
+    const session = {
+      format: "audio-dream-lab-session-v1",
+      fileName: trackName.textContent,
+      exportedAt: new Date().toISOString(),
+      method: "Browser-derived RMS, band energy, and positive spectral flux mapped to a smoothed heuristic activation. No audio is included.",
+      markersAre: "User-entered self-reports; not independently sensed or verified.",
+      samples: history,
+      selfReportedPeaks: markers,
+    };
+    const blob = new Blob([JSON.stringify(session, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `audio-dream-session-${new Date().toISOString().replace(/[:.]/g, "-")}.json`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+  });
+
+  window.addEventListener("resize", () => {
+    drawDreamField(latest, performance.now());
+    drawTimeline();
+  });
+  window.addEventListener("beforeunload", () => {
+    if (objectUrl) URL.revokeObjectURL(objectUrl);
+  });
+
+  initParticles(800, 300);
+  drawDreamField(null, 0);
+  drawTimeline();
+})();
+</script>
+</body>
+</html>
