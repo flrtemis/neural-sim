@@ -16,9 +16,11 @@ Serves:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import math
 import mimetypes
+import os
 import sys
 import time
 import uuid
@@ -447,6 +449,153 @@ async def session_validation_js():
     if p.exists():
         return FileResponse(str(p), media_type="application/javascript")
     raise HTTPException(404, "session_validation.js not found")
+
+
+@app.get("/assets/{asset_name:path}")
+async def optional_asset(asset_name: str):
+    """Serve optional user-supplied assets placed in an adjacent assets/ folder."""
+    for base in (Path.cwd() / "assets", EXE_DIR / "assets", ROOT_DIR / "assets"):
+        if not base.is_dir():
+            continue
+        try:
+            root_res = base.resolve()
+            target = (root_res / asset_name).resolve()
+        except OSError:
+            continue
+        if target.is_relative_to(root_res) and target.is_file():
+            return FileResponse(str(target))
+    raise HTTPException(404, "Asset not found")
+
+
+_GALAXY_SKIP_DIRS = frozenset({
+    ".git", ".venv", ".venv-build", "venv", "env", "node_modules",
+    "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+    "dist", "build", ".cache",
+})
+_GALAXY_SOURCE_META = {
+    "engine":   ("Python Engine",   "#4dff88"),
+    "frontend": ("Web UI & 3D",     "#4d8dff"),
+    "docs":     ("Docs & Notes",    "#ffd080"),
+    "config":   ("Config & Build",  "#ff8c4d"),
+    "tests":    ("Tests & Scripts", "#50e3c2"),
+    "runtime":  ("Bundled Runtime", "#c04dff"),
+}
+_galaxy_cache: Dict[int, dict] = {}
+
+
+def _classify_galaxy_file(rel_posix: str, ext: str) -> str:
+    low = rel_posix.lower()
+    if low.startswith(("static/",)) or ext in (".html", ".htm", ".css", ".js", ".mjs", ".svg", ".wasm"):
+        return "frontend"
+    if low.startswith(("tests/", "scripts/")) or ext in (".bat", ".sh", ".cjs"):
+        return "tests"
+    if ext in (".md", ".txt", ".rst") or low.endswith("license"):
+        return "docs"
+    if ext in (".yaml", ".yml", ".json", ".toml", ".ini", ".cfg", ".spec") or low in (".gitignore",):
+        return "config"
+    if ext == ".py" and "/" not in low:
+        return "engine"
+    if IS_FROZEN:
+        return "runtime"
+    if ext == ".py":
+        return "engine"
+    return "runtime"
+
+
+def _build_local_galaxy(max_files: int) -> dict:
+    """Build a deterministic 3D file catalogue from ROOT_DIR (app/workspace files only)."""
+    cached = _galaxy_cache.get(max_files)
+    if cached is not None:
+        return cached
+
+    files: List[dict] = []
+    counts: Dict[str, int] = {}
+    total_indexed = 0
+    root_str = str(ROOT_DIR)
+
+    for dirpath, dirnames, filenames in os.walk(root_str, followlinks=False):
+        dirnames[:] = sorted(d for d in dirnames if d not in _GALAXY_SKIP_DIRS)
+        rel_dir = os.path.relpath(dirpath, root_str).replace("\\", "/")
+        if rel_dir == ".":
+            rel_dir = ""
+        for fname in sorted(filenames):
+            if fname.endswith((".pyc", ".pyo")):
+                continue
+            rel_posix = f"{rel_dir}/{fname}" if rel_dir else fname
+            if rel_posix.startswith("..") or "/../" in rel_posix:
+                continue
+            total_indexed += 1
+            if len(files) >= max_files:
+                continue
+            full_path = os.path.join(dirpath, fname)
+            try:
+                size = int(os.path.getsize(full_path))
+            except OSError:
+                size = 0
+            _, ext = os.path.splitext(fname)
+            ext = ext.lower()
+            src = _classify_galaxy_file(rel_posix, ext)
+            counts[src] = counts.get(src, 0) + 1
+
+            # Deterministic directory-clustered coordinates for the 4-arm spiral remap
+            dh = hashlib.sha256(f"{src}:{rel_dir}".encode("utf-8")).digest()
+            fh = hashlib.sha256(rel_posix.encode("utf-8")).digest()
+            bx = int.from_bytes(dh[0:4], "big") / 0xFFFFFFFF
+            by = int.from_bytes(dh[4:8], "big") / 0xFFFFFFFF
+            bz = int.from_bytes(dh[8:12], "big") / 0xFFFFFFFF
+            jx = (int.from_bytes(fh[0:4], "big") / 0xFFFFFFFF - 0.5) * 0.22
+            jy = (int.from_bytes(fh[4:8], "big") / 0xFFFFFFFF - 0.5) * 0.35
+            jz = (int.from_bytes(fh[8:12], "big") / 0xFFFFFFFF - 0.5) * 0.22
+
+            files.append({
+                "n": fname,
+                "p": rel_posix,
+                "ext": ext,
+                "src": src,
+                "s": size,
+                "x": round(bx + jx, 5),
+                "y": round(by + jy, 5),
+                "z": round(bz + jz, 5),
+            })
+
+    sources = {}
+    for key, (label, color) in _GALAXY_SOURCE_META.items():
+        if counts.get(key, 0) > 0:
+            sources[key] = {
+                "label": label,
+                "color": color,
+                "sampled_files": counts[key],
+            }
+
+    payload = {
+        "meta": {
+            "total_indexed": total_indexed,
+            "sampled_files": len(files),
+            "origin": "Neural-Sim bundled files" if IS_FROZEN else "Neural-Sim workspace",
+            "sources": sources,
+        },
+        "files": files,
+    }
+    _galaxy_cache[max_files] = payload
+    return payload
+
+
+def _serve_galaxy(filename: str, max_files: int) -> Response:
+    for base in (Path.cwd(), EXE_DIR, ROOT_DIR):
+        candidate = base / filename
+        if candidate.is_file():
+            return FileResponse(str(candidate), media_type="application/json")
+    return _safe_json_response(_build_local_galaxy(max_files))
+
+
+@app.get("/galaxy_5k.json")
+async def galaxy_5k_json():
+    return _serve_galaxy("galaxy_5k.json", 5_000)
+
+
+@app.get("/galaxy_25k.json")
+async def galaxy_25k_json():
+    return _serve_galaxy("galaxy_25k.json", 25_000)
 
 
 # ---------------------------------------------------------------------------

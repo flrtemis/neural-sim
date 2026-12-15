@@ -147,6 +147,11 @@ def main() -> int:
         code, _, body = _http_get(f"{base}/3d")
         assert code == 200 and b"/static/vendor/three.module.min.js" in body and b"cdn.jsdelivr.net" not in body
 
+        code, _, body = _http_get(f"{base}/galaxy_5k.json")
+        assert code == 200, f"/galaxy_5k.json returned {code}"
+        gal = json.loads(body.decode("utf-8"))
+        assert gal.get("meta", {}).get("total_indexed", 0) >= 1 and len(gal.get("files", [])) >= 1, "Empty galaxy JSON"
+
         code, _, _ = _http_get(f"{base}/dashboard_3d.html")
         assert code == 200
 

@@ -395,3 +395,77 @@ def test_sanitize_json_handles_nan_and_inf():
     clean = sanitize_json(raw)
     dumped = json.dumps(clean, allow_nan=False)
     assert json.loads(dumped) == {"a": 0.0, "b": 0.0, "c": 0.0, "d": [1.5, 7]}
+
+
+def test_galaxy_endpoints_and_override(tmp_path, monkeypatch):
+    import math
+    from fastapi.testclient import TestClient
+    import server
+
+    server._galaxy_cache.clear()
+    monkeypatch.setattr(server, "EXE_DIR", tmp_path)
+    monkeypatch.chdir(tmp_path)
+
+    with TestClient(server.app) as client:
+        for path in ("/galaxy_5k.json", "/galaxy_25k.json"):
+            r = client.get(path)
+            assert r.status_code == 200
+            data = r.json()
+            assert data["meta"]["total_indexed"] >= len(data["files"]) >= 1
+            assert isinstance(data["meta"]["sources"], dict) and len(data["meta"]["sources"]) >= 1
+            for src_meta in data["meta"]["sources"].values():
+                assert src_meta["label"] and src_meta["color"].startswith("#")
+                assert src_meta["sampled_files"] >= 1
+            for f in data["files"]:
+                assert set(("n", "p", "ext", "src", "s", "x", "y", "z")).issubset(f.keys())
+                assert ".." not in f["p"].split("/")
+                assert f["src"] in data["meta"]["sources"]
+                for coord in (f["x"], f["y"], f["z"]):
+                    assert math.isfinite(coord)
+
+        # User-supplied galaxy_5k.json placed beside EXE_DIR takes precedence
+        custom = {
+            "meta": {"total_indexed": 1, "sources": {"custom": {"label": "Custom", "color": "#ff00ff", "sampled_files": 1}}},
+            "files": [{"n": "demo.txt", "p": "demo.txt", "ext": ".txt", "src": "custom", "s": 42, "x": 0.1, "y": 0.2, "z": 0.3}],
+        }
+        (tmp_path / "galaxy_5k.json").write_text(json.dumps(custom), encoding="utf-8")
+        r_custom = client.get("/galaxy_5k.json")
+        assert r_custom.status_code == 200
+        assert r_custom.json()["files"][0]["n"] == "demo.txt"
+
+        # Optional /assets/ route rejects missing files and path traversal
+        assert client.get("/assets/The%20Workshop.wav").status_code == 404
+        assert client.get("/assets/../config.yaml").status_code == 404
+        assets_dir = tmp_path / "assets"
+        assets_dir.mkdir()
+        (assets_dir / "note.txt").write_text("ok", encoding="utf-8")
+        r_asset = client.get("/assets/note.txt")
+        assert r_asset.status_code == 200 and r_asset.text == "ok"
+
+
+def test_dashboard_3d_static_integrity():
+    import re
+
+    html = (ROOT / "dashboard_3d.html").read_text(encoding="utf-8")
+    assert "cdn.jsdelivr.net" not in html
+    assert 'preload="auto"' not in html
+
+    # No duplicate id="..." attributes on a single opening tag
+    for tag in re.findall(r"<[a-zA-Z][^>]*>", html):
+        ids_in_tag = re.findall(r'\bid="[^"]*"', tag)
+        assert len(ids_in_tag) <= 1, f"Duplicate id attribute in tag: {tag[:120]}"
+
+    # Every inline on* function call must be exported onto window (except built-ins)
+    script_match = re.search(r'<script type="module">(.*?)</script>', html, re.S)
+    assert script_match is not None
+    script = script_match.group(1)
+    exported = set(re.findall(r"window\.([A-Za-z_$][A-Za-z0-9_$]*)\s*=", script))
+    builtins = {"document", "window", "event", "this", "console", "history", "location"}
+    inline_vals = re.findall(r'\bon[a-z]+="([^"]+)"', html)
+    missing = set()
+    for val in inline_vals:
+        for fn in re.findall(r"(?<![.\w$])([A-Za-z_$][A-Za-z0-9_$]*)\s*\(", val):
+            if fn not in builtins and fn not in exported:
+                missing.add(fn)
+    assert not missing, f"Inline handlers missing window export: {sorted(missing)}"
+

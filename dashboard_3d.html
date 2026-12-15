@@ -23,6 +23,12 @@ html,body{width:100%;height:100%;overflow:hidden;background:#1a1a1a;font-family:
 #lock-screen.hidden{opacity:0;pointer-events:none}
 #lock-screen h2{font-size:1.2rem;font-weight:400;color:#d4c5a9;letter-spacing:.2em;text-transform:uppercase}
 #lock-screen p{font-size:.82rem;color:#8a7e6a;letter-spacing:.08em}
+.ls-actions{display:flex;flex-wrap:wrap;justify-content:center;gap:10px;margin-top:12px;cursor:default}
+.ls-btn{display:inline-flex;align-items:center;gap:7px;padding:9px 16px;
+  background:rgba(40,36,30,.75);border:1px solid rgba(212,197,169,.22);border-radius:3px;
+  color:#d4c5a9;font-family:inherit;font-size:.74rem;letter-spacing:.12em;text-transform:uppercase;
+  text-decoration:none;cursor:pointer;transition:all .2s ease}
+.ls-btn:hover{border-color:rgba(212,197,169,.55);background:rgba(56,50,40,.9);color:#f0e6cc}
 
 /* ── Crosshair ───────────────────────── */
 #crosshair{position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);pointer-events:none;z-index:10;opacity:0;transition:opacity .3s}
@@ -61,7 +67,7 @@ html,body{width:100%;height:100%;overflow:hidden;background:#1a1a1a;font-family:
 #narrator.visible{opacity:1}
 
 /* ── Tool Panel ──────────────────────── */
-#tool-panel{position:fixed;top:0;right:-420px;width:420px;height:100%;z-index:100;
+#tool-panel{position:fixed;top:0;right:-420px;width:420px;height:100%;z-index:600;
   background:rgba(32,30,26,.96);border-left:1px solid rgba(212,197,169,.1);
   backdrop-filter:blur(12px);transition:right .35s ease;display:flex;flex-direction:column;
   pointer-events:auto;cursor:default}
@@ -103,7 +109,7 @@ html,body{width:100%;height:100%;overflow:hidden;background:#1a1a1a;font-family:
 @keyframes toastIn{from{opacity:0;transform:translateX(20px)}to{opacity:1;transform:none}}
 
 /* ── Output Modal ────────────────────── */
-#output-modal{position:fixed;inset:0;z-index:200;display:none;align-items:center;justify-content:center;
+#output-modal{position:fixed;inset:0;z-index:650;display:none;align-items:center;justify-content:center;
   background:rgba(20,18,16,.8);backdrop-filter:blur(4px)}
 #output-modal.open{display:flex}
 #output-box{width:700px;max-height:70vh;background:rgba(32,30,26,.98);border:1px solid rgba(212,197,169,.1);
@@ -159,7 +165,7 @@ html,body{width:100%;height:100%;overflow:hidden;background:#1a1a1a;font-family:
 
 /* ── Upload drop panel ───────────────────────────────────── */
 #dataset-panel {
-  position:fixed; inset:0; z-index:200;
+  position:fixed; inset:0; z-index:620;
   display:flex; align-items:center; justify-content:center;
   background:rgba(6,10,18,0.92); backdrop-filter:blur(18px);
   opacity:0; pointer-events:none; transition:opacity .3s;
@@ -425,7 +431,7 @@ html,body{width:100%;height:100%;overflow:hidden;background:#1a1a1a;font-family:
 
 /* ── Analysis complete summary modal ─────────────────── */
 #analysis-summary-modal {
-  position:fixed; inset:0; z-index:250;
+  position:fixed; inset:0; z-index:640;
   display:flex; align-items:center; justify-content:center;
   background:rgba(6,10,18,0.94); backdrop-filter:blur(16px);
   opacity:0; pointer-events:none; transition:opacity .3s;
@@ -625,8 +631,10 @@ html,body{width:100%;height:100%;overflow:hidden;background:#1a1a1a;font-family:
   font-size:.68rem;color:#8a7e6a;letter-spacing:.2em;text-transform:uppercase}
 #galaxy-exit-hint{position:absolute;bottom:24px;left:50%;transform:translateX(-50%);
   font-size:.75rem;color:#d4c5a9;letter-spacing:.15em;text-transform:uppercase;
-  background:rgba(26,26,26,.6);padding:8px 18px;border-radius:3px;
-  border:1px solid rgba(212,197,169,.15);text-shadow:0 0 10px rgba(26,26,26,.6)}
+  background:rgba(26,26,26,.78);padding:9px 20px;border-radius:3px;font-family:inherit;
+  border:1px solid rgba(212,197,169,.28);text-shadow:0 0 10px rgba(26,26,26,.6);
+  pointer-events:auto;cursor:pointer;transition:all .2s ease}
+#galaxy-exit-hint:hover{border-color:rgba(212,197,169,.65);background:rgba(46,42,34,.92);color:#f0e6cc}
 #galaxy-controls-hint{position:absolute;bottom:56px;left:50%;transform:translateX(-50%);
   font-size:.62rem;color:rgba(138,126,106,.55);letter-spacing:.1em;
   display:flex;gap:20px}
@@ -645,7 +653,7 @@ html,body{width:100%;height:100%;overflow:hidden;background:#1a1a1a;font-family:
 #galaxy-tooltip .gt-meta{color:#8a7e6a;font-size:.68rem;letter-spacing:.04em}
 
 /* ── Galaxy loading overlay ─────────────── */
-#galaxy-loading{position:fixed;inset:0;z-index:300;display:none;
+#galaxy-loading{position:fixed;inset:0;z-index:700;display:none;
   flex-direction:column;align-items:center;justify-content:center;gap:14px;
   background:rgba(8,8,12,.94)}
 #galaxy-loading.visible{display:flex}
@@ -671,6 +679,12 @@ html,body{width:100%;height:100%;overflow:hidden;background:#1a1a1a;font-family:
   margin-bottom:18px}
 #galaxy-sidebar .gs-section{font-size:.62rem;color:#8a7e6a;letter-spacing:.2em;
   text-transform:uppercase;margin:16px 0 8px;font-weight:500}
+.gs-actions{display:flex;flex-direction:column;gap:8px;margin-top:4px}
+.gs-btn{padding:8px 12px;background:rgba(212,197,169,.07);border:1px solid rgba(212,197,169,.22);
+  border-radius:3px;color:#d4c5a9;font-family:inherit;font-size:.72rem;letter-spacing:.1em;
+  text-transform:uppercase;cursor:pointer;text-align:center;transition:all .2s ease}
+.gs-btn:hover{border-color:rgba(212,197,169,.55);background:rgba(212,197,169,.15);color:#f0e6cc}
+.gs-hint{font-size:.66rem;color:#8a7e6a;line-height:1.4;margin-top:4px}
 
 #galaxy-sidebar-toggle{position:fixed;top:20px;left:20px;z-index:14;
   width:36px;height:36px;display:flex;align-items:center;justify-content:center;
@@ -731,7 +745,13 @@ html,body{width:100%;height:100%;overflow:hidden;background:#1a1a1a;font-family:
 <!-- Lock screen (click to start FPS) -->
 <div id="lock-screen" class="hidden">
   <h2>Click to Enter</h2>
-  <p>WASD to move &middot; Mouse to look &middot; E to interact &middot; ESC to release</p>
+  <p>WASD to move &middot; Mouse to look &middot; E to interact &middot; F File Galaxy &middot; M Menu &middot; ESC to release</p>
+  <div class="ls-actions" onclick="event.stopPropagation()">
+    <button type="button" class="ls-btn" onclick="enterGalaxyMode()">✦ File Galaxy (F)</button>
+    <button type="button" class="ls-btn" onclick="openDatasetPanel()">⬆ Upload Dataset</button>
+    <button type="button" class="ls-btn" onclick="toggleMenu()">⚙ Settings (M)</button>
+    <a class="ls-btn" href="/">← Observatory</a>
+  </div>
 </div>
 
 <!-- Crosshair -->
@@ -743,14 +763,14 @@ html,body{width:100%;height:100%;overflow:hidden;background:#1a1a1a;font-family:
   <div id="backend-status">BACKEND <div id="status-dot"></div></div>
   <div id="interact-prompt">Press E to interact</div>
   <div id="controls-hint">
-    <span>WASD Move</span><span>Mouse Look</span><span>E Interact</span><span>F Galaxy</span><span>ESC Menu</span><span>SHIFT Sprint</span>
+    <span>WASD Move</span><span>Mouse Look</span><span>E Interact</span><span>F Galaxy</span><span>M Menu</span><span>ESC Pause</span><span>SHIFT Sprint</span>
   </div>
   <div id="narrator"></div>
 </div>
 
-<!-- Pre-recorded voice narration -->
-<audio id="voice-built-tools" preload="auto" src="/assets/The%20Workshop.wav"></audio>
-<audio id="voice-central-hub" preload="auto" src="/assets/The%20Center%20Narration.wav"></audio>
+<!-- Pre-recorded voice narration (optional; loaded on demand if present in assets/) -->
+<audio id="voice-built-tools" preload="none" src="/assets/The%20Workshop.wav"></audio>
+<audio id="voice-central-hub" preload="none" src="/assets/The%20Center%20Narration.wav"></audio>
 
 <!-- Tool Panel -->
 <div id="tool-panel">
@@ -861,7 +881,7 @@ html,body{width:100%;height:100%;overflow:hidden;background:#1a1a1a;font-family:
 <div id="analysis-summary-modal">
   <div id="asm-inner">
     <div id="asm-title">◈ Analysis Complete</div>
-    <div id="asm-sub" id="asm-sub-text"></div>
+    <div id="asm-sub"></div>
     <div id="asm-body"></div>
     <div id="asm-recommendation"></div>
     <div id="asm-actions">
@@ -917,11 +937,11 @@ html,body{width:100%;height:100%;overflow:hidden;background:#1a1a1a;font-family:
 
 <div id="galaxy-hud">
   <div id="galaxy-title">File Galaxy</div>
-  <div id="galaxy-subtitle">1,748,673 files · orbital view</div>
+  <div id="galaxy-subtitle">Loading files · orbital view</div>
   <div id="galaxy-controls-hint">
     <span>Drag Rotate</span><span>Scroll Zoom</span><span>Right-drag Pan</span><span>Click Fly-to</span>
   </div>
-  <div id="galaxy-exit-hint">ESC or F · Return to Command Center</div>
+  <button type="button" id="galaxy-exit-hint" onclick="exitGalaxyMode()">← Return to Command Center (ESC or F)</button>
 </div>
 
 <div id="galaxy-tooltip">
@@ -934,6 +954,7 @@ html,body{width:100%;height:100%;overflow:hidden;background:#1a1a1a;font-family:
   <h3>Loading File Galaxy</h3>
   <p id="gl-status">Fetching constellation data…</p>
   <div class="gl-bar"><div class="gl-fill" id="gl-fill"></div></div>
+  <button type="button" class="gs-btn" style="margin-top:8px" onclick="abortGalaxyMode()">Cancel (ESC)</button>
 </div>
 
 <!-- Galaxy Sidebar -->
@@ -941,6 +962,15 @@ html,body{width:100%;height:100%;overflow:hidden;background:#1a1a1a;font-family:
 <div id="galaxy-sidebar">
   <h3>File Galaxy</h3>
   <div class="gs-sub" id="gs-stats">—</div>
+
+  <div class="gs-section">Load Your Files (Local Only)</div>
+  <div class="gs-actions">
+    <button type="button" class="gs-btn" onclick="document.getElementById('gs-folder-input').click()">📁 Scan Local Folder…</button>
+    <button type="button" class="gs-btn" onclick="document.getElementById('gs-json-input').click()">✦ Open Galaxy JSON…</button>
+    <input type="file" id="gs-folder-input" webkitdirectory multiple style="display:none" onchange="onGalaxyFolderSelected(event)">
+    <input type="file" id="gs-json-input" accept=".json,application/json" style="display:none" onchange="onGalaxyJsonSelected(event)">
+    <div class="gs-hint">Reads filenames and sizes inside your browser only — nothing is uploaded.</div>
+  </div>
 
   <div class="gs-section">Sources</div>
   <div id="gs-source-toggles"></div>
@@ -954,7 +984,7 @@ html,body{width:100%;height:100%;overflow:hidden;background:#1a1a1a;font-family:
 
   <div class="gs-section">Point Size</div>
   <div class="gs-slider-row">
-    <input type="range" id="gs-size" min="1" max="8" step="0.5" value="3"
+    <input type="range" id="gs-size" min="1" max="10" step="0.5" value="3"
            oninput="onGalaxySizeChange(this.value)">
     <span class="gs-slider-val" id="gs-size-val">3</span>
   </div>
@@ -963,6 +993,10 @@ html,body{width:100%;height:100%;overflow:hidden;background:#1a1a1a;font-family:
   <input type="text" id="galaxy-search" placeholder="filename, path, or extension"
          oninput="onGalaxySearch(this.value)">
   <div id="galaxy-search-results"></div>
+
+  <div class="gs-actions" style="margin-top:auto;padding-top:16px">
+    <button type="button" class="gs-btn" onclick="exitGalaxyMode()">← Return to Command Center</button>
+  </div>
 </div>
 
 <!-- ════════════ THREE.JS ════════════ -->
@@ -1021,6 +1055,15 @@ let interactiveObjects = [];
 let roomZones = [];
 let currentRoom = 'Central Hub';
 let toolPanelOpen = false;
+let datasetPanelOpen = false;
+let outputModalOpen = false;
+let analysisSummaryOpen = false;
+
+function isAnyModalOpen() {
+  const gm = document.getElementById('game-menu');
+  return toolPanelOpen || datasetPanelOpen || outputModalOpen || analysisSummaryOpen
+    || Boolean(gm && gm.classList.contains('open'));
+}
 
 // Movement state
 const moveState = { forward: false, backward: false, left: false, right: false, sprint: false };
@@ -2103,23 +2146,7 @@ function stopVoiceNarration() {
   currentVoiceRoom = null;
 }
 
-function playVoiceForRoom(roomName) {
-  // Prefer audio tag if present (will auto-fallback to TTS since no audio tags exist)
-  const audioId = ROOM_VOICE_IDS[roomName];
-  const audioEl = audioId ? document.getElementById(audioId) : null;
-
-  if (audioEl) {
-    currentVoiceAudio = audioEl;
-    currentVoiceAudio.currentTime = 0;
-    currentVoiceAudio.play().catch(() => {});
-    currentVoiceAudio.onended = () => {
-      currentVoiceAudio = null;
-      currentVoiceRoom = null;
-    };
-    return;
-  }
-
-  // Fallback to TTS using existing text line for this room
+function _speakRoomFallback(roomName) {
   if ('speechSynthesis' in window && NARRATOR_LINES[roomName]) {
     const utter = new SpeechSynthesisUtterance(NARRATOR_LINES[roomName]);
     utter.rate = 1.0;
@@ -2131,6 +2158,31 @@ function playVoiceForRoom(roomName) {
     ttsSpeaking = true;
     window.speechSynthesis.speak(utter);
   }
+}
+
+function playVoiceForRoom(roomName) {
+  // Prefer pre-recorded audio tag when present & playable; fall back cleanly to TTS.
+  const audioId = ROOM_VOICE_IDS[roomName];
+  const audioEl = audioId ? document.getElementById(audioId) : null;
+
+  if (audioEl && audioEl.getAttribute('src')) {
+    currentVoiceAudio = audioEl;
+    audioEl.currentTime = 0;
+    audioEl.onended = () => {
+      currentVoiceAudio = null;
+      currentVoiceRoom = null;
+    };
+    const p = audioEl.play();
+    if (p && typeof p.catch === 'function') {
+      p.catch(() => {
+        if (currentVoiceAudio === audioEl) currentVoiceAudio = null;
+        _speakRoomFallback(roomName);
+      });
+    }
+    return;
+  }
+
+  _speakRoomFallback(roomName);
 }
 
 // Called whenever room changes (with up to 1s delay)
@@ -2165,9 +2217,22 @@ function initControls() {
   const crosshair = document.getElementById('crosshair');
   const hud = document.getElementById('hud');
 
-  lockScreen.addEventListener('click', () => {
+  lockScreen.addEventListener('click', (e) => {
+    if (e.target && e.target.closest && e.target.closest('.ls-actions')) return;
+    if (typeof currentMode !== 'undefined' && currentMode !== 'fps') return;
+    if (isAnyModalOpen()) return;
     controls.lock();
   });
+
+  // Safety recovery: if somehow in unlocked FPS mode with no modal & no lock screen, clicking the canvas re-shows it.
+  if (renderer && renderer.domElement) {
+    renderer.domElement.addEventListener('click', () => {
+      if (typeof currentMode !== 'undefined' && currentMode !== 'fps') return;
+      if (!controls.isLocked && !isAnyModalOpen() && lockScreen.classList.contains('hidden')) {
+        lockScreen.classList.remove('hidden');
+      }
+    });
+  }
 
   controls.addEventListener('lock', () => {
     // Suppress FPS HUD reveal when not in FPS mode (e.g. during galaxy transition).
@@ -2182,10 +2247,11 @@ function initControls() {
   controls.addEventListener('unlock', () => {
     // Don't re-show FPS lock screen when we're in/entering galaxy mode.
     if (typeof currentMode !== 'undefined' && currentMode !== 'fps') return;
-    if (!toolPanelOpen) {
+    if (!isAnyModalOpen()) {
       lockScreen.classList.remove('hidden');
     }
     crosshair.classList.remove('visible');
+    document.body.style.cursor = 'default';
   });
 
   // Keyboard (rebind-aware via window.__artemis_keymap)
@@ -2207,6 +2273,16 @@ function initControls() {
   document.addEventListener('keydown', (e) => {
     if (window.__artemis_consume_keys) return;
     const action = _resolveAction(e.code);
+    if (action === 'escape') {
+      const gm = document.getElementById('game-menu');
+      if (gm && gm.classList.contains('open')) { hideMenu(); e.preventDefault(); return; }
+      if (outputModalOpen) { closeOutputModal(); e.preventDefault(); return; }
+      if (datasetPanelOpen) { closeDatasetPanel(); e.preventDefault(); return; }
+      if (analysisSummaryOpen) { closeAnalysisSummary(); e.preventDefault(); return; }
+      if (toolPanelOpen) { closeToolPanel(); e.preventDefault(); return; }
+      return;
+    }
+    if ((typeof currentMode !== 'undefined' && currentMode !== 'fps') || isAnyModalOpen()) return;
     switch (action) {
       case 'forward':  moveState.forward  = true; break;
       case 'backward': moveState.backward = true; break;
@@ -2214,9 +2290,6 @@ function initControls() {
       case 'right':    moveState.right    = true; break;
       case 'sprint':   moveState.sprint   = true; break;
       case 'interact': handleInteract();          break;
-      case 'escape':
-        if (toolPanelOpen) { closeToolPanel(); e.preventDefault(); }
-        break;
     }
   });
 
@@ -2445,14 +2518,22 @@ function openToolPanel(toolId) {
     if (tool.url) {
       const webBtn = document.createElement('button');
       webBtn.className = 'tp-btn';
-      webBtn.textContent = '🌐 Open';
+      webBtn.textContent = toolId === 'neural-sim' ? '🌐 Audio Dream Lab' : '🌐 Open';
       webBtn.onclick = () => window.open(tool.url, '_blank');
       actions.appendChild(webBtn);
+    }
+    if (toolId === 'neural-sim') {
+      const obsBtn = document.createElement('button');
+      obsBtn.className = 'tp-btn';
+      obsBtn.textContent = '◈ Open Observatory';
+      obsBtn.onclick = () => { window.location.href = '/'; };
+      actions.appendChild(obsBtn);
     }
 
     body.appendChild(actions);
   }
 
+  document.getElementById('lock-screen')?.classList.add('hidden');
   document.getElementById('tool-panel').classList.add('open');
   document.body.style.cursor = 'default';
 }
@@ -2460,11 +2541,10 @@ function openToolPanel(toolId) {
 function closeToolPanel() {
   toolPanelOpen = false;
   document.getElementById('tool-panel').classList.remove('open');
-  document.body.style.cursor = 'none';
-  // Re-lock after a short delay
-  setTimeout(() => {
-    if (!toolPanelOpen) controls.lock();
-  }, 100);
+  document.body.style.cursor = 'default';
+  if (currentMode === 'fps' && !controls.isLocked && !isAnyModalOpen()) {
+    document.getElementById('lock-screen')?.classList.remove('hidden');
+  }
 }
 
 // ═══════════════════════════════════════════════════
@@ -2503,6 +2583,8 @@ async function launchTool(id) {
       showToast(`${TOOLS[id]?.name || id} launched`, 'success');
       refreshMonitors();
       openToolPanel(id); // Refresh panel
+    } else if (r.status === 404) {
+      showToast('Process launcher requires running dashboard_server.py (standalone Neural-Sim is already running).', 'info');
     } else {
       const d = await r.json().catch(() => ({}));
       showToast(d.detail || 'Launch failed', 'error');
@@ -2521,6 +2603,8 @@ async function stopTool(id) {
       showToast(`${TOOLS[id]?.name || id} stopped`, 'success');
       refreshMonitors();
       openToolPanel(id);
+    } else if (r.status === 404) {
+      showToast('Process stop requires running dashboard_server.py.', 'info');
     } else {
       const d = await r.json().catch(() => ({}));
       showToast(d.detail || 'Stop failed', 'error');
@@ -2533,6 +2617,8 @@ async function viewOutput(id) {
   const content = document.getElementById('output-content');
   document.getElementById('output-title').textContent = `${TOOLS[id]?.name || id} — Output`;
 
+  outputModalOpen = true;
+  document.getElementById('lock-screen')?.classList.add('hidden');
   content.textContent = 'Loading...';
   modal.classList.add('open');
 
@@ -2541,6 +2627,8 @@ async function viewOutput(id) {
     if (r.ok) {
       const d = await r.json();
       content.textContent = d.output || '(no output)';
+    } else if (r.status === 404) {
+      content.textContent = 'Live process logs are only available when running the full dashboard_server.py launcher.';
     } else {
       content.textContent = '(failed to fetch output)';
     }
@@ -2550,7 +2638,11 @@ async function viewOutput(id) {
 }
 
 function closeOutputModal() {
+  outputModalOpen = false;
   document.getElementById('output-modal').classList.remove('open');
+  if (currentMode === 'fps' && !controls.isLocked && !isAnyModalOpen()) {
+    document.getElementById('lock-screen')?.classList.remove('hidden');
+  }
 }
 
 function refreshMonitors() {
@@ -2769,7 +2861,34 @@ const GAL_SRC_COLORS = {
   windows_c: new THREE.Color('#4d8dff'),
   windows_d: new THREE.Color('#c04dff'),
   wsl:       new THREE.Color('#ff8c4d'),
+  engine:    new THREE.Color('#4dff88'),
+  frontend:  new THREE.Color('#4d8dff'),
+  docs:      new THREE.Color('#ffd080'),
+  config:    new THREE.Color('#ff8c4d'),
+  tests:     new THREE.Color('#50e3c2'),
+  runtime:   new THREE.Color('#c04dff'),
 };
+const GAL_FALLBACK_PALETTE = [
+  '#4d8dff', '#4dff88', '#ffd080', '#c04dff',
+  '#ff8c4d', '#50e3c2', '#ff6b9d', '#9be564',
+];
+const _galDynamicColors = new Map();
+function galColorForSource(src) {
+  if (_galDynamicColors.has(src)) return _galDynamicColors.get(src);
+  const metaColor = galaxyData && galaxyData.meta && galaxyData.meta.sources && galaxyData.meta.sources[src]
+    ? galaxyData.meta.sources[src].color : null;
+  const col = metaColor ? new THREE.Color(metaColor) : (GAL_SRC_COLORS[src] || new THREE.Color('#d4c5a9'));
+  _galDynamicColors.set(src, col);
+  return col;
+}
+function galHash32(str) {
+  let h = 2166136261 >>> 0;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return h / 0xffffffff;
+}
 const GAL_WARM = new THREE.Color('#ffd080');
 const GAL_COOL = new THREE.Color('#4060cc');
 
@@ -2917,7 +3036,15 @@ function galRemapToSpiral(files) {
 
 // ── Nebulae (drifting dust clouds) ─────────────────────
 function galCreateNebulae(center, radius) {
-  if (nebulaGroup) { galaxyGroup.remove(nebulaGroup); }
+  if (nebulaGroup) {
+    nebulaGroup.traverse((o) => {
+      if (o.material) {
+        if (o.material.map) o.material.map.dispose();
+        o.material.dispose();
+      }
+    });
+    galaxyGroup.remove(nebulaGroup);
+  }
   nebulaGroup = new THREE.Group();
   const hues = [240, 270, 200, 320, 180, 290, 210];
   const count = 24;
@@ -2947,11 +3074,24 @@ function galCreateNebulae(center, radius) {
 function galBuildFilePoints(data) {
   if (filePoints) {
     galaxyGroup.remove(filePoints);
+    if (filePoints.material?.uniforms?.uStarTex?.value) {
+      filePoints.material.uniforms.uStarTex.value.dispose();
+    }
     filePoints.geometry.dispose();
     filePoints.material.dispose();
+    filePoints = null;
   }
-  const files = data.files;
+  const files = Array.isArray(data && data.files) ? data.files : [];
   const n = files.length;
+  _galDynamicColors.clear();
+  if (n === 0) {
+    spiralPositions = new Float32Array(0);
+    baseFileSizes = new Float32Array(0);
+    galaxyCenter.set(0, 0, 0);
+    galaxyRadius = 50;
+    galCreateNebulae(galaxyCenter, galaxyRadius);
+    return;
+  }
   spiralPositions = galRemapToSpiral(files);
 
   let cx = 0, cy = 0, cz = 0;
@@ -2986,13 +3126,13 @@ function galBuildFilePoints(data) {
   const tmpSrc = new THREE.Color();
   const tmpGrad = new THREE.Color();
   const tmpFinal = new THREE.Color();
-  const basePointSize = 3;
+  const basePointSize = n < 150 ? 6.5 : (n < 600 ? 4.5 : 3);
   for (let i = 0; i < n; i++) {
     const f = files[i];
     const dx = spiralPositions[i*3] - cx;
     const dz = spiralPositions[i*3+2] - cz;
     const rFrac = Math.min(Math.sqrt(dx*dx + dz*dz) / galaxyRadius, 1);
-    tmpSrc.copy(GAL_SRC_COLORS[f.src] || new THREE.Color('#ffffff'));
+    tmpSrc.copy(galColorForSource(f.src));
     tmpGrad.lerpColors(GAL_WARM, GAL_COOL, rFrac);
     tmpFinal.r = tmpSrc.r * 0.6 + tmpGrad.r * 0.4;
     tmpFinal.g = tmpSrc.g * 0.6 + tmpGrad.g * 0.4;
@@ -3088,7 +3228,7 @@ function galUpdateVisibility() {
       } else {
         const dx = spiralPositions[i*3] - cx, dz = spiralPositions[i*3+2] - cz;
         const rFrac = Math.min(Math.sqrt(dx*dx + dz*dz) / galaxyRadius, 1);
-        tmpSrc.copy(GAL_SRC_COLORS[f.src] || new THREE.Color('#ffffff'));
+        tmpSrc.copy(galColorForSource(f.src));
         tmpGrad.lerpColors(GAL_WARM, GAL_COOL, rFrac);
         tmpFinal.r = tmpSrc.r * 0.6 + tmpGrad.r * 0.4;
         tmpFinal.g = tmpSrc.g * 0.6 + tmpGrad.g * 0.4;
@@ -3100,7 +3240,7 @@ function galUpdateVisibility() {
     } else {
       const dx = spiralPositions[i*3] - cx, dz = spiralPositions[i*3+2] - cz;
       const rFrac = Math.min(Math.sqrt(dx*dx + dz*dz) / galaxyRadius, 1);
-      tmpSrc.copy(GAL_SRC_COLORS[f.src] || new THREE.Color('#ffffff'));
+      tmpSrc.copy(galColorForSource(f.src));
       tmpGrad.lerpColors(GAL_WARM, GAL_COOL, rFrac);
       tmpFinal.r = tmpSrc.r * 0.6 + tmpGrad.r * 0.4;
       tmpFinal.g = tmpSrc.g * 0.6 + tmpGrad.g * 0.4;
@@ -3117,35 +3257,64 @@ function galUpdateVisibility() {
 
   const stats = document.getElementById('gs-stats');
   if (stats && galaxyData) {
-    stats.textContent = `${visCount.toLocaleString()} / ${n.toLocaleString()} points · ${galaxyData.meta.total_indexed.toLocaleString()} total indexed`;
+    const total = Number(galaxyData.meta?.total_indexed ?? n);
+    const origin = galaxyData.meta?.origin ? ` · ${galaxyData.meta.origin}` : '';
+    stats.textContent = `${visCount.toLocaleString()} / ${n.toLocaleString()} points · ${total.toLocaleString()} indexed${origin}`;
   }
+}
+
+function galUpdateSubtitle() {
+  const sub = document.getElementById('galaxy-subtitle');
+  if (!sub || !galaxyData) return;
+  const n = (galaxyData.files || []).length;
+  const total = Number(galaxyData.meta?.total_indexed ?? n);
+  const origin = galaxyData.meta?.origin ? ` · ${galaxyData.meta.origin}` : '';
+  sub.textContent = total > n
+    ? `${n.toLocaleString()} of ${total.toLocaleString()} files${origin} · orbital view`
+    : `${n.toLocaleString()} files${origin} · orbital view`;
 }
 
 // ── Populate sidebar source toggles from galaxy metadata ─
 function galPopulateSourceToggles() {
   if (!galaxyData) return;
+  const n = (galaxyData.files || []).length;
+  const defaultSize = n < 150 ? 6.5 : (n < 600 ? 4.5 : 3);
   // Reset sliders to authoritative defaults (Chromium may restore stale range values on reload)
   const densitySlider = document.getElementById('gs-density');
   const sizeSlider = document.getElementById('gs-size');
   densitySlider.value = 100;
-  sizeSlider.value = 3;
+  sizeSlider.value = defaultSize;
   galaxyDensityPct = 100;
-  galaxyPointSize = 3;
+  galaxyPointSize = defaultSize;
   document.getElementById('gs-density-val').textContent = '100%';
-  document.getElementById('gs-size-val').textContent = '3';
+  document.getElementById('gs-size-val').textContent = String(defaultSize);
+  galUpdateSubtitle();
 
   const root = document.getElementById('gs-source-toggles');
   root.innerHTML = '';
   galaxyActiveSources.clear();
-  for (const [key, meta] of Object.entries(galaxyData.meta.sources)) {
+  const sources = (galaxyData.meta && galaxyData.meta.sources) ? galaxyData.meta.sources : {};
+  for (const [key, meta] of Object.entries(sources)) {
     galaxyActiveSources.add(key);
+    const col = /^#[0-9a-fA-F]{3,8}$/.test(meta.color || '') ? meta.color : '#d4c5a9';
     const row = document.createElement('label');
     row.className = 'gs-src-row';
-    row.innerHTML =
-      `<input type="checkbox" class="gs-src-cb" data-src="${key}" checked>` +
-      `<span class="gs-src-dot" style="background:${meta.color};color:${meta.color}"></span>` +
-      `<span class="gs-src-label">${meta.label}</span>` +
-      `<span class="gs-src-count">${meta.sampled_files.toLocaleString()}</span>`;
+    const cb = document.createElement('input');
+    cb.type = 'checkbox';
+    cb.className = 'gs-src-cb';
+    cb.dataset.src = key;
+    cb.checked = true;
+    const dot = document.createElement('span');
+    dot.className = 'gs-src-dot';
+    dot.style.background = col;
+    dot.style.color = col;
+    const lbl = document.createElement('span');
+    lbl.className = 'gs-src-label';
+    lbl.textContent = meta.label || key;
+    const cnt = document.createElement('span');
+    cnt.className = 'gs-src-count';
+    cnt.textContent = Number(meta.sampled_files ?? 0).toLocaleString();
+    row.append(cb, dot, lbl, cnt);
     root.appendChild(row);
   }
   root.querySelectorAll('.gs-src-cb').forEach((cb) => {
@@ -3237,13 +3406,147 @@ function galFlyToIndex(i) {
     if (t < 1) requestAnimationFrame(fly);
   })();
 }
+function galNormalizeDataset(raw, fallbackOrigin = 'Custom JSON') {
+  if (!raw || typeof raw !== 'object' || !Array.isArray(raw.files)) {
+    throw new Error('Expected a JSON object with a "files" array.');
+  }
+  const files = raw.files.slice(0, 25000).map((f, idx) => {
+    const p = String((f && f.p) || (f && f.n) || `file_${idx}`);
+    const n = String((f && f.n) || p.split('/').pop() || `file_${idx}`);
+    const dot = n.lastIndexOf('.');
+    const ext = (f && typeof f.ext === 'string') ? f.ext.toLowerCase() : (dot > 0 ? n.slice(dot).toLowerCase() : '');
+    const src = String((f && f.src) || 'other');
+    const dir = p.includes('/') ? p.slice(0, p.lastIndexOf('/')) : '';
+    const hasCoords = f && Number.isFinite(Number(f.x)) && Number.isFinite(Number(f.y)) && Number.isFinite(Number(f.z));
+    return {
+      n,
+      p,
+      ext,
+      src,
+      s: Math.max(0, Number(f && f.s) || 0),
+      x: hasCoords ? Number(f.x) : galHash32(src + ':x:' + dir) + (galHash32('jx:' + p) - 0.5) * 0.22,
+      y: hasCoords ? Number(f.y) : galHash32(src + ':y:' + dir) + (galHash32('jy:' + p) - 0.5) * 0.35,
+      z: hasCoords ? Number(f.z) : galHash32(src + ':z:' + dir) + (galHash32('jz:' + p) - 0.5) * 0.22,
+    };
+  });
+  const counts = {};
+  for (const f of files) counts[f.src] = (counts[f.src] || 0) + 1;
+  const rawSources = (raw.meta && raw.meta.sources && typeof raw.meta.sources === 'object') ? raw.meta.sources : {};
+  const sources = {};
+  let palIdx = 0;
+  for (const key of Object.keys(counts)) {
+    const existing = rawSources[key] || {};
+    const defaultCol = GAL_SRC_COLORS[key]
+      ? '#' + GAL_SRC_COLORS[key].getHexString()
+      : GAL_FALLBACK_PALETTE[palIdx++ % GAL_FALLBACK_PALETTE.length];
+    sources[key] = {
+      label: String(existing.label || key),
+      color: /^#[0-9a-fA-F]{3,8}$/.test(existing.color || '') ? existing.color : defaultCol,
+      sampled_files: counts[key],
+    };
+  }
+  return {
+    meta: {
+      total_indexed: Math.max(files.length, Number(raw.meta && raw.meta.total_indexed) || raw.files.length),
+      sampled_files: files.length,
+      origin: String((raw.meta && raw.meta.origin) || fallbackOrigin),
+      sources,
+    },
+    files,
+  };
+}
+
+function galApplyDataset(data, { recenter = false } = {}) {
+  galaxyData = data;
+  galaxySearchMatches.clear();
+  galaxyHoveredIndex = -1;
+  const searchEl = document.getElementById('galaxy-search');
+  const resultsEl = document.getElementById('galaxy-search-results');
+  if (searchEl) searchEl.value = '';
+  if (resultsEl) resultsEl.innerHTML = '';
+  document.getElementById('galaxy-tooltip')?.classList.remove('visible');
+  galBuildFilePoints(galaxyData);
+  galPopulateSourceToggles();
+  galUpdateVisibility();
+  if (recenter && currentMode === 'galaxy' && orbitControls) {
+    const dist = galaxyRadius * 1.6;
+    camera.position.set(
+      galaxyCenter.x + dist * 0.5,
+      galaxyCenter.y + dist * 0.35,
+      galaxyCenter.z + dist * 0.5,
+    );
+    orbitControls.target.copy(galaxyCenter);
+    orbitControls.update();
+  }
+}
+
+function onGalaxyFolderSelected(event) {
+  const input = event && event.target;
+  const list = input && input.files ? Array.from(input.files) : [];
+  if (input) input.value = '';
+  if (list.length === 0) return;
+  const MAX_FILES = 25000;
+  const capped = list.slice(0, MAX_FILES);
+  const firstRel = (capped[0].webkitRelativePath || capped[0].name).replace(/\\/g, '/');
+  const rootName = firstRel.includes('/') ? firstRel.split('/')[0] : 'Local folder';
+  const files = capped.map((file) => {
+    const rel = (file.webkitRelativePath || file.name).replace(/\\/g, '/');
+    const parts = rel.split('/');
+    const inside = parts.length > 1 ? parts.slice(1).join('/') : rel;
+    const insideParts = inside.split('/');
+    const dot = file.name.lastIndexOf('.');
+    const ext = dot > 0 ? file.name.slice(dot).toLowerCase() : '';
+    const src = insideParts.length > 1 ? insideParts[0] : (ext ? ext.slice(1) : 'root');
+    const dir = insideParts.length > 1 ? insideParts.slice(0, -1).join('/') : '';
+    return {
+      n: file.name,
+      p: inside,
+      ext,
+      src,
+      s: file.size || 0,
+      x: galHash32(src + ':x:' + dir) + (galHash32('jx:' + inside) - 0.5) * 0.22,
+      y: galHash32(src + ':y:' + dir) + (galHash32('jy:' + inside) - 0.5) * 0.35,
+      z: galHash32(src + ':z:' + dir) + (galHash32('jz:' + inside) - 0.5) * 0.22,
+    };
+  });
+  const normalized = galNormalizeDataset({
+    meta: { total_indexed: list.length, origin: rootName },
+    files,
+  }, rootName);
+  galApplyDataset(normalized, { recenter: true });
+  galaxyLoaded = true;
+  const note = list.length > MAX_FILES
+    ? `Showing first ${MAX_FILES.toLocaleString()} of ${list.length.toLocaleString()} files from ${rootName}.`
+    : `Loaded ${files.length.toLocaleString()} files from ${rootName} (local only).`;
+  showToast(note, 'success');
+}
+
+async function onGalaxyJsonSelected(event) {
+  const input = event && event.target;
+  const file = input && input.files && input.files[0];
+  if (input) input.value = '';
+  if (!file) return;
+  try {
+    const text = await file.text();
+    const parsed = JSON.parse(text);
+    const normalized = galNormalizeDataset(parsed, file.name);
+    galApplyDataset(normalized, { recenter: true });
+    galaxyLoaded = true;
+    showToast(`Loaded ${normalized.files.length.toLocaleString()} stars from ${file.name}.`, 'success');
+  } catch (err) {
+    showToast(`Could not open ${file.name}: ${err.message}`, 'error');
+  }
+}
+
 window.toggleGalaxySidebar = toggleGalaxySidebar;
 window.onGalaxyDensityChange = onGalaxyDensityChange;
 window.onGalaxySizeChange = onGalaxySizeChange;
 window.onGalaxySearch = onGalaxySearch;
+window.onGalaxyFolderSelected = onGalaxyFolderSelected;
+window.onGalaxyJsonSelected = onGalaxyJsonSelected;
 
 // ── Lazy-load galaxy JSON ──────────────────────────────
-async function loadGalaxyData() {
+async function loadGalaxyData(transitionId) {
   if (galaxyLoaded || galaxyLoadInFlight) return;
   galaxyLoadInFlight = true;
   const status = document.getElementById('gl-status');
@@ -3253,15 +3556,15 @@ async function loadGalaxyData() {
     fill.style.width = '20%';
     const url = `${API}/galaxy_5k.json`;
     const resp = await fetch(url);
+    if (transitionId !== undefined && transitionId !== _galaxyTransitionId) return;
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     status.textContent = 'Parsing star catalogue…';
     fill.style.width = '55%';
-    galaxyData = await resp.json();
+    const raw = await resp.json();
+    if (transitionId !== undefined && transitionId !== _galaxyTransitionId) return;
     status.textContent = 'Rendering galactic disk…';
     fill.style.width = '80%';
-    galBuildFilePoints(galaxyData);
-    galPopulateSourceToggles();
-    galUpdateVisibility();
+    galApplyDataset(galNormalizeDataset(raw, 'Neural-Sim'), { recenter: false });
     fill.style.width = '100%';
     galaxyLoaded = true;
   } catch (err) {
@@ -3280,8 +3583,8 @@ function fadeGroup(group, targetOpacity, duration, onDone) {
     if (obj.material) {
       const arr = Array.isArray(obj.material) ? obj.material : [obj.material];
       for (const m of arr) {
-        if (!m.userData.__origOpacity) m.userData.__origOpacity = m.opacity ?? 1;
-        if (!m.userData.__origTransparent) m.userData.__origTransparent = m.transparent;
+        if (m.userData.__origOpacity === undefined) m.userData.__origOpacity = m.opacity ?? 1;
+        if (m.userData.__origTransparent === undefined) m.userData.__origTransparent = Boolean(m.transparent);
         m.transparent = true;
         mats.push({ mat: m, from: m.opacity ?? 1, to: targetOpacity });
       }
@@ -3300,13 +3603,18 @@ function fadeGroup(group, targetOpacity, duration, onDone) {
 
 // ── Galaxy mouse handlers ──────────────────────────────
 function galOnPointerMove(e) {
-  if (currentMode !== 'galaxy' || !filePoints || !galaxyData) return;
+  const tip = document.getElementById('galaxy-tooltip');
+  if (currentMode !== 'galaxy' || !filePoints || !galaxyData || (renderer && e.target !== renderer.domElement)) {
+    galaxyHoveredIndex = -1;
+    if (tip) tip.classList.remove('visible');
+    if (currentMode === 'galaxy') document.body.style.cursor = 'default';
+    return;
+  }
   galaxyMouse.x = (e.clientX / window.innerWidth) * 2 - 1;
   galaxyMouse.y = -(e.clientY / window.innerHeight) * 2 + 1;
   galaxyRaycaster.setFromCamera(galaxyMouse, camera);
   galaxyRaycaster.params.Points.threshold = 0.6;
   const hits = galaxyRaycaster.intersectObject(filePoints);
-  const tip = document.getElementById('galaxy-tooltip');
   if (hits.length > 0) {
     const idx = hits[0].index;
     const f = galaxyData.files[idx];
@@ -3325,25 +3633,10 @@ function galOnPointerMove(e) {
     document.body.style.cursor = 'default';
   }
 }
-function galOnPointerClick() {
+function galOnPointerClick(e) {
   if (currentMode !== 'galaxy' || galaxyHoveredIndex < 0) return;
-  const i = galaxyHoveredIndex;
-  const target = new THREE.Vector3(spiralPositions[i*3], spiralPositions[i*3+1], spiralPositions[i*3+2]);
-  if (filePoints) target.applyMatrix4(filePoints.matrixWorld);
-  const dir = new THREE.Vector3().subVectors(camera.position, orbitControls.target).normalize();
-  const dest = target.clone().add(dir.multiplyScalar(10));
-  const startPos = camera.position.clone();
-  const startTarget = orbitControls.target.clone();
-  const duration = 1000;
-  const t0 = performance.now();
-  (function fly() {
-    const t = Math.min((performance.now() - t0) / duration, 1);
-    const e = t < 0.5 ? 4*t*t*t : 1 - Math.pow(-2*t+2, 3)/2;
-    camera.position.lerpVectors(startPos, dest, e);
-    orbitControls.target.lerpVectors(startTarget, target, e);
-    orbitControls.update();
-    if (t < 1) requestAnimationFrame(fly);
-  })();
+  if (renderer && e && e.target !== renderer.domElement) return;
+  galFlyToIndex(galaxyHoveredIndex);
 }
 function formatBytes(n) {
   if (n < 1024) return `${n} B`;
@@ -3357,6 +3650,51 @@ function formatBytes(n) {
 // ═══════════════════════════════════════════════════
 let _fxMotes = null;       // THREE.Points spawned during dissolve
 let _fxMoteUpdate = null;  // per-frame updater registered into animate()
+let _fxTimers = [];        // tracked setTimeout handles so aborts/errors never leave stray overlays
+let _galaxyTransitionId = 0;
+let originalFogFar = null;
+
+function _fxLater(fn, ms) {
+  const id = setTimeout(() => {
+    _fxTimers = _fxTimers.filter((t) => t !== id);
+    fn();
+  }, ms);
+  _fxTimers.push(id);
+  return id;
+}
+
+function fxCancelTimers() {
+  for (const id of _fxTimers) clearTimeout(id);
+  _fxTimers = [];
+}
+
+function fxClearMotes() {
+  if (_fxMotes) {
+    if (scene) scene.remove(_fxMotes);
+    if (_fxMotes.geometry) _fxMotes.geometry.dispose();
+    if (_fxMotes.material) _fxMotes.material.dispose();
+    _fxMotes = null;
+  }
+  _fxMoteUpdate = null;
+  window.__fx_mote_update = null;
+}
+
+function fxResetAllCinematics() {
+  fxCancelTimers();
+  fxClearMotes();
+  for (const id of ['fx-static', 'fx-supernova', 'fx-nebula', 'fx-shimmer', 'fx-vignette']) {
+    const el = document.getElementById(id);
+    if (el) {
+      el.style.transition = 'none';
+      el.style.opacity = '0';
+    }
+  }
+  const btn = document.getElementById('galaxy-btn');
+  const dot = btn?.querySelector('.g-dot');
+  btn?.classList.remove('detonating');
+  dot?.classList.remove('detonate');
+  (renderer?.domElement || document.body).classList.remove('fx-shudder');
+}
 
 function fxAudioSubBassDrop() {
   if (!audioCtx) return;
@@ -3458,32 +3796,29 @@ function fxSpawnMoteBurst() {
   _fxMoteUpdate = (delta) => {
     if (!_fxMotes) return;
     const elapsed = (performance.now() - _fxMotes.userData.t0) / 1000;
-    const lifetime = 6.0;
+    const lifetime = 1.9;
     const k = Math.min(1, elapsed / lifetime);
-    // Opacity rises slowly then sustains then falls
+    // Opacity rises then fades cleanly within the transition
     const fadeIn  = Math.min(1, k / 0.25);
-    const fadeOut = (k > 0.7) ? (1 - (k - 0.7) / 0.3) : 1;
-    mat.opacity = fadeIn * fadeOut * 0.95;
-    // Drift positions — slower for cinematic
+    const fadeOut = (k > 0.65) ? (1 - (k - 0.65) / 0.35) : 1;
+    mat.opacity = fadeIn * fadeOut * 0.9;
     const pos = geom.attributes.position.array;
     const vel = velocities;
     for (let i = 0; i < pos.length; i += 3) {
-      pos[i]   += vel[i]   * delta * 0.45;
-      pos[i+1] += vel[i+1] * delta * 0.45;
-      pos[i+2] += vel[i+2] * delta * 0.45;
+      pos[i]   += vel[i]   * delta * 1.1;
+      pos[i+1] += vel[i+1] * delta * 1.1;
+      pos[i+2] += vel[i+2] * delta * 1.1;
     }
     geom.attributes.position.needsUpdate = true;
     if (k >= 1) {
-      scene.remove(_fxMotes);
-      geom.dispose(); mat.dispose();
-      _fxMotes = null;
-      _fxMoteUpdate = null;
+      fxClearMotes();
     }
   };
   window.__fx_mote_update = _fxMoteUpdate;
 }
 
 function fxBeginEnterCinematic() {
+  fxCancelTimers();
   // Button detonation
   const btn = document.getElementById('galaxy-btn');
   const dot = btn?.querySelector('.g-dot');
@@ -3493,18 +3828,18 @@ function fxBeginEnterCinematic() {
   // Crosshair quick fade
   document.getElementById('crosshair')?.classList.remove('visible');
 
-  // Screen shudder (apply to canvas wrapper if present, else body)
+  // Screen shudder
   const target = renderer?.domElement || document.body;
   target.classList.add('fx-shudder');
-  setTimeout(() => target.classList.remove('fx-shudder'), 420);
+  _fxLater(() => target.classList.remove('fx-shudder'), 360);
 
   // Static overlay fade in
   const stat = document.getElementById('fx-static');
-  if (stat) { stat.style.opacity = '0.55'; }
+  if (stat) { stat.style.transition = 'opacity 0.4s ease-out'; stat.style.opacity = '0.45'; }
 
   // Vignette darkens the corners
   const vig = document.getElementById('fx-vignette');
-  if (vig) { vig.style.opacity = '1'; }
+  if (vig) { vig.style.transition = 'opacity 0.5s ease-out'; vig.style.opacity = '0.9'; }
 
   // Audio: sub-bass + ambient duck
   fxAudioSubBassDrop();
@@ -3512,54 +3847,55 @@ function fxBeginEnterCinematic() {
   // Spawn dissolve motes from room geometry
   fxSpawnMoteBurst();
 
-  // Schedule supernova flash + nebula bloom (slow, X-Men Dark Phoenix style)
-  setTimeout(() => {
+  // Schedule shimmer, nebula bloom, and brief flash inside the 1.8s crossfade
+  _fxLater(() => {
     const sh = document.getElementById('fx-shimmer');
-    if (sh) sh.style.opacity = '0.7';
-  }, 900);
-  setTimeout(() => {
+    if (sh) { sh.style.transition = 'opacity 0.6s ease-out'; sh.style.opacity = '0.55'; }
+  }, 250);
+  _fxLater(() => {
     const neb = document.getElementById('fx-nebula');
-    if (neb) { neb.style.transition = 'opacity 2.4s ease-out'; neb.style.opacity = '0.85'; }
-  }, 1200);
-  setTimeout(() => {
+    if (neb) { neb.style.transition = 'opacity 0.9s ease-out'; neb.style.opacity = '0.65'; }
+  }, 400);
+  _fxLater(() => {
     const sn = document.getElementById('fx-supernova');
-    if (sn) { sn.style.transition = 'opacity 1.8s ease-out'; sn.style.opacity = '1'; }
+    if (sn) { sn.style.transition = 'opacity 0.45s ease-out'; sn.style.opacity = '0.75'; }
     fxAudioSupernovaCrack();
-  }, 2400);
-  setTimeout(() => {
+  }, 800);
+  _fxLater(() => {
     const sn = document.getElementById('fx-supernova');
-    if (sn) { sn.style.transition = 'opacity 2.6s ease-out'; sn.style.opacity = '0'; }
-  }, 4400);
+    if (sn) { sn.style.transition = 'opacity 0.7s ease-out'; sn.style.opacity = '0'; }
+  }, 1200);
 }
 
 function fxEndEnterCinematic() {
-  // Static + vignette fade out as we settle into galaxy view
+  fxCancelTimers();
+  const sn = document.getElementById('fx-supernova');
+  if (sn) { sn.style.transition = 'opacity 0.4s ease-out'; sn.style.opacity = '0'; }
   const stat = document.getElementById('fx-static');
-  if (stat) { stat.style.opacity = '0'; }
+  if (stat) { stat.style.transition = 'opacity 0.5s ease-out'; stat.style.opacity = '0'; }
   const vig = document.getElementById('fx-vignette');
-  if (vig) { vig.style.opacity = '0'; }
-  // Tone the corner nebula down (let the real 3D nebulae carry the look)
+  if (vig) { vig.style.transition = 'opacity 0.5s ease-out'; vig.style.opacity = '0'; }
   const neb = document.getElementById('fx-nebula');
-  if (neb) { neb.style.transition = 'opacity 1.4s ease-out'; neb.style.opacity = '0.18'; }
-  // Keep a light shimmer of space dust
+  if (neb) { neb.style.transition = 'opacity 0.9s ease-out'; neb.style.opacity = '0.16'; }
   const sh = document.getElementById('fx-shimmer');
-  if (sh) { sh.style.transition = 'opacity 2.0s ease-out'; sh.style.opacity = '0.12'; }
-  // Reset detonation classes for next time
-  setTimeout(() => {
+  if (sh) { sh.style.transition = 'opacity 1.0s ease-out'; sh.style.opacity = '0.10'; }
+  _fxLater(() => {
     const btn = document.getElementById('galaxy-btn');
     const dot = btn?.querySelector('.g-dot');
     btn?.classList.remove('detonating');
     dot?.classList.remove('detonate');
-  }, 600);
+  }, 300);
 }
 
 function fxBeginExitCinematic() {
+  fxCancelTimers();
   const target = renderer?.domElement || document.body;
   target.classList.add('fx-shudder');
-  setTimeout(() => target.classList.remove('fx-shudder'), 420);
-  // Brief static during reverse
+  _fxLater(() => target.classList.remove('fx-shudder'), 320);
   const stat = document.getElementById('fx-static');
-  if (stat) { stat.style.opacity = '0.35'; }
+  if (stat) { stat.style.transition = 'opacity 0.3s ease-out'; stat.style.opacity = '0.28'; }
+  const sn = document.getElementById('fx-supernova');
+  if (sn) { sn.style.transition = 'opacity 0.3s ease-out'; sn.style.opacity = '0'; }
   // Nebula + shimmer fade out
   const neb = document.getElementById('fx-nebula');
   if (neb) neb.style.opacity = '0';
@@ -3574,279 +3910,321 @@ function fxEndExitCinematic() {
   if (vig) { vig.style.opacity = '0'; }
 }
 
+function _restoreRoomMaterials() {
+  if (!roomGroup) return;
+  roomGroup.traverse((obj) => {
+    if (!obj.material) return;
+    const arr = Array.isArray(obj.material) ? obj.material : [obj.material];
+    for (const m of arr) {
+      if (m.userData.__origOpacity !== undefined) m.opacity = m.userData.__origOpacity;
+      if (m.userData.__origTransparent !== undefined) m.transparent = m.userData.__origTransparent;
+    }
+  });
+}
+
+function _restoreFpsImmediate() {
+  fxResetAllCinematics();
+  document.getElementById('galaxy-loading')?.classList.remove('visible');
+  document.getElementById('galaxy-hud')?.classList.remove('visible');
+  document.getElementById('galaxy-sidebar')?.classList.remove('open');
+  document.getElementById('galaxy-sidebar-toggle')?.classList.remove('visible', 'shifted');
+  document.getElementById('galaxy-tooltip')?.classList.remove('visible');
+  if (orbitControls) orbitControls.enabled = false;
+  if (galaxyGroup) galaxyGroup.visible = false;
+  if (roomGroup) roomGroup.visible = true;
+  _restoreRoomMaterials();
+  if (originalFog !== null) {
+    if (originalFog && originalFogFar !== null) originalFog.far = originalFogFar;
+    scene.fog = originalFog;
+  }
+  if (originalBackground !== null) scene.background = originalBackground;
+  camera.position.copy(savedFpsCamPos);
+  camera.quaternion.copy(savedFpsCamQuat);
+  galaxyHoveredIndex = -1;
+  document.body.style.cursor = 'default';
+  document.getElementById('hud')?.classList.add('visible');
+  document.getElementById('dataset-upload-btn')?.classList.add('visible');
+  document.getElementById('galaxy-btn')?.classList.remove('visible');
+  if (!controls || !controls.isLocked) {
+    if (!isAnyModalOpen()) document.getElementById('lock-screen')?.classList.remove('hidden');
+  } else {
+    document.getElementById('galaxy-btn')?.classList.add('visible');
+    document.getElementById('crosshair')?.classList.add('visible');
+  }
+  currentMode = 'fps';
+}
+
+function abortGalaxyMode() {
+  if (currentMode === 'galaxy') {
+    exitGalaxyMode();
+    return;
+  }
+  if (currentMode !== 'transition') return;
+  _galaxyTransitionId++;
+  _restoreFpsImmediate();
+  showToast('Returned to Command Center', 'info');
+}
+
 // ── Enter / exit galaxy mode ───────────────────────────
 async function enterGalaxyMode() {
-  if (currentMode !== 'fps') return;
+  if (currentMode !== 'fps' || !roomGroup || !galaxyGroup) return;
+  const tid = ++_galaxyTransitionId;
   currentMode = 'transition';
 
-  // Save FPS camera state
+  // Save FPS camera & scene environment once before mutating
   savedFpsCamPos.copy(camera.position);
   savedFpsCamQuat.copy(camera.quaternion);
-
-  // Unlock pointer, hide FPS HUD + button
-  if (controls.isLocked) controls.unlock();
-  document.getElementById('crosshair').classList.remove('visible');
-  document.getElementById('hud').classList.remove('visible');
-  document.getElementById('lock-screen').classList.add('hidden');
-
-  // ── CINEMATIC PHASE 0: button detonation, shudder, static, sub-bass, motes ──
-  fxBeginEnterCinematic();
-
-  // Save fog / bg once
-  if (originalFog === null) { originalFog = scene.fog; originalBackground = scene.background; }
-
-  // Lazy-load galaxy BEFORE starting the visual transition so the fade-in
-  // shows the real galaxy rather than empty space.
-  const loading = document.getElementById('galaxy-loading');
-  if (!galaxyLoaded) {
-    loading.classList.add('visible');
-    try {
-      await loadGalaxyData();
-    } catch (err) {
-      loading.classList.remove('visible');
-      showToast('Galaxy load failed — ' + err.message, 'error');
-      document.getElementById('hud').classList.add('visible');
-      document.getElementById('galaxy-btn').classList.add('visible');
-      fxEndEnterCinematic();
-      currentMode = 'fps';
-      return;
-    }
-    loading.classList.remove('visible');
+  if (originalFog === null) {
+    originalFog = scene.fog;
+    originalFogFar = (scene.fog && typeof scene.fog.far === 'number') ? scene.fog.far : null;
+    originalBackground = scene.background;
   }
 
-  // Prepare galaxy group: visible, transparent, starting at opacity 0
-  galaxyGroup.visible = true;
-  galaxyGroup.traverse((obj) => {
-    if (obj.material) {
-      const arr = Array.isArray(obj.material) ? obj.material : [obj.material];
-      for (const m of arr) {
-        if (m.userData.__origOpacity === undefined) m.userData.__origOpacity = m.opacity ?? 1;
-        m.transparent = true;
-        m.opacity = 0;
-      }
-    }
-  });
+  // Close any open panels, unlock pointer, hide FPS overlays
+  if (toolPanelOpen) closeToolPanel();
+  if (datasetPanelOpen) closeDatasetPanel();
+  if (outputModalOpen) closeOutputModal();
+  if (analysisSummaryOpen) closeAnalysisSummary();
+  const gm = document.getElementById('game-menu');
+  if (gm && gm.classList.contains('open')) hideMenu();
+  if (controls && controls.isLocked) controls.unlock();
+  document.getElementById('crosshair')?.classList.remove('visible');
+  document.getElementById('hud')?.classList.remove('visible');
+  document.getElementById('dataset-upload-btn')?.classList.remove('visible');
+  document.getElementById('lock-screen')?.classList.add('hidden');
+  document.body.style.cursor = 'default';
 
-  // ── Precompile galaxy shaders BEFORE starting the crossfade.
-  // Without this, the first frame the galaxy is visible causes a
-  // multi-hundred-ms hitch while stars/bgGalaxy/filePoints/nebulae
-  // shaders compile. renderer.compile() forces that work upfront.
   try {
-    // Move camera temporarily to where it'll end up so precompile covers the
-    // frustum the transition will render through.
-    const precompileCamPos = new THREE.Vector3(
-      galaxyCenter.x + galaxyRadius * 0.8,
-      galaxyCenter.y + galaxyRadius * 0.56,
-      galaxyCenter.z + galaxyRadius * 0.8,
+    // ── CINEMATIC PHASE 0: button detonation, shudder, static, sub-bass, motes ──
+    fxBeginEnterCinematic();
+
+    // Lazy-load galaxy BEFORE starting the visual crossfade
+    const loading = document.getElementById('galaxy-loading');
+    if (!galaxyLoaded) {
+      loading?.classList.add('visible');
+      await loadGalaxyData(tid);
+      loading?.classList.remove('visible');
+      if (tid !== _galaxyTransitionId) return;
+    }
+
+    // Prepare galaxy group: visible, transparent, starting at opacity 0
+    galaxyGroup.visible = true;
+    galaxyGroup.traverse((obj) => {
+      if (obj.material) {
+        const arr = Array.isArray(obj.material) ? obj.material : [obj.material];
+        for (const m of arr) {
+          if (m.userData.__origOpacity === undefined) m.userData.__origOpacity = m.opacity ?? 1;
+          if (m.userData.__origTransparent === undefined) m.userData.__origTransparent = Boolean(m.transparent);
+          m.transparent = true;
+          m.opacity = 0;
+        }
+      }
+    });
+
+    // Warm shaders upfront (non-fatal)
+    try {
+      const precompileCamPos = new THREE.Vector3(
+        galaxyCenter.x + galaxyRadius * 0.8,
+        galaxyCenter.y + galaxyRadius * 0.56,
+        galaxyCenter.z + galaxyRadius * 0.8,
+      );
+      const savedPos = camera.position.clone();
+      const savedQuat = camera.quaternion.clone();
+      camera.position.copy(precompileCamPos);
+      camera.lookAt(galaxyCenter);
+      renderer.compile(scene, camera);
+      composer.render();
+      camera.position.copy(savedPos);
+      camera.quaternion.copy(savedQuat);
+      await new Promise((r) => requestAnimationFrame(r));
+      if (tid !== _galaxyTransitionId) return;
+    } catch (e) {
+      console.warn('[galaxy] precompile failed (non-fatal)', e);
+    }
+
+    const bgFromHex = (scene.background && scene.background.isColor)
+      ? scene.background.getHex() : 0x1a1a1a;
+    const bgFromCol = new THREE.Color(bgFromHex);
+    const bgTo = new THREE.Color('#050508');
+    const bgAnim = new THREE.Color(bgFromHex);
+    scene.background = bgAnim;
+    const fogStartFar = (scene.fog && typeof scene.fog.far === 'number') ? scene.fog.far : null;
+
+    const camStart = camera.position.clone();
+    const camStartQuat = camera.quaternion.clone();
+    const dist = galaxyRadius * 1.6;
+    const camEnd = new THREE.Vector3(
+      galaxyCenter.x + dist * 0.5,
+      galaxyCenter.y + dist * 0.35,
+      galaxyCenter.z + dist * 0.5,
     );
-    const savedPos = camera.position.clone();
-    const savedQuat = camera.quaternion.clone();
-    camera.position.copy(precompileCamPos);
-    camera.lookAt(galaxyCenter);
-    renderer.compile(scene, camera);
-    // Prime with one invisible render to warm pipeline state.
-    composer.render();
-    // Restore for the actual transition start
-    camera.position.copy(savedPos);
-    camera.quaternion.copy(savedQuat);
-    // Yield so the browser can post-process compilations before the loop starts
-    await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
-  } catch (e) {
-    console.warn('[galaxy] precompile failed (non-fatal)', e);
+    const endCam = camera.clone();
+    endCam.position.copy(camEnd);
+    endCam.lookAt(galaxyCenter);
+    const camEndQuat = endCam.quaternion.clone();
+
+    const roomMats = [];
+    roomGroup.traverse((obj) => {
+      if (obj.material) {
+        const arr = Array.isArray(obj.material) ? obj.material : [obj.material];
+        for (const m of arr) {
+          if (m.userData.__origOpacity === undefined) m.userData.__origOpacity = m.opacity ?? 1;
+          if (m.userData.__origTransparent === undefined) m.userData.__origTransparent = Boolean(m.transparent);
+          m.transparent = true;
+          roomMats.push({ mat: m, from: m.opacity });
+        }
+      }
+    });
+    const galMats = [];
+    galaxyGroup.traverse((obj) => {
+      if (obj.material) {
+        const arr = Array.isArray(obj.material) ? obj.material : [obj.material];
+        for (const m of arr) {
+          galMats.push({ mat: m, to: m.userData.__origOpacity ?? 1 });
+        }
+      }
+    });
+
+    // Responsive 1.8s smoothstep crossfade (abortable via ESC / F)
+    const DURATION = 1800;
+    const t0 = performance.now();
+    await new Promise((resolve) => {
+      function step() {
+        if (tid !== _galaxyTransitionId) { resolve(); return; }
+        const raw = Math.min(1, (performance.now() - t0) / DURATION);
+        const t = raw * raw * (3 - 2 * raw);
+
+        for (const r of roomMats) r.mat.opacity = r.from * (1 - t);
+        const galT = Math.max(0, (t - 0.12) / 0.88);
+        const galEased = galT * galT * (3 - 2 * galT);
+        for (const g of galMats) g.mat.opacity = g.to * galEased;
+
+        camera.position.lerpVectors(camStart, camEnd, t);
+        camera.quaternion.copy(camStartQuat).slerp(camEndQuat, t);
+        bgAnim.copy(bgFromCol).lerp(bgTo, t);
+
+        if (scene.fog && fogStartFar !== null) {
+          scene.fog.far = fogStartFar + (800 - fogStartFar) * t;
+        }
+
+        if (raw < 1) requestAnimationFrame(step);
+        else resolve();
+      }
+      step();
+    });
+    if (tid !== _galaxyTransitionId) return;
+
+    // Finalize
+    roomGroup.visible = false;
+    scene.fog = null;
+    scene.background = new THREE.Color('#050508');
+
+    if (!orbitControls) {
+      orbitControls = new OrbitControls(camera, renderer.domElement);
+      orbitControls.enableDamping = true;
+      orbitControls.dampingFactor = 0.06;
+      orbitControls.minDistance = 5;
+      orbitControls.maxDistance = 400;
+    }
+    orbitControls.target.copy(galaxyCenter);
+    orbitControls.enabled = true;
+    orbitControls.update();
+
+    document.getElementById('galaxy-sidebar-toggle')?.classList.add('visible');
+    document.getElementById('galaxy-hud')?.classList.add('visible');
+    fxEndEnterCinematic();
+    currentMode = 'galaxy';
+  } catch (err) {
+    if (tid !== _galaxyTransitionId) return;
+    console.error('[galaxy] enter failed', err);
+    _restoreFpsImmediate();
+    showToast('File Galaxy failed to open — ' + (err && err.message ? err.message : String(err)), 'error');
   }
-
-  // Crossfade scene background from room tone to deep space
-  const bgFromHex = (scene.background && scene.background.isColor)
-    ? scene.background.getHex() : 0x1a1a1a;
-  const bgTo = new THREE.Color('#050508');
-  const bgAnim = new THREE.Color(bgFromHex);
-  scene.background = bgAnim;
-  // Fog also eases out
-  if (scene.fog && scene.fog.color) scene.fog.far = scene.fog.far; // keep reference
-  const fogOriginalFar = scene.fog ? scene.fog.far : null;
-
-  // Camera path: glide from current FPS eye position out to orbital view
-  const camStart = camera.position.clone();
-  const camStartQuat = camera.quaternion.clone();
-  const dist = galaxyRadius * 1.6;
-  const camEnd = new THREE.Vector3(
-    galaxyCenter.x + dist * 0.5,
-    galaxyCenter.y + dist * 0.35,
-    galaxyCenter.z + dist * 0.5,
-  );
-  // Compute end quaternion (camera looking at galaxy center)
-  const endCam = camera.clone();
-  endCam.position.copy(camEnd);
-  endCam.lookAt(galaxyCenter);
-  const camEndQuat = endCam.quaternion.clone();
-
-  // Cache room materials + original opacities for crossfade
-  const roomMats = [];
-  roomGroup.traverse((obj) => {
-    if (obj.material) {
-      const arr = Array.isArray(obj.material) ? obj.material : [obj.material];
-      for (const m of arr) {
-        if (m.userData.__origOpacity === undefined) m.userData.__origOpacity = m.opacity ?? 1;
-        m.transparent = true;
-        roomMats.push({ mat: m, from: m.opacity });
-      }
-    }
-  });
-  const galMats = [];
-  galaxyGroup.traverse((obj) => {
-    if (obj.material) {
-      const arr = Array.isArray(obj.material) ? obj.material : [obj.material];
-      for (const m of arr) {
-        galMats.push({ mat: m, to: m.userData.__origOpacity ?? 1 });
-      }
-    }
-  });
-
-  // Crossfade loop — 6.0s total (slow, cinematic), smoothstep eased
-  const DURATION = 6000;
-  const t0 = performance.now();
-  await new Promise((resolve) => {
-    function step() {
-      const raw = Math.min(1, (performance.now() - t0) / DURATION);
-      const t = raw * raw * (3 - 2 * raw); // smoothstep
-
-      // Fade rooms out
-      for (const r of roomMats) r.mat.opacity = r.from * (1 - t);
-      // Fade galaxy in (slightly delayed curve so it reveals gradually)
-      const galT = Math.max(0, (t - 0.15) / 0.85);
-      const galEased = galT * galT * (3 - 2 * galT);
-      for (const g of galMats) g.mat.opacity = g.to * galEased;
-
-      // Camera glide (slerp for rotation)
-      camera.position.lerpVectors(camStart, camEnd, t);
-      camera.quaternion.copy(camStartQuat).slerp(camEndQuat, t);
-
-      // Background crossfade
-      bgAnim.copy(new THREE.Color(bgFromHex)).lerp(bgTo, t);
-
-      // Fog easing — push far plane outward then kill it
-      if (scene.fog && fogOriginalFar !== null) {
-        scene.fog.far = fogOriginalFar + (800 - fogOriginalFar) * t;
-      }
-
-      if (raw < 1) requestAnimationFrame(step);
-      else resolve();
-    }
-    step();
-  });
-
-  // Finalize
-  roomGroup.visible = false;
-  scene.fog = null;
-  scene.background = new THREE.Color('#050508');
-
-  // Activate orbit controls
-  if (!orbitControls) {
-    orbitControls = new OrbitControls(camera, renderer.domElement);
-    orbitControls.enableDamping = true;
-    orbitControls.dampingFactor = 0.06;
-    orbitControls.minDistance = 5;
-    orbitControls.maxDistance = 400;
-  }
-  orbitControls.target.copy(galaxyCenter);
-  orbitControls.enabled = true;
-  orbitControls.update();
-document.getElementById('galaxy-sidebar-toggle').classList.add('visible');
-  
-  document.getElementById('galaxy-hud').classList.add('visible');
-  fxEndEnterCinematic();
-  currentMode = 'galaxy';
 }
 
 async function exitGalaxyMode() {
   if (currentMode !== 'galaxy') return;
+  const tid = ++_galaxyTransitionId;
   currentMode = 'transition';
 
-  document.getElementById('galaxy-hud').classList.remove('visible');
-  document.getElementById('galaxy-sidebar').classList.remove('open');
-  document.getElementById('galaxy-sidebar-toggle').classList.remove('visible', 'shifted');
-  document.getElementById('galaxy-tooltip').classList.remove('visible');
+  document.getElementById('galaxy-hud')?.classList.remove('visible');
+  document.getElementById('galaxy-sidebar')?.classList.remove('open');
+  document.getElementById('galaxy-sidebar-toggle')?.classList.remove('visible', 'shifted');
+  document.getElementById('galaxy-tooltip')?.classList.remove('visible');
+  galaxyHoveredIndex = -1;
+  document.body.style.cursor = 'default';
   if (orbitControls) orbitControls.enabled = false;
 
-  fxBeginExitCinematic();
+  try {
+    fxBeginExitCinematic();
 
-  // Reveal rooms again at 0 opacity ready to fade in
-  roomGroup.visible = true;
-  const roomMats = [];
-  roomGroup.traverse((obj) => {
-    if (obj.material) {
-      const arr = Array.isArray(obj.material) ? obj.material : [obj.material];
-      for (const m of arr) {
-        m.transparent = true;
-        m.opacity = 0;
-        roomMats.push({ mat: m, to: m.userData.__origOpacity ?? 1 });
+    roomGroup.visible = true;
+    const roomMats = [];
+    roomGroup.traverse((obj) => {
+      if (obj.material) {
+        const arr = Array.isArray(obj.material) ? obj.material : [obj.material];
+        for (const m of arr) {
+          m.transparent = true;
+          m.opacity = 0;
+          roomMats.push({ mat: m, to: m.userData.__origOpacity ?? 1 });
+        }
       }
-    }
-  });
-  const galMats = [];
-  galaxyGroup.traverse((obj) => {
-    if (obj.material) {
-      const arr = Array.isArray(obj.material) ? obj.material : [obj.material];
-      for (const m of arr) galMats.push({ mat: m, from: m.opacity ?? 1 });
-    }
-  });
+    });
+    const galMats = [];
+    galaxyGroup.traverse((obj) => {
+      if (obj.material) {
+        const arr = Array.isArray(obj.material) ? obj.material : [obj.material];
+        for (const m of arr) galMats.push({ mat: m, from: m.opacity ?? 1 });
+      }
+    });
 
-  // Background crossfade back
-  const bgFrom = scene.background ? scene.background.getHex() : 0x050508;
-  const bgTo = (originalBackground && originalBackground.isColor)
-    ? originalBackground.getHex() : 0x1a1a1a;
-  const bgAnim = new THREE.Color(bgFrom);
-  scene.background = bgAnim;
+    const bgFromCol = new THREE.Color(scene.background ? scene.background.getHex() : 0x050508);
+    const bgToCol = new THREE.Color((originalBackground && originalBackground.isColor)
+      ? originalBackground.getHex() : 0x1a1a1a);
+    const bgAnim = bgFromCol.clone();
+    scene.background = bgAnim;
 
-  // Camera glide back to saved FPS pose
-  const camStart = camera.position.clone();
-  const camStartQuat = camera.quaternion.clone();
+    const camStart = camera.position.clone();
+    const camStartQuat = camera.quaternion.clone();
 
-  const DURATION = 4000;
-  const t0 = performance.now();
-  await new Promise((resolve) => {
-    function step() {
-      const raw = Math.min(1, (performance.now() - t0) / DURATION);
-      const t = raw * raw * (3 - 2 * raw);
+    const DURATION = 1200;
+    const t0 = performance.now();
+    await new Promise((resolve) => {
+      function step() {
+        if (tid !== _galaxyTransitionId) { resolve(); return; }
+        const raw = Math.min(1, (performance.now() - t0) / DURATION);
+        const t = raw * raw * (3 - 2 * raw);
 
-      // Galaxy fades first, rooms follow
-      const galT = Math.min(1, t / 0.7);
-      const galEased = galT * galT * (3 - 2 * galT);
-      for (const g of galMats) g.mat.opacity = g.from * (1 - galEased);
+        const galT = Math.min(1, t / 0.7);
+        const galEased = galT * galT * (3 - 2 * galT);
+        for (const g of galMats) g.mat.opacity = g.from * (1 - galEased);
 
-      const roomT = Math.max(0, (t - 0.3) / 0.7);
-      const roomEased = roomT * roomT * (3 - 2 * roomT);
-      for (const r of roomMats) r.mat.opacity = r.to * roomEased;
+        const roomT = Math.max(0, (t - 0.25) / 0.75);
+        const roomEased = roomT * roomT * (3 - 2 * roomT);
+        for (const r of roomMats) r.mat.opacity = r.to * roomEased;
 
-      camera.position.lerpVectors(camStart, savedFpsCamPos, t);
-      camera.quaternion.copy(camStartQuat).slerp(savedFpsCamQuat, t);
+        camera.position.lerpVectors(camStart, savedFpsCamPos, t);
+        camera.quaternion.copy(camStartQuat).slerp(savedFpsCamQuat, t);
+        bgAnim.copy(bgFromCol).lerp(bgToCol, t);
 
-      bgAnim.copy(new THREE.Color(bgFrom)).lerp(new THREE.Color(bgTo), t);
+        if (raw < 1) requestAnimationFrame(step);
+        else resolve();
+      }
+      step();
+    });
+    if (tid !== _galaxyTransitionId) return;
 
-      if (raw < 1) requestAnimationFrame(step);
-      else resolve();
-    }
-    step();
-  });
-
-  // Finalize
-  galaxyGroup.visible = false;
-  scene.fog = originalFog;
-  scene.background = originalBackground;
-  camera.position.copy(savedFpsCamPos);
-  camera.quaternion.copy(savedFpsCamQuat);
-
-  document.getElementById('hud').classList.add('visible');
-  document.getElementById('galaxy-btn').classList.add('visible');
-  document.getElementById('lock-screen').classList.remove('hidden');
-
-  fxEndExitCinematic();
-  currentMode = 'fps';
+    _restoreFpsImmediate();
+  } catch (err) {
+    console.error('[galaxy] exit failed', err);
+    _restoreFpsImmediate();
+  }
 }
 
 // Expose so HTML onclick can reach it
 window.enterGalaxyMode = enterGalaxyMode;
 window.exitGalaxyMode = exitGalaxyMode;
+window.abortGalaxyMode = abortGalaxyMode;
 
 // ── Wrap rooms into roomGroup + init galaxy scaffolding ─
 function initGalaxyScaffolding() {
@@ -3879,9 +4257,15 @@ function initGalaxyScaffolding() {
   window.addEventListener('mousemove', galOnPointerMove);
   window.addEventListener('click', galOnPointerClick);
 
-  // ESC to exit galaxy mode (or close sidebar first)
+  // ESC to exit galaxy mode (or cancel an in-flight transition, or close sidebar first)
   window.addEventListener('keydown', (e) => {
-    if (e.code === 'Escape' && currentMode === 'galaxy') {
+    if (e.code !== 'Escape') return;
+    if (currentMode === 'transition') {
+      e.preventDefault();
+      abortGalaxyMode();
+      return;
+    }
+    if (currentMode === 'galaxy') {
       const sb = document.getElementById('galaxy-sidebar');
       if (sb.classList.contains('open')) {
         e.preventDefault();
@@ -3894,18 +4278,25 @@ function initGalaxyScaffolding() {
     }
   });
 
-  // F key → toggle Galaxy mode (works from FPS or galaxy).
-  // Ignored when typing in an input (e.g. galaxy search field).
+  // F key → toggle Galaxy mode (works from FPS, transition, or galaxy).
+  // Ignored when holding modifiers, while initial loading runs, in modals, or when typing in an input.
   window.addEventListener('keydown', (e) => {
-    if (e.code !== 'KeyF') return;
+    if (e.code !== 'KeyF' || e.ctrlKey || e.metaKey || e.altKey || e.repeat) return;
+    if (window.__artemis_consume_keys) return;
     const tag = (e.target && e.target.tagName) || '';
     if (tag === 'INPUT' || tag === 'TEXTAREA' || (e.target && e.target.isContentEditable)) return;
+    const loadingEl = document.getElementById('loading');
+    if (loadingEl && !loadingEl.classList.contains('done')) return;
     if (currentMode === 'fps') {
+      if (isAnyModalOpen()) return;
       e.preventDefault();
       enterGalaxyMode();
     } else if (currentMode === 'galaxy') {
       e.preventDefault();
       exitGalaxyMode();
+    } else if (currentMode === 'transition') {
+      e.preventDefault();
+      abortGalaxyMode();
     }
   });
 
@@ -3917,8 +4308,7 @@ function initGalaxyScaffolding() {
       }
     });
     controls.addEventListener('unlock', () => {
-      // When pointer unlocks (e.g. opening tool panel) the button hides via lock-screen visibility
-      if (currentMode === 'fps' && !toolPanelOpen) {
+      if (currentMode === 'fps' && !isAnyModalOpen()) {
         document.getElementById('galaxy-btn').classList.remove('visible');
       }
     });
@@ -4087,11 +4477,13 @@ function resetSettings() {
 function showMenu() {
   const menu = document.getElementById('game-menu');
   if (!menu) return;
-  if (document.pointerLockElement === document.body) {
-    try { document.exitPointerLock(); } catch(e) {}
-  }
   menu.classList.add('open');
   menu.setAttribute('aria-hidden', 'false');
+  document.getElementById('lock-screen')?.classList.add('hidden');
+  document.body.style.cursor = 'default';
+  if (document.pointerLockElement) {
+    try { document.exitPointerLock(); } catch(e) {}
+  }
 }
 
 function hideMenu() {
@@ -4102,6 +4494,9 @@ function hideMenu() {
   saveSettings();
   _gm_listening_for = null;
   window.__artemis_consume_keys = false;
+  if (currentMode === 'fps' && (!controls || !controls.isLocked) && !isAnyModalOpen()) {
+    document.getElementById('lock-screen')?.classList.remove('hidden');
+  }
 }
 
 function toggleMenu() {
@@ -5443,13 +5838,22 @@ const HUMAN_LOBES = [
 // ─────────────────────────────────────────────────────────────────────────
 
 function openDatasetPanel() {
-  document.getElementById('dataset-panel').classList.add('open');
+  datasetPanelOpen = true;
+  document.getElementById('lock-screen')?.classList.add('hidden');
+  document.getElementById('dataset-panel')?.classList.add('open');
+  document.body.style.cursor = 'default';
   // Release pointer lock so user can interact
-  if (document.exitPointerLock) document.exitPointerLock();
+  if (document.pointerLockElement && document.exitPointerLock) {
+    try { document.exitPointerLock(); } catch(e) {}
+  }
 }
 
 function closeDatasetPanel() {
-  document.getElementById('dataset-panel').classList.remove('open');
+  datasetPanelOpen = false;
+  document.getElementById('dataset-panel')?.classList.remove('open');
+  if (currentMode === 'fps' && (!controls || !controls.isLocked) && !isAnyModalOpen()) {
+    document.getElementById('lock-screen')?.classList.remove('hidden');
+  }
 }
 
 // Show the upload button once scene is ready
@@ -6293,52 +6697,88 @@ function buildRecommendation(syncScore, complexity) {
 }
 
 function showAnalysisSummary(data) {
+  const d = data || {};
   const modal = document.getElementById('analysis-summary-modal');
   const body  = document.getElementById('asm-body');
   const rec   = document.getElementById('asm-recommendation');
   const sub   = document.getElementById('asm-sub');
 
-  if (sub) sub.textContent = `${data.filename} — ${analysisFrames.length} cognitive frames processed`;
+  const filename = String(d.filename || datasetFile?.name || 'dataset');
+  const dtype = String(d.dataset_type || 'unknown').toUpperCase();
+  const peakRaw = String(d.human_peak_lobe || 'frontal');
+  const peak = peakRaw.charAt(0).toUpperCase() + peakRaw.slice(1);
+  const imitation = Number(d.total_imitation_score ?? 0);
+  const syncMoments = Number(d.sync_moments ?? 0);
+  const insightMoments = Number(d.insight_moments ?? 0);
+  const complexity = Number(d.complexity_score ?? 0);
+  const findings = Array.isArray(d.key_findings) ? d.key_findings : [];
+
+  if (sub) sub.textContent = `${filename} — ${analysisFrames.length} cognitive frames processed`;
 
   const rows = [
-    ['Dataset Type', data.dataset_type.toUpperCase()],
-    ['Human Peak Lobe', data.human_peak_lobe.charAt(0).toUpperCase() + data.human_peak_lobe.slice(1)],
-    ['AI Imitation Fidelity', `${(data.total_imitation_score * 100).toFixed(1)}%`],
-    ['Sync Events', data.sync_moments.toString()],
-    ['Insight Moments', data.insight_moments.toString()],
-    ['Complexity Score', `${(data.complexity_score * 100).toFixed(0)}%`],
+    ['Dataset Type', dtype],
+    ['Human Peak Lobe', peak],
+    ['AI Imitation Fidelity', `${(imitation * 100).toFixed(1)}%`],
+    ['Sync Events', String(syncMoments)],
+    ['Insight Moments', String(insightMoments)],
+    ['Complexity Score', `${(complexity * 100).toFixed(0)}%`],
   ];
 
   let html2 = '<div class="asm-section-label">Metrics</div>';
   rows.forEach(([k,v]) => {
-    html2 += `<div class="asm-row"><span class="asm-key">${k}</span><span class="asm-val">${v}</span></div>`;
+    html2 += `<div class="asm-row"><span class="asm-key">${escapeHtml(k)}</span><span class="asm-val">${escapeHtml(v)}</span></div>`;
   });
 
-  if (data.key_findings.length > 0) {
+  if (findings.length > 0) {
     html2 += '<div class="asm-section-label">Key Findings</div>';
-    data.key_findings.forEach(f => {
-      html2 += `<div class="asm-finding-item">${f}</div>`;
+    findings.forEach(f => {
+      html2 += `<div class="asm-finding-item">${escapeHtml(String(f))}</div>`;
     });
   }
 
   if (body) body.innerHTML = html2;
-  if (rec)  rec.textContent = data.recommendation;
+  if (rec)  rec.textContent = String(d.recommendation || '');
 
+  analysisSummaryOpen = true;
+  document.getElementById('lock-screen')?.classList.add('hidden');
+  if (document.pointerLockElement && document.exitPointerLock) {
+    try { document.exitPointerLock(); } catch(e) {}
+  }
   if (modal) modal.classList.add('open');
-  lastSummary = data;
+  lastSummary = d;
 }
 
 function closeAnalysisSummary() {
+  analysisSummaryOpen = false;
   document.getElementById('analysis-summary-modal')?.classList.remove('open');
   document.getElementById('brain-analysis-hud')?.classList.remove('visible');
+  if (currentMode === 'fps' && (!controls || !controls.isLocked) && !isAnyModalOpen()) {
+    document.getElementById('lock-screen')?.classList.remove('hidden');
+  }
 }
 
 function replayAnalysis() {
+  if (!analysisFrames || analysisFrames.length === 0) return;
+  analysisSummaryOpen = false;
   document.getElementById('analysis-summary-modal')?.classList.remove('open');
   analysisFrameIdx = 0;
   datasetAnalyzing = true;
   scheduleNextFrame();
 }
+
+// Expose inline HTML handlers referenced from attributes inside this ES module
+window.closeToolPanel = closeToolPanel;
+window.closeOutputModal = closeOutputModal;
+window.toggleMenu = toggleMenu;
+window.openDatasetPanel = openDatasetPanel;
+window.closeDatasetPanel = closeDatasetPanel;
+window.dpDragOver = dpDragOver;
+window.dpDragLeave = dpDragLeave;
+window.dpDrop = dpDrop;
+window.dpFileSelected = dpFileSelected;
+window.dpStartAnalysis = dpStartAnalysis;
+window.closeAnalysisSummary = closeAnalysisSummary;
+window.replayAnalysis = replayAnalysis;
 </script>
 </body>
 </html>
