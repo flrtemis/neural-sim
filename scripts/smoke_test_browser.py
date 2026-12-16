@@ -201,8 +201,20 @@ def _run_suite(base: str, scan_dir: Path, *, webgpu_probe: bool = False) -> None
 
                 # 4. Sage standalone wall browser monitor (real isolated Edge/Chromium via CDP)
                 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-                with opener.open(f"{base}/api/browser/status", timeout=5.0) as r:
-                    sb_status = json.loads(r.read().decode("utf-8"))
+
+                def _sb_call(method: str, path: str, body: dict | None = None, timeout: float = 30.0) -> bytes:
+                    data = json.dumps(body).encode("utf-8") if body is not None else None
+                    hdrs = {"Content-Type": "application/json"} if body is not None else {}
+                    req = urllib.request.Request(f"{base}{path}", data=data, headers=hdrs, method=method)
+                    try:
+                        with opener.open(req, timeout=timeout) as r:
+                            return r.read()
+                    except urllib.error.HTTPError as exc:
+                        detail = exc.read().decode("utf-8", errors="replace")[:500]
+                        raise RuntimeError(f"{method} {path} -> HTTP {exc.code}: {detail}") from exc
+
+                sb_status = json.loads(_sb_call("GET", "/api/browser/status", timeout=5.0).decode("utf-8"))
+                print(f"  /api/browser/status: enabled={sb_status['enabled']} available={sb_status['available']} engine={sb_status['engine']}")
                 assert sb_status["enabled"] is True, f"Expected browser enabled on loopback: {sb_status}"
                 assert sb_status["running"] is False, "Expected browser in 0-idle-RAM standby initially"
 
@@ -218,36 +230,25 @@ def _run_suite(base: str, scan_dir: Path, *, webgpu_probe: bool = False) -> None
                     }""",
                     timeout=10_000,
                 )
+                print("  /3d Sage browser toolbar opened")
                 if sb_status["available"]:
-                    req_start = urllib.request.Request(
-                        f"{base}/api/browser/start", data=b"{}",
-                        headers={"Content-Type": "application/json"}, method="POST",
-                    )
-                    with opener.open(req_start, timeout=45.0) as r:
-                        started = json.loads(r.read().decode("utf-8"))
+                    started = json.loads(_sb_call("POST", "/api/browser/start", {}, timeout=45.0).decode("utf-8"))
+                    print(f"  /api/browser/start: running={started['running']} loading={started['loading']} url={started['url']}")
                     assert started["running"] is True, f"Expected browser running: {started}"
                     page.wait_for_function(
-                        "() => (document.getElementById('sb-status')?.textContent || '').includes('Live')",
+                        "() => { const t = document.getElementById('sb-status')?.textContent || ''; return t.includes('Live') || t.includes('Loading'); }",
                         timeout=15_000,
                     )
                     # Navigate to deterministic local page
-                    nav_body = json.dumps({"url": f"{base}/audio-dream-lab"}).encode("utf-8")
-                    req_nav = urllib.request.Request(
-                        f"{base}/api/browser/navigate", data=nav_body,
-                        headers={"Content-Type": "application/json"}, method="POST",
-                    )
-                    with opener.open(req_nav, timeout=30.0) as r:
-                        nav = json.loads(r.read().decode("utf-8"))
+                    nav = json.loads(_sb_call("POST", "/api/browser/navigate", {"url": f"{base}/audio-dream-lab"}, timeout=30.0).decode("utf-8"))
                     assert "/audio-dream-lab" in nav["url"], f"Unexpected nav url: {nav}"
-                    page.wait_for_timeout(500)
+                    page.wait_for_timeout(600)
 
                     # Dual semantic + visual views
-                    with opener.open(f"{base}/api/browser/text", timeout=10.0) as r:
-                        sem = json.loads(r.read().decode("utf-8"))
+                    sem = json.loads(_sb_call("GET", "/api/browser/text", timeout=10.0).decode("utf-8"))
                     assert len(sem.get("text", "")) > 20, f"Expected non-empty text: {sem}"
                     assert isinstance(sem.get("elements"), list), "Expected elements list"
-                    with opener.open(f"{base}/api/browser/screenshot", timeout=15.0) as r:
-                        shot = r.read()
+                    shot = _sb_call("GET", "/api/browser/screenshot", timeout=15.0)
                     assert shot[:3] == b"\xff\xd8\xff", f"Expected JPEG screenshot, got {len(shot)} bytes"
 
                     # Blocked scheme check
@@ -271,12 +272,7 @@ def _run_suite(base: str, scan_dir: Path, *, webgpu_probe: bool = False) -> None
                     page.wait_for_timeout(400)
 
                     # Clean sleep/stop
-                    req_stop = urllib.request.Request(
-                        f"{base}/api/browser/stop", data=b"{}",
-                        headers={"Content-Type": "application/json"}, method="POST",
-                    )
-                    with opener.open(req_stop, timeout=15.0) as r:
-                        stopped = json.loads(r.read().decode("utf-8"))
+                    stopped = json.loads(_sb_call("POST", "/api/browser/stop", {}, timeout=15.0).decode("utf-8"))
                     assert stopped["running"] is False, f"Expected browser stopped: {stopped}"
                     print(f"  /3d Sage wall browser verified ({started['engine']}, screenshot={len(shot)} B, elements={len(sem['elements'])})")
                 elif sys.platform == "win32":

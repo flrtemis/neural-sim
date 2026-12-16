@@ -71,8 +71,17 @@ jobs:
 
       - name: Real headless Microsoft Edge E2E smoke test
         shell: pwsh
+        env:
+          SAGE_BROWSER_SOFTWARE_GL: "1"
         run: |
-          python scripts/smoke_test_browser.py --exe dist/NeuralSim.exe --require-browser
+          $out = & python scripts/smoke_test_browser.py --exe dist/NeuralSim.exe --require-browser 2>&1
+          $rc = $LASTEXITCODE
+          $out | ForEach-Object { Write-Host $_ }
+          if ($rc -ne 0) {
+            $tail = (($out | Select-Object -Last 25) -join " | ") -replace "[\r\n]+", " "
+            Write-Host "::error title=Edge E2E failure::$tail"
+            exit $rc
+          }
 
       - name: Attest build provenance (free cryptographic GitHub attestation)
         uses: actions/attest-build-provenance@v2

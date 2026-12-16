@@ -66,7 +66,7 @@ ALLOWED_SCHEMES = frozenset({"http", "https"})
 MAX_TEXT_CHARS = 16_000
 MAX_ELEMENTS = 160
 MAX_WS_PAYLOAD = 16 * 1024 * 1024
-_DEVTOOLS_RE = re.compile(r"DevTools listening on (ws://127\.0\.0\.1:\d+/\S+)")
+_DEVTOOLS_RE = re.compile(r"DevTools listening on (ws://(?:127\.0\.0\.1|localhost|\[::1\]):\d+/\S+)")
 _HOST_LIKE_RE = re.compile(
     r"^(localhost|\d{1,3}(?:\.\d{1,3}){3}|[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+)(:\d{1,5})?(/.*)?$"
 )
@@ -770,7 +770,7 @@ class SageBrowserManager:
         if os.environ.get("SAGE_BROWSER_MUTE") == "1":
             args.append("--mute-audio")
         if os.environ.get("SAGE_BROWSER_SOFTWARE_GL") == "1":
-            args.extend(["--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader"])
+            args.extend(["--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader", "--ignore-gpu-blocklist", "--disable-gpu-sandbox"])
         if os.environ.get("SAGE_BROWSER_NO_SANDBOX") == "1":
             args.append("--no-sandbox")
         args.append("about:blank")
@@ -1262,6 +1262,8 @@ class SageBrowserManager:
         res = await self._page_cdp("Page.navigate", {"url": actual}, timeout=25.0)
         if res.get("errorText") and res["errorText"] != "net::ERR_ABORTED":
             self._last_error = str(res["errorText"])
+            self._loading = False
+        elif normalized == HOME_URL:
             self._loading = False
         await self._refresh_nav_state()
         self._schedule_repaint_fallback(delay=0.35)
