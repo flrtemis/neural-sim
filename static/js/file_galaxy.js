@@ -3383,7 +3383,65 @@ export function createFileGalaxy(deps) {
     window.stepGalaxySelected = stepSelected;
   }
 
+  function applyGamepad(input, delta) {
+    if (getMode() !== 'galaxy' || !orbitControls || !input) return;
+    const camera = getCamera();
+    if (!camera) return;
+    const dt = Math.min(0.05, Math.max(0, delta || 0.016));
+    const offset = new THREE.Vector3().subVectors(camera.position, orbitControls.target);
+    let moved = false;
+
+    // Right stick: orbit around target
+    if (Math.abs(input.lookX) > 0.01 || Math.abs(input.lookY) > 0.01) {
+      const sph = new THREE.Spherical().setFromVector3(offset);
+      sph.theta -= input.lookX * 1.9 * dt;
+      sph.phi = Math.max(0.08, Math.min(Math.PI - 0.08, sph.phi + input.lookY * 1.5 * dt));
+      offset.setFromSpherical(sph);
+      camera.position.copy(orbitControls.target).add(offset);
+      moved = true;
+    }
+
+    // Triggers (RT in / LT out): smooth logarithmic zoom
+    if (Math.abs(input.zoom) > 0.02) {
+      const factor = Math.exp(-input.zoom * 1.65 * dt);
+      const nextLen = Math.max(orbitControls.minDistance, Math.min(orbitControls.maxDistance, offset.length() * factor));
+      offset.setLength(nextLen);
+      camera.position.copy(orbitControls.target).add(offset);
+      moved = true;
+    }
+
+    // Left stick: distance-scaled fly/pan (+ optional A/D-Pad Down vertical rise)
+    if (Math.abs(input.moveX) > 0.01 || Math.abs(input.moveY) > 0.01 || Math.abs(input.rise || 0) > 0.01) {
+      const dist = Math.max(8, offset.length());
+      const speed = dist * 0.65 * dt * (input.sprint ? 2.1 : 1.0);
+      camera.getWorldDirection(_vFwd).normalize();
+      _vRight.crossVectors(_vFwd, _vUp).normalize();
+      camera.position.addScaledVector(_vRight, input.moveX * speed);
+      orbitControls.target.addScaledVector(_vRight, input.moveX * speed);
+      camera.position.addScaledVector(_vFwd, -input.moveY * speed);
+      orbitControls.target.addScaledVector(_vFwd, -input.moveY * speed);
+      if (input.rise) {
+        camera.position.y += input.rise * speed * 0.75;
+        orbitControls.target.y += input.rise * speed * 0.75;
+      }
+      moved = true;
+    }
+
+    if (moved) {
+      flyId++;
+      stopTour();
+      orbitControls.update();
+    }
+  }
+
+  function cycleLayout(dir = 1) {
+    if (getMode() !== 'galaxy' || typeof window.setGalaxyLayout !== 'function') return;
+    const idx = Math.max(0, LAYOUT_ORDER.indexOf(currentLayout));
+    const next = LAYOUT_ORDER[(idx + (dir >= 0 ? 1 : -1) + LAYOUT_ORDER.length) % LAYOUT_ORDER.length];
+    window.setGalaxyLayout(next);
+  }
+
   bindWindowHandlers();
 
-  return { init, enter, exit, abort, update, onResize };
+  return { init, enter, exit, abort, update, onResize, applyGamepad, cycleLayout };
 }

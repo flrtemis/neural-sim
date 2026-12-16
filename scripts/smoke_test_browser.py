@@ -123,8 +123,8 @@ def _run_suite(base: str, scan_dir: Path, *, webgpu_probe: bool = False) -> None
             _attach(page)
 
             if not webgpu_probe:
-                # 1. Main Observatory /
-                page.goto(f"{base}/", wait_until="domcontentloaded")
+                # 1. Classic 2D Observatory /observatory
+                page.goto(f"{base}/observatory", wait_until="domcontentloaded")
                 page.wait_for_function(
                     "() => document.getElementById('ws-text')?.textContent?.includes('Live')",
                     timeout=15_000,
@@ -140,7 +140,7 @@ def _run_suite(base: str, scan_dir: Path, *, webgpu_probe: bool = False) -> None
                 assert dir_note.strip()
                 # Quit button should be visible on loopback 127.0.0.1
                 assert page.locator("#btn-shutdown").is_visible(), "Expected #btn-shutdown visible on loopback"
-                print(f"  / Observatory verified ({sub})")
+                print(f"  /observatory verified ({sub})")
 
                 # 2. Audio Dream Lab
                 page.goto(f"{base}/audio-dream-lab", wait_until="domcontentloaded")
@@ -148,15 +148,24 @@ def _run_suite(base: str, scan_dir: Path, *, webgpu_probe: bool = False) -> None
                 assert page.locator("#fileInput").count() == 1
                 print("  /audio-dream-lab verified")
 
-            # 3. 3D Command Center + File Galaxy v3
-            page.goto(f"{base}/3d?brainPoints=1024", wait_until="domcontentloaded")
-            page.wait_for_function("() => typeof window.enterGalaxyMode === 'function'", timeout=25_000)
+            # 3. 3D Command Center (also default /) + Single-Cell Streaming + File Galaxy v3
+            page.goto(f"{base}/?brainPoints=1024", wait_until="domcontentloaded")
+            page.wait_for_function("() => typeof window.enterGalaxyMode === 'function' && Boolean(window.artemisWorlds?.getActiveCellId())", timeout=25_000)
             # Wait briefly for engine.init() to settle
-            page.wait_for_timeout(1200)
+            page.wait_for_timeout(1000)
             canvas_box = page.evaluate(
                 "() => { const c = document.querySelector('canvas'); return c ? { w: c.width, h: c.height } : null; }"
             )
             assert canvas_box and canvas_box["w"] > 0 and canvas_box["h"] > 0, f"Invalid WebGL canvas: {canvas_box}"
+            if not webgpu_probe:
+                # Verify single-cell streaming & GPU resource disposal across realms
+                assert page.evaluate("() => window.artemisWorlds.getActiveCellId()") == "central-atrium"
+                for cid in ("neural-observatory", "common-ground", "makers-garage", "acoustic-sanctuary", "ops-vault", "observatory-deck", "central-atrium"):
+                    ok = page.evaluate(f"() => window.artemisWorlds.goTo({cid!r}, {{ transition: 'instant' }})")
+                    assert ok is True, f"Failed to stream cell {cid}"
+                st = page.evaluate("() => window.artemisWorlds.getStats()")
+                assert st["cellId"] == "central-atrium" and st["lastDisposed"]["geometries"] > 0, f"Unexpected world stats: {st}"
+                print(f"  / 3D Command Center 7-cell streaming verified (last disposed {st['lastDisposed']})")
 
             # Enter File Galaxy
             page.evaluate("() => window.enterGalaxyMode()")

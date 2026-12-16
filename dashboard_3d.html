@@ -12,20 +12,24 @@
 <!-- Loading -->
 <div id="loading">
   <div id="load-title">ARTEMIS</div>
-  <div id="load-sub">Initializing Environment</div>
+  <div id="load-sub">Streaming Central Atrium</div>
   <div id="load-bar"><div id="load-fill"></div></div>
 </div>
 
-<!-- Lock screen (click to start FPS) -->
+<!-- Lock screen (translucent so the 3D Central Atrium greets the user immediately) -->
 <div id="lock-screen" class="hidden">
+  <div class="ls-kicker">ARTEMIS TOWER &middot; COMMAND CENTER</div>
   <h2>Click to Enter</h2>
-  <p>WASD to move &middot; Mouse to look &middot; E to interact &middot; B Sage Browser &middot; F File Galaxy &middot; M Menu &middot; ESC to release</p>
+  <p>WASD move &middot; Mouse look &middot; E interact &middot; 1&ndash;7 or G realms &middot; B Sage &middot; F Galaxy &middot; M menu</p>
+  <p id="ls-gp-hint" class="ls-gp-hint">Xbox Controller ready &mdash; press <strong>A</strong> or move stick to enter &middot; D-Pad to pick a button below</p>
   <div class="ls-actions" onclick="event.stopPropagation()">
-    <button type="button" class="ls-btn" onclick="openSageBrowser()">◎ Sage Browser (B)</button>
+    <button type="button" class="ls-btn" onclick="openDirectory()">◈ Tower Map (G)</button>
+    <button type="button" class="ls-btn" onclick="openSageBrowser()">◎ Sage Monitor (B)</button>
     <button type="button" class="ls-btn" onclick="enterGalaxyMode()">✦ File Galaxy (F)</button>
-    <button type="button" class="ls-btn" onclick="openDatasetPanel()">⬆ Upload Dataset</button>
+    <button type="button" class="ls-btn" onclick="openWorldsModal()">◫ World Packs</button>
+    <button type="button" class="ls-btn" onclick="openDatasetPanel()">⬆ Dataset</button>
     <button type="button" class="ls-btn" onclick="toggleMenu()">⚙ Settings (M)</button>
-    <a class="ls-btn" href="/">← Observatory</a>
+    <a class="ls-btn" href="/observatory">← 2D Observatory</a>
   </div>
 </div>
 
@@ -34,11 +38,15 @@
 
 <!-- HUD -->
 <div id="hud">
-  <div id="room-label">LOCATION <span id="room-name">Central Hub</span></div>
-  <div id="backend-status">BACKEND <div id="status-dot"></div></div>
+  <div id="room-label"><span id="room-floor">L0</span> <span id="room-name">Central Atrium</span> <span id="room-src-badge"></span></div>
+  <div id="backend-status"><span id="gamepad-badge" title="Xbox controller status">XBOX</span> BACKEND <div id="status-dot"></div></div>
   <div id="interact-prompt">Press E to interact</div>
-  <div id="controls-hint">
-    <span>WASD Move</span><span>Mouse Look</span><span>E Interact</span><span>B Browser</span><span>F Galaxy</span><span>M Menu</span><span>ESC Pause</span><span>SHIFT Sprint</span>
+  <div id="mood-bar" aria-label="Environment Atmosphere"></div>
+  <div id="controls-hint" class="hint-kb">
+    <span>WASD Move</span><span>E Interact</span><span>G Map</span><span>1-7 Realms</span><span>B Sage</span><span>F Galaxy</span><span>M Menu</span><span>ESC Release</span>
+  </div>
+  <div id="controls-hint-gp" class="hint-gp" aria-label="Xbox One Controller Hints">
+    <span>LS Move</span><span>RS Look</span><span>RT/L3 Sprint</span><span>LT Aim</span><span>A Interact / Jump</span><span>R3 Crouch</span><span>View Map</span><span>Y Sage</span><span>RB Galaxy</span><span>LB Observatory</span><span>Menu Settings</span>
   </div>
   <div id="narrator"></div>
 </div>
@@ -187,6 +195,32 @@
       <div class="gm-section"><div class="gm-label">Display</div>
         <div class="gm-control"><label>Brightness</label><input id="gm-display-bright" type="range" min="0.2" max="2" step="0.05" class="gm-slider" value="1"></div>
         <div class="gm-control"><label>FOV</label><input id="gm-display-fov" type="range" min="45" max="110" step="1" class="gm-slider" value="75"></div>
+        <div class="gm-control"><label>Transitions</label>
+          <select id="gm-transition-style" class="gm-select">
+            <option value="auto">Auto (Door / Elevator / Focus)</option>
+            <option value="door">Warm Door Cut</option>
+            <option value="focus">Close-Focus Push</option>
+            <option value="instant">Instant (No Transition)</option>
+          </select>
+        </div>
+      </div>
+      <div class="gm-section"><div class="gm-label">Controller (Xbox One)</div>
+        <div id="gm-gp-status" class="gm-gp-status">No controller detected — connect via USB/Bluetooth &amp; press any button</div>
+        <div class="gm-control"><label>Look Sens</label><input id="gm-gp-sens" type="range" min="0.4" max="3" step="0.05" class="gm-slider" value="1.25"></div>
+        <div class="gm-control"><label>Deadzone</label><input id="gm-gp-deadzone" type="range" min="0.05" max="0.35" step="0.01" class="gm-slider" value="0.15"></div>
+        <div class="gm-control"><label>Invert Look Y</label><button id="gm-gp-invert-y" type="button" class="tp-btn" data-on="0">Off</button></div>
+        <div class="gm-control"><label>Vibration</label><button id="gm-gp-vibration" type="button" class="tp-btn" data-on="1">On</button></div>
+        <div class="gm-gp-map">
+          <span><b>LS / RS</b> Move &amp; Look</span>
+          <span><b>L3 / RT</b> Sprint</span>
+          <span><b>LT</b> Precision Aim</span>
+          <span><b>A</b> Interact / Jump</span>
+          <span><b>R3 / B</b> Crouch / Back</span>
+          <span><b>View / Menu</b> Map / Settings</span>
+          <span><b>Y / RB</b> Sage / Galaxy</span>
+          <span><b>LB / X</b> Observatory / Packs</span>
+          <span><b>D-Pad L/R</b> Mood / Altitude</span>
+        </div>
       </div>
     </div>
     <div class="gm-column">
@@ -496,6 +530,100 @@
 </aside>
 
 <div id="sage-browser-hint">Click, scroll &amp; type directly on the 3D monitor &middot; Ctrl+L address &middot; ESC step back</div>
+
+<!-- ════════════ ARTEMIS TOWER v3 STREAMING UI ════════════ -->
+
+<!-- Disguised-loading transition veil (Door cut / Close-focus vignette / Fast-travel card) -->
+<div id="cell-transition-veil" aria-live="polite">
+  <div id="ctv-preview"></div>
+  <div id="ctv-card">
+    <div id="ctv-accent"></div>
+    <div id="ctv-floor">L0</div>
+    <div id="ctv-title">Central Atrium</div>
+    <div id="ctv-sub"></div>
+    <div id="ctv-status">Streaming cell…</div>
+  </div>
+</div>
+
+<!-- Cell 00 Elevator Core floor picker -->
+<div id="elevator-modal" class="v3-modal" role="dialog" aria-label="Elevator Core">
+  <div class="v3-modal-box v3-elev-box">
+    <div class="v3-modal-head">
+      <div>
+        <div class="v3-kicker">CELL 00 &middot; VERTICAL CORE</div>
+        <h3>Select Tower Level</h3>
+      </div>
+      <button type="button" class="v3-close" onclick="closeElevatorPicker()">✕</button>
+    </div>
+    <div class="v3-elev-list">
+      <button type="button" class="v3-elev-btn" data-elev-floor="L+3" onclick="rideElevatorTo('L+3')">
+        <span class="v3-elev-code">L+3</span>
+        <span class="v3-elev-info"><strong>Orbital Observatory</strong><small>File Galaxy &middot; Earth limb &amp; deep space</small></span>
+      </button>
+      <button type="button" class="v3-elev-btn" data-elev-floor="L+2" onclick="rideElevatorTo('L+2')">
+        <span class="v3-elev-code">L+2</span>
+        <span class="v3-elev-info"><strong>Rooftop Conservatory</strong><small>File Galaxy &middot; twilight city skyline</small></span>
+      </button>
+      <button type="button" class="v3-elev-btn" data-elev-floor="L0" onclick="rideElevatorTo('L0')">
+        <span class="v3-elev-code">L0</span>
+        <span class="v3-elev-info"><strong>Central Atrium</strong><small>Main concourse &amp; Sage’s Lounge</small></span>
+      </button>
+      <button type="button" class="v3-elev-btn" data-elev-floor="B1" onclick="rideElevatorTo('B1')">
+        <span class="v3-elev-code">B1</span>
+        <span class="v3-elev-info"><strong>Ops &amp; Automation Vault</strong><small>Server monoliths, Playbooks &amp; Guardian</small></span>
+      </button>
+    </div>
+  </div>
+</div>
+
+<!-- Facility Directory / Fast-Travel Map (G or Tab) -->
+<div id="directory-modal" class="v3-modal" role="dialog" aria-label="Facility Directory">
+  <div class="v3-modal-box v3-dir-box">
+    <div class="v3-modal-head">
+      <div>
+        <div class="v3-kicker">ARTEMIS TOWER &middot; SINGLE-CELL STREAMING</div>
+        <h3>Facility Directory</h3>
+      </div>
+      <div class="v3-head-actions">
+        <button type="button" class="tp-btn" onclick="openWorldsModal()">◫ World Packs</button>
+        <button type="button" class="v3-close" onclick="closeDirectory()">✕</button>
+      </div>
+    </div>
+    <div id="dir-grid" class="v3-dir-grid"></div>
+    <div class="v3-dir-note">Only one environment stays resident in GPU memory at a time. Previous cells are explicitly disposed on transition.</div>
+  </div>
+</div>
+
+<!-- WorldCell Packs Manager (drop-in Sketchfab GLB / HDR / cell.json) -->
+<div id="worlds-modal" class="v3-modal" role="dialog" aria-label="WorldCell Packs">
+  <div class="v3-modal-box v3-wm-box">
+    <div class="v3-modal-head">
+      <div>
+        <div class="v3-kicker">HOT-SWAP 3D ENVIRONMENTS &middot; GLB / DRACO / KTX2 / HDR</div>
+        <h3>WorldCell Packs</h3>
+      </div>
+      <div class="v3-head-actions">
+        <button type="button" class="tp-btn launch" onclick="refreshWorldsModal()">↻ Rescan</button>
+        <button type="button" class="v3-close" onclick="closeWorldsModal()">✕</button>
+      </div>
+    </div>
+    <div id="wm-stats" class="v3-wm-stats"></div>
+    <div id="wm-list" class="v3-wm-list"></div>
+    <div class="v3-dir-note">Drop a downloaded Sketchfab/Blender <code>scene.glb</code> (plus optional <code>cell.json</code>, <code>env.hdr</code>, <code>preview.jpg</code>) into any folder above, or point <code>ARTEMIS_WORLDS_DIR</code> to your library, then click <strong>Rescan</strong>. See <code>worlds/README.md</code>.</div>
+  </div>
+</div>
+
+<!-- Non-blocking slide-over drawer for 2D Observatory & Audio Dream Lab -->
+<aside id="embed-drawer" aria-label="Tool Drawer">
+  <div class="v3-ed-head">
+    <span id="ed-title">Neural-Sim Observatory</span>
+    <div class="v3-head-actions">
+      <a id="ed-open-tab" class="tp-btn" href="/observatory" target="_blank" rel="noopener">↗ Full Tab</a>
+      <button type="button" class="v3-close" onclick="closeDrawer()">✕</button>
+    </div>
+  </div>
+  <iframe id="ed-frame" title="Embedded tool" src="about:blank"></iframe>
+</aside>
 
 <!-- ════════════ THREE.JS ════════════ -->
 <script type="importmap">

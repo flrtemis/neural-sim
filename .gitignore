@@ -19,3 +19,15 @@ checkpoints/*.npz
 neural_sim_data/
 .DS_Store
 Thumbs.db
+
+# Drop-in 3D Sketchfab/GLB WorldCell packs (keep Git & patchsets lightweight)
+worlds/*/*.glb
+worlds/*/*.gltf
+worlds/*/*.bin
+worlds/*/*.ktx2
+worlds/*/*.hdr
+worlds/*/*.png
+worlds/*/*.jpg
+worlds/*/*.jpeg
+worlds/*/*.webp
+

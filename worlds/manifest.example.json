@@ -1,0 +1,32 @@
+{
+  "name": "The Maker's Garage (Custom GLB)",
+  "modelTransform": {
+    "scale": 1.0,
+    "offset": [0, 0, 0],
+    "rotY": 0
+  },
+  "keepProceduralFallback": false,
+  "spawn": { "pos": [7.4, 1.65, 0], "yaw": 1.5708 },
+  "sageAnchor": { "pos": [5.4, 0, -1.8], "yaw": 0.9 },
+  "farClip": 50,
+  "bounds": { "type": "rect", "x1": -8.6, "z1": -6.6, "x2": 8.6, "z2": 6.6 },
+  "portals": [
+    {
+      "id": "to-atrium",
+      "label": "Central Atrium",
+      "target": "central-atrium",
+      "transition": "door",
+      "pos": [8.5, 0, 0],
+      "rotY": -1.5708
+    }
+  ],
+  "screens": [
+    {
+      "id": "bay-b-ghidra",
+      "toolId": "ghidra",
+      "pos": [2.8, 1.85, 6.4],
+      "rotY": 3.1416,
+      "size": [1.85, 1.05]
+    }
+  ]
+}

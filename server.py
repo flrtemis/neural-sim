@@ -2,10 +2,12 @@
 server.py — Unified FastAPI + WebSocket server for Neural-Sim v2.
 
 Serves:
-  - /                 -> Neural-Sim v2 Dual-Brain Observatory (static/index.html)
-  - /3d               -> Walkable 3D ARTEMIS Command Center (dashboard_3d.html)
-  - /dashboard_3d.html-> Alias for /3d (used by Audio Dream Lab footer link)
+  - /                 -> Walkable 3D ARTEMIS Command Center (dashboard_3d.html)
+  - /3d               -> Alias for / (dashboard_3d.html)
+  - /dashboard_3d.html-> Alias for / (used by Audio Dream Lab footer link)
+  - /observatory      -> Classic 2D Neural-Sim v2 Dual-Brain Observatory (static/index.html)
   - /audio-dream-lab  -> Audio Dream Lab (audio_dream_lab.html)
+  - /worlds/*         -> Optional drop-in 3D WorldCell packs (GLB/glTF/KTX2/HDR/JSON)
   - /static/*         -> Modular frontend CSS/JS & vendored Three.js
   - /api/*            -> Training, inference, interpretability, bio interventions,
                          bridge coupling, self-modification, dataset analysis,
@@ -22,6 +24,7 @@ import math
 import mimetypes
 import os
 import queue
+import re
 import signal
 import subprocess
 import sys
@@ -29,7 +32,7 @@ import threading
 import time
 import uuid
 from contextlib import asynccontextmanager
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import urlparse
 
@@ -48,6 +51,11 @@ for _ext, _mime in (
     (".css", "text/css"),
     (".svg", "image/svg+xml"),
     (".wasm", "application/wasm"),
+    (".glb", "model/gltf-binary"),
+    (".gltf", "model/gltf+json"),
+    (".ktx2", "image/ktx2"),
+    (".hdr", "application/octet-stream"),
+    (".bin", "application/octet-stream"),
 ):
     mimetypes.add_type(_mime, _ext, strict=True)
 
@@ -616,10 +624,22 @@ if STATIC_DIR.exists():
 
 @app.get("/")
 async def index():
+    p = ROOT_DIR / "dashboard_3d.html"
+    if p.exists():
+        return FileResponse(str(p))
     index_path = STATIC_DIR / "index.html"
     if index_path.exists():
         return FileResponse(str(index_path))
     return JSONResponse({"error": "Dashboard not found"}, status_code=404)
+
+
+@app.get("/observatory")
+@app.get("/observatory.html")
+async def observatory():
+    index_path = STATIC_DIR / "index.html"
+    if index_path.exists():
+        return FileResponse(str(index_path))
+    raise HTTPException(404, "Observatory not found")
 
 
 @app.get("/3d")
@@ -662,6 +682,145 @@ async def optional_asset(asset_name: str):
         if target.is_relative_to(root_res) and target.is_file():
             return FileResponse(str(target))
     raise HTTPException(404, "Asset not found")
+
+
+_WORLD_CELL_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
+_WORLD_BUILTIN_CELLS = (
+    "central-atrium",
+    "neural-observatory",
+    "common-ground",
+    "makers-garage",
+    "acoustic-sanctuary",
+    "ops-vault",
+    "observatory-deck",
+)
+_WORLD_ALLOWED_EXTS = frozenset({
+    ".glb", ".gltf", ".bin", ".ktx2", ".hdr", ".json",
+    ".png", ".jpg", ".jpeg", ".webp", ".mp3", ".ogg", ".wav",
+})
+_WORLD_BINARY_EXTS = frozenset({".glb", ".bin", ".ktx2", ".hdr"})
+
+
+def _world_search_roots() -> list[Path]:
+    seen: set[Path] = set()
+    roots: list[Path] = []
+    env_dir = (os.environ.get("ARTEMIS_WORLDS_DIR") or "").strip()
+    candidates = ([Path(env_dir)] if env_dir else []) + [
+        Path.cwd() / "worlds",
+        EXE_DIR / "worlds",
+        ROOT_DIR / "worlds",
+    ]
+    for base in candidates:
+        try:
+            res = base.resolve()
+        except OSError:
+            continue
+        if res not in seen and res.is_dir():
+            seen.add(res)
+            roots.append(res)
+    return roots
+
+
+@app.get("/api/worlds")
+async def list_worlds():
+    """List installed drop-in 3D WorldCell packs (privacy-safe: no host paths)."""
+    cells: dict[str, dict] = {
+        cid: {
+            "id": cid,
+            "builtin": True,
+            "has_model": False,
+            "model_url": None,
+            "model_bytes": 0,
+            "has_manifest": False,
+            "manifest_url": None,
+            "has_env": False,
+            "env_url": None,
+            "has_preview": False,
+            "preview_url": None,
+        }
+        for cid in _WORLD_BUILTIN_CELLS
+    }
+    for root_res in _world_search_roots():
+        try:
+            entries = sorted(root_res.iterdir(), key=lambda p: p.name)
+        except OSError:
+            continue
+        for entry in entries:
+            cid = entry.name
+            if not entry.is_dir() or not _WORLD_CELL_ID_RE.match(cid):
+                continue
+            rec = cells.get(cid)
+            if rec is None:
+                if not (entry / "cell.json").is_file():
+                    continue
+                rec = {
+                    "id": cid,
+                    "builtin": False,
+                    "has_model": False,
+                    "model_url": None,
+                    "model_bytes": 0,
+                    "has_manifest": False,
+                    "manifest_url": None,
+                    "has_env": False,
+                    "env_url": None,
+                    "has_preview": False,
+                    "preview_url": None,
+                }
+                cells[cid] = rec
+            if not rec["has_manifest"] and (entry / "cell.json").is_file():
+                rec["has_manifest"] = True
+                rec["manifest_url"] = f"/worlds/{cid}/cell.json"
+            if not rec["has_model"]:
+                for fname in ("scene.glb", "scene.gltf"):
+                    fp = entry / fname
+                    if fp.is_file():
+                        try:
+                            rec["model_bytes"] = fp.stat().st_size
+                        except OSError:
+                            rec["model_bytes"] = 0
+                        rec["has_model"] = True
+                        rec["model_url"] = f"/worlds/{cid}/{fname}"
+                        break
+            if not rec["has_env"] and (entry / "env.hdr").is_file():
+                rec["has_env"] = True
+                rec["env_url"] = f"/worlds/{cid}/env.hdr"
+            if not rec["has_preview"]:
+                for fname in ("preview.webp", "preview.jpg", "preview.png"):
+                    if (entry / fname).is_file():
+                        rec["has_preview"] = True
+                        rec["preview_url"] = f"/worlds/{cid}/{fname}"
+                        break
+    ordered = [cells[cid] for cid in _WORLD_BUILTIN_CELLS] + [
+        rec for cid, rec in sorted(cells.items()) if cid not in _WORLD_BUILTIN_CELLS
+    ]
+    return _safe_json_response({
+        "status": "ok",
+        "version": 3,
+        "cells": ordered,
+        "installed_models": sum(1 for c in ordered if c["has_model"]),
+    })
+
+
+@app.get("/worlds/{rel_path:path}")
+async def serve_world_asset(rel_path: str):
+    """Serve optional drop-in 3D WorldCell assets (GLB/glTF/KTX2/HDR/JSON)."""
+    parts = PurePosixPath(rel_path).parts
+    if not parts or any(p in ("", ".", "..") or p.startswith(".") for p in parts):
+        raise HTTPException(404, "World asset not found")
+    if len(parts) < 2 or not _WORLD_CELL_ID_RE.match(parts[0]):
+        raise HTTPException(404, "World asset not found")
+    ext = PurePosixPath(parts[-1]).suffix.lower()
+    if ext not in _WORLD_ALLOWED_EXTS:
+        raise HTTPException(404, "World asset not found")
+    for root_res in _world_search_roots():
+        try:
+            target = (root_res.joinpath(*parts)).resolve()
+        except OSError:
+            continue
+        if target.is_relative_to(root_res) and target.is_file():
+            cache = "public, max-age=3600" if ext in _WORLD_BINARY_EXTS else "no-cache"
+            return FileResponse(str(target), headers={"Cache-Control": cache})
+    raise HTTPException(404, "World asset not found")
 
 
 _GALAXY_SKIP_DIRS = frozenset({

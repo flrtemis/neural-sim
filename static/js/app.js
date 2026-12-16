@@ -1564,7 +1564,7 @@ function bindUI() {
       toast("Training Transformer on uploaded dataset!", "ok");
     } catch (e) { toast(e.message, "err"); }
   });
-  $("sel-3d-pts").addEventListener("change", (e) => { $("lnk-3d-lab").href = `/3d?brainPoints=${e.target.value}`; });
+  $("sel-3d-pts").addEventListener("change", (e) => { $("lnk-3d-lab").href = `/?cell=neural-observatory&brainPoints=${e.target.value}`; });
 
   $("btn-exp-record").addEventListener("click", async () => {
     if (!state.recording) {
@@ -1610,7 +1610,12 @@ async function boot() {
   audioAnalyzer = new LocalAudioAnalyzer($("audio-player"));
   bindUI();
 
-  const urlPts = Number(new URLSearchParams(window.location.search).get("brainPoints")) || 8192;
+  const urlParams = new URLSearchParams(window.location.search);
+  const urlPts = Number(urlParams.get("brainPoints")) || 8192;
+  const reqTab = (urlParams.get("tab") || "").trim().toLowerCase();
+  if (["observatory", "diagnostics", "transformer", "bio", "selfmod", "datasets", "audio"].includes(reqTab)) {
+    switchTab(reqTab);
+  }
   stage = new DualBrainStage($("brain3d-mount"), {
     pointCount: urlPts,
     onStimulateLobe: (lobe) => fireTMS(lobe, 1),

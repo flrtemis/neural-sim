@@ -73,6 +73,10 @@ def _probe_port_free(host: str, port: int) -> bool:
         with socket.socket(family, socket.SOCK_STREAM) as s:
             if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
                 s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            elif os.name != "nt" and hasattr(socket, "SO_REUSEADDR"):
+                # Match Uvicorn on POSIX: ignore stale TIME_WAIT sockets while
+                # still failing with EADDRINUSE if another process is LISTENing.
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             s.bind((bind_host, int(port)))
             return True
     except OSError:

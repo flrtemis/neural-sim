@@ -6,6 +6,13 @@ import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js'
 import { createFileGalaxy } from '/static/js/file_galaxy.js';
 import { escapeHtml } from '/static/js/file_galaxy_core.js';
 import { createSageBrowserMonitor } from '/static/js/sage_browser_monitor.js';
+import {
+  DEFAULT_CELL_ID, CELL_ORDER, CELL_CATALOG, ELEVATOR_FLOORS, EXTRA_TOOLS,
+  validateCellId, formatBytesCompact,
+} from '/static/js/world_manifests.js';
+import { createWorldManager } from '/static/js/world_manager.js';
+import { createGamepadControls } from '/static/js/gamepad_controls.js';
+import { GAMEPAD_DEFAULTS, createVerticalState, stepVerticalMotion } from '/static/js/gamepad_core.js';
 
 // Guard against optional/undefined objects being added to the scene graph.
 const _origObject3DAdd = THREE.Object3D.prototype.add;
@@ -39,21 +46,44 @@ let backendOk = false;
 // ── GLOBALS
 // ═══════════════════════════════════════════════════
 let scene, camera, renderer, composer, controls;
+let bloomPassRef = null;
+let worldRoot = null;
+let brainRig = null;
+let worldManager = null;
 let clock, raycaster, interactRay;
 let collisionBoxes = [];
 let interactiveObjects = [];
 let roomZones = [];
-let currentRoom = 'Central Hub';
+let currentRoom = 'Central Atrium';
 let toolPanelOpen = false;
 let datasetPanelOpen = false;
 let outputModalOpen = false;
 let analysisSummaryOpen = false;
+let directoryOpen = false;
+let worldsModalOpen = false;
+let drawerOpen = false;
+let trainingActive = false;
+let backendHasLauncher = false;
 let sageBrowser = null;
+let gamepadCtrl = null;
+let gamepadActive = false;
+let inputHintMode = 'keyboard'; // 'keyboard' | 'gamepad'
+let _gpAimZoom = 0;
+let _gpBlockedMsg = '';
+const _gpEuler = new THREE.Euler(0, 0, 0, 'YXZ');
+const verticalState = createVerticalState();
+const GP_MAX_PITCH = Math.PI * 0.455; // ~82 deg up/down
+
+function _isFpsInputActive() {
+  return Boolean(controls && (controls.isLocked || gamepadActive));
+}
 
 function isAnyModalOpen() {
   const gm = document.getElementById('game-menu');
   return toolPanelOpen || datasetPanelOpen || outputModalOpen || analysisSummaryOpen
+    || directoryOpen || worldsModalOpen || drawerOpen
     || Boolean(sageBrowser && sageBrowser.isOpen())
+    || Boolean(worldManager && (worldManager.isElevatorOpen() || worldManager.isTransitioning()))
     || Boolean(gm && gm.classList.contains('open'));
 }
 
@@ -70,7 +100,7 @@ const TOOLS = {
   artemis: { name: 'ARTEMIS (Sage)', desc: 'Unified AI kernel — memory, mind, senses, voice, bridge, guardian, feelings, appraisal. The central nervous system.', tags: ['Python','FastAPI','SQLite','WebSocket'], hasLaunch: true },
   ears: { name: 'ARTEMIS Ears', desc: 'Adaptive audio perception. Speech-to-text via faster-whisper, audio analysis via librosa. The hearing sense.', tags: ['Python','faster-whisper','librosa'], hasLaunch: true },
   csm: { name: 'CSM-1B Voice', desc: 'Conversational speech synthesis. Wav-to-wav generation on RTX 5070 Ti via WSL CUDA.', tags: ['Python','PyTorch','WSL/CUDA'], hasLaunch: true },
-  'neural-sim': { name: 'Neural Simulation', desc: 'Real-time LLM training dashboard. Anatomical, density-scalable brain point clouds (human + AI), 48 diagnostic metrics, LoRA fine-tuning with MAML meta-learning, SAM optimizer, self-modification engine with Bayesian optimization & rollback, EWC continual learning, gradient surgery, EMA teacher distillation, live WebSocket brain reactivity.', tags: ['Python','Three.js','WSL/CUDA','LoRA','MAML','SAM','EWC','BayesOpt'], hasLaunch: true, url: new URL('/audio_dream_lab.html', window.location.href).href },
+  'neural-sim': { name: 'Neural Simulation', desc: 'Real-time LLM training dashboard. Anatomical, density-scalable brain point clouds (human + AI), 48 diagnostic metrics, LoRA fine-tuning with MAML meta-learning, SAM optimizer, self-modification engine with Bayesian optimization & rollback, EWC continual learning, gradient surgery, EMA teacher distillation, live WebSocket brain reactivity.', tags: ['Python','Three.js','WSL/CUDA','LoRA','MAML','SAM','EWC','BayesOpt'], hasLaunch: true, url: new URL('/observatory', window.location.href).href },
   'artemis-server': { name: 'Artemis Server', desc: 'Portable HTTP file server with Cloudflare tunnel integration and Tkinter GUI.', tags: ['Go','Python/Tkinter'], hasLaunch: true },
   comms: { name: 'Comms Platform', desc: 'AI-coordinated node-to-node encrypted communication platform.', tags: ['Python','FastAPI','WebSocket'], hasLaunch: true },
   'converter-gui': { name: 'Bat→Exe Converter', desc: 'Reverse-engineered reimplementation. Converts .bat scripts to standalone .exe with custom C stubs.', tags: ['Python','C'], hasLaunch: true },
@@ -84,6 +114,7 @@ const TOOLS = {
   playbooks: { name: 'Playbooks', desc: '4 YAML automation playbooks — guardian-start, neural-sim-launch, WSL dep-check, WSL emergency-stop.', tags: ['YAML','Python'], hasLaunch: false },
   'ref-apks': { name: 'Reference APK Library', desc: '13 decompiled APK packages studied for architectural patterns and design principles.', tags: ['APK','Java','Smali'], hasLaunch: false },
 };
+Object.assign(TOOLS, EXTRA_TOOLS);
 
 // Room definitions: which tools are in which room
 const ROOM_TOOLS = {
@@ -1031,6 +1062,9 @@ function initAudio() {
   noise.connect(filter);
   filter.connect(ambientGain);
   noise.start();
+  if (worldManager && typeof worldManager.onAudioReady === 'function') {
+    worldManager.onAudioReady();
+  }
 
   // Footstep gain node
   footstepGain = audioCtx.createGain();
@@ -1220,6 +1254,12 @@ function initControls() {
   if (renderer && renderer.domElement) {
     renderer.domElement.addEventListener('click', () => {
       if (typeof currentMode !== 'undefined' && currentMode !== 'fps') return;
+      if (gamepadActive && !controls.isLocked && !isAnyModalOpen()) {
+        gamepadActive = false;
+        crosshair.classList.remove('visible');
+        lockScreen.classList.remove('hidden');
+        return;
+      }
       if (!controls.isLocked && !isAnyModalOpen() && !(sageBrowser && sageBrowser.isAnimatingCamera()) && lockScreen.classList.contains('hidden')) {
         lockScreen.classList.remove('hidden');
       }
@@ -1229,6 +1269,7 @@ function initControls() {
   controls.addEventListener('lock', () => {
     // Suppress FPS HUD reveal when not in FPS mode (e.g. during galaxy transition).
     if (typeof currentMode !== 'undefined' && currentMode !== 'fps') return;
+    gamepadActive = false;
     lockScreen.classList.add('hidden');
     crosshair.classList.add('visible');
     hud.classList.add('visible');
@@ -1237,8 +1278,12 @@ function initControls() {
   });
 
   controls.addEventListener('unlock', () => {
-    // Don't re-show FPS lock screen when we're in/entering galaxy mode.
+    // Don't re-show FPS lock screen when we're in/entering galaxy mode or using gamepad FPS.
     if (typeof currentMode !== 'undefined' && currentMode !== 'fps') return;
+    if (gamepadActive && !isAnyModalOpen()) {
+      crosshair.classList.add('visible');
+      return;
+    }
     if (!isAnyModalOpen()) {
       lockScreen.classList.remove('hidden');
     }
@@ -1264,25 +1309,41 @@ function initControls() {
 
   document.addEventListener('keydown', (e) => {
     if (window.__artemis_consume_keys) return;
+    _setInputHintMode('keyboard');
+    const tag = (e.target && e.target.tagName) || '';
+    const inText = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || Boolean(e.target && e.target.isContentEditable);
     const action = _resolveAction(e.code);
     if (action === 'escape') {
-      const gm = document.getElementById('game-menu');
-      if (gm && gm.classList.contains('open')) { hideMenu(); e.preventDefault(); return; }
-      if (outputModalOpen) { closeOutputModal(); e.preventDefault(); return; }
-      if (datasetPanelOpen) { closeDatasetPanel(); e.preventDefault(); return; }
-      if (analysisSummaryOpen) { closeAnalysisSummary(); e.preventDefault(); return; }
-      if (toolPanelOpen) { closeToolPanel(); e.preventDefault(); return; }
+      if (_closeTopModal()) { e.preventDefault(); return; }
+      if (gamepadActive && currentMode === 'fps') {
+        gamepadActive = false;
+        crosshair.classList.remove('visible');
+        lockScreen.classList.remove('hidden');
+        e.preventDefault();
+      }
       return;
     }
-    if ((typeof currentMode !== 'undefined' && currentMode !== 'fps') || isAnyModalOpen()) return;
-    if (e.code === 'KeyB' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.repeat) {
-      const tag = (e.target && e.target.tagName) || '';
-      if (tag !== 'INPUT' && tag !== 'TEXTAREA' && !(e.target && e.target.isContentEditable)) {
+    if (!inText && !e.ctrlKey && !e.metaKey && !e.altKey && !e.repeat) {
+      if ((e.code === 'KeyG' || e.code === 'Tab') && currentMode === 'fps') {
+        if (directoryOpen) { e.preventDefault(); closeDirectory(); return; }
+        if (!isAnyModalOpen()) { e.preventDefault(); openDirectory(); return; }
+      }
+      if (e.code === 'KeyB' && currentMode === 'fps' && !isAnyModalOpen()) {
         e.preventDefault();
-        if (sageBrowser) sageBrowser.open();
+        openSageMonitorAnywhere();
         return;
       }
+      if (currentMode === 'fps' && !isAnyModalOpen() && /^Digit[1-7]$/.test(e.code)) {
+        const idx = Number(e.code.slice(5)) - 1;
+        const targetId = CELL_ORDER[idx];
+        if (targetId && worldManager) {
+          e.preventDefault();
+          worldManager.goTo(targetId, { transition: 'fast-travel' });
+          return;
+        }
+      }
     }
+    if ((typeof currentMode !== 'undefined' && currentMode !== 'fps') || isAnyModalOpen()) return;
     switch (action) {
       case 'forward':  moveState.forward  = true; break;
       case 'backward': moveState.backward = true; break;
@@ -1321,50 +1382,78 @@ function testCollision(pos) {
 }
 
 function updateMovement(delta) {
-  if (!controls.isLocked) return;
+  if (!_isFpsInputActive()) return;
 
-  const speed = CFG.MOVE_SPEED * (moveState.sprint ? CFG.SPRINT_MULT : 1.0);
-  const damping = 8;
+  const gp = gamepadCtrl ? gamepadCtrl.getFpsFrame() : { moveX: 0, moveY: 0, lookX: 0, lookY: 0, sprint: 0, aimZoom: 0 };
 
-  // Deceleration
-  velocity.x -= velocity.x * damping * delta;
-  velocity.z -= velocity.z * damping * delta;
+  // Keyboard digital vector (normalized) + Xbox Left Stick analog vector (clamped to unit disc)
+  let kbZ = Number(moveState.forward) - Number(moveState.backward);
+  let kbX = Number(moveState.right) - Number(moveState.left);
+  const kbLen = Math.hypot(kbX, kbZ);
+  if (kbLen > 0) { kbX /= kbLen; kbZ /= kbLen; }
 
-  direction.z = Number(moveState.forward) - Number(moveState.backward);
-  direction.x = Number(moveState.right) - Number(moveState.left);
-  direction.normalize();
+  let inX = kbX + gp.moveX;
+  let inZ = kbZ - gp.moveY; // Left stick up is -1 -> forward (+1)
+  const inLen = Math.hypot(inX, inZ);
+  if (inLen > 1) { inX /= inLen; inZ /= inLen; }
 
-  if (moveState.forward || moveState.backward) velocity.z -= direction.z * speed * delta;
-  if (moveState.left || moveState.right) velocity.x -= direction.x * speed * delta;
+  const sprintFactor = moveState.sprint ? 1.0 : gp.sprint;
+  const crouchFactor = verticalState.crouched ? 0.56 : 1.0;
+  const speed = CFG.MOVE_SPEED * (1 + (CFG.SPRINT_MULT - 1) * sprintFactor) * crouchFactor;
+  const damping = 10;
 
-  // Get movement in world space
+  // Frame-rate-independent exponential velocity smoothing toward target m/s
+  const targetVx = -inX * speed;
+  const targetVz = -inZ * speed;
+  const blend = Math.min(1, damping * delta);
+  velocity.x += (targetVx - velocity.x) * blend;
+  velocity.z += (targetVz - velocity.z) * blend;
+
+  // Get horizontal movement basis in world space
   const forward = new THREE.Vector3();
   camera.getWorldDirection(forward);
   forward.y = 0;
-  forward.normalize();
-  const right = new THREE.Vector3().crossVectors(forward, new THREE.Vector3(0,1,0)).normalize();
+  if (forward.lengthSq() < 1e-6) forward.set(0, 0, -1);
+  else forward.normalize();
+  const right = new THREE.Vector3().crossVectors(forward, new THREE.Vector3(0, 1, 0)).normalize();
 
   const moveX = right.x * (-velocity.x * delta) + forward.x * (-velocity.z * delta);
   const moveZ = right.z * (-velocity.x * delta) + forward.z * (-velocity.z * delta);
 
-  // Try X movement
-  const newPos = camera.position.clone();
-  newPos.x += moveX;
-  if (!testCollision(newPos)) {
-    camera.position.x = newPos.x;
+  // Smooth vertical eye offset (crouch / jump; extensible for future physical mobile sensors)
+  const vert = stepVerticalMotion(verticalState, delta);
+  if (vert.landed) {
+    if (audioCtx && audioCtx.state === 'running') playFootstep();
+    if (gamepadCtrl) gamepadCtrl.rumble(28, 0.14, 0.08);
   }
 
-  // Try Z movement
-  newPos.copy(camera.position);
-  newPos.z += moveZ;
-  if (!testCollision(newPos)) {
-    camera.position.z = newPos.z;
+  if (worldManager) {
+    worldManager.resolveMove(camera, moveX, moveZ, CFG.PLAYER_RADIUS, delta, vert.eyeOffset);
+  } else {
+    const newPos = camera.position.clone();
+    newPos.x += moveX;
+    if (!testCollision(newPos)) camera.position.x = newPos.x;
+    newPos.copy(camera.position);
+    newPos.z += moveZ;
+    if (!testCollision(newPos)) camera.position.z = newPos.z;
+    camera.position.y = CFG.EYE_H + vert.eyeOffset;
   }
 
-  // Footstep sounds
-  const isMoving = moveState.forward || moveState.backward || moveState.left || moveState.right;
-  if (isMoving && controls.isLocked) {
-    const stepInterval = moveState.sprint ? SPRINT_STEP_INTERVAL : STEP_INTERVAL;
+  // Smooth LT precision aim FOV zoom (skipped during cell transitions)
+  if (worldManager && !worldManager.isTransitioning()) {
+    const targetZoom = gp.aimZoom || 0;
+    if (Math.abs(targetZoom - _gpAimZoom) > 0.002) {
+      _gpAimZoom += (targetZoom - _gpAimZoom) * Math.min(1, delta * 12);
+      const baseFov = Number(_gm_currentSettings().fov) || 75;
+      camera.fov = Math.max(42, baseFov - _gpAimZoom * 12);
+      camera.updateProjectionMatrix();
+    }
+  }
+
+  // Footstep sounds (suppressed while airborne or gently crept)
+  const isMoving = inLen > 0.14 && verticalState.grounded;
+  if (isMoving && _isFpsInputActive()) {
+    const stepInterval = sprintFactor > 0.35 ? SPRINT_STEP_INTERVAL : (verticalState.crouched ? STEP_INTERVAL * 1.45 : STEP_INTERVAL);
     stepTimer += delta;
     if (stepTimer >= stepInterval) {
       playFootstep();
@@ -1374,8 +1463,8 @@ function updateMovement(delta) {
     stepTimer = STEP_INTERVAL * 0.8; // Reset near trigger for immediate step on move
   }
 
-  // Room detection
-  detectRoom();
+  // Room detection (handled per-cell by worldManager in v3)
+  if (!worldManager) detectRoom();
 }
 
 function detectRoom() {
@@ -1411,7 +1500,7 @@ let aimedObject = null;
 const interactPrompt = document.getElementById('interact-prompt');
 
 function updateAimDetection() {
-  if (!controls.isLocked) {
+  if (!_isFpsInputActive() || (worldManager && worldManager.isTransitioning())) {
     if (aimedObject) { aimedObject = null; interactPrompt.classList.remove('visible'); }
     return;
   }
@@ -1421,20 +1510,16 @@ function updateAimDetection() {
 
   if (intersects.length > 0) {
     const obj = intersects[0].object;
-    const maxDist = (obj.userData && obj.userData.interactDist) || CFG.INTERACT_DIST;
-    if (intersects[0].distance <= maxDist && obj.userData && obj.userData.type === 'sage-browser') {
-      if (aimedObject !== obj) {
+    const ud = obj.userData || {};
+    const maxDist = ud.interactDist || CFG.INTERACT_DIST;
+    if (intersects[0].distance <= maxDist && (ud.type || ud.toolId)) {
+      const tool = ud.toolId ? TOOLS[ud.toolId] : null;
+      const label = ud.label || (tool ? tool.name : ud.toolId || 'Interact');
+      const keyTag = inputHintMode === 'gamepad' ? 'A' : (gamepadCtrl && gamepadCtrl.isConnected() ? 'E / A' : 'E');
+      const text = `Press ${keyTag} — ${label}`;
+      if (aimedObject !== obj || interactPrompt.textContent !== text) {
         aimedObject = obj;
-        interactPrompt.textContent = `Press E — ${obj.userData.label || "Sage's Browser Monitor"}`;
-        interactPrompt.classList.add('visible');
-      }
-      return;
-    }
-    if (intersects[0].distance <= maxDist && obj.userData && obj.userData.toolId) {
-      if (aimedObject !== obj) {
-        aimedObject = obj;
-        const tool = TOOLS[obj.userData.toolId];
-        interactPrompt.textContent = `Press E — ${tool ? tool.name : obj.userData.toolId}`;
+        interactPrompt.textContent = text;
         interactPrompt.classList.add('visible');
       }
       return;
@@ -1448,14 +1533,70 @@ function updateAimDetection() {
 
 function handleInteract() {
   if (!aimedObject) return;
-  if (aimedObject.userData && aimedObject.userData.type === 'sage-browser') {
-    if (sageBrowser) sageBrowser.open();
-    return;
+  const ud = aimedObject.userData || {};
+  switch (ud.type) {
+    case 'sage-browser':
+      openSageMonitorAnywhere();
+      return;
+    case 'portal':
+      playInteractSound();
+      if (worldManager) {
+        worldManager.goTo(ud.target, {
+          transition: ud.transition || 'door',
+          spawnPos: ud.spawnPos,
+          spawnYaw: ud.spawnYaw,
+          mood: ud.mood,
+        });
+      }
+      return;
+    case 'elevator':
+      playInteractSound();
+      if (worldManager) worldManager.openElevatorPicker();
+      return;
+    case 'open-directory':
+      playInteractSound();
+      openDirectory();
+      return;
+    case 'open-worlds':
+      playInteractSound();
+      openWorldsModal();
+      return;
+    case 'open-observatory':
+      playInteractSound();
+      openDrawer('observatory', ud.tab || 'observatory');
+      return;
+    case 'open-audio':
+      playInteractSound();
+      openDrawer('audio');
+      return;
+    case 'open-dataset':
+      playInteractSound();
+      openDatasetPanel();
+      return;
+    case 'enter-galaxy':
+      playInteractSound();
+      if (typeof window.enterGalaxyMode === 'function') window.enterGalaxyMode();
+      return;
+    case 'cycle-mood':
+      playInteractSound();
+      if (worldManager) worldManager.cycleMood();
+      return;
+    case 'tms-pulse':
+      playInteractSound();
+      triggerTmsPulse();
+      return;
+    case 'toggle-train':
+      playInteractSound();
+      toggleTraining();
+      return;
+    case 'emergency-stop':
+      playInteractSound();
+      triggerEmergencyStop();
+      return;
   }
-  const toolId = aimedObject.userData.toolId;
-  if (toolId) {
+  if (ud.toolId) {
     playInteractSound();
-    openToolPanel(toolId);
+    openToolPanel(ud.toolId);
   }
 }
 
@@ -1505,11 +1646,10 @@ function openToolPanel(toolId) {
     <span>${runningTools[toolId] ? 'Running' : 'Stopped'}</span>`;
   body.appendChild(status);
 
-  // Actions
-  if (tool.hasLaunch) {
-    const actions = document.createElement('div');
-    actions.className = 'tp-actions';
-
+  // Actions (avoid noisy 404s when running standalone server.py without dashboard_server.py)
+  const actions = document.createElement('div');
+  actions.className = 'tp-actions';
+  if (tool.hasLaunch && backendHasLauncher) {
     const launchBtn = document.createElement('button');
     launchBtn.className = 'tp-btn launch';
     launchBtn.textContent = '▶ Launch';
@@ -1527,23 +1667,42 @@ function openToolPanel(toolId) {
     outputBtn.textContent = '🖥 Output';
     outputBtn.onclick = () => viewOutput(toolId);
     actions.appendChild(outputBtn);
+  }
+  if (tool.drawer === 'observatory' || toolId === 'neural-sim') {
+    const obsBtn = document.createElement('button');
+    obsBtn.className = 'tp-btn launch';
+    obsBtn.textContent = '◈ Open Observatory';
+    obsBtn.onclick = () => { closeToolPanel(); openDrawer('observatory', 'observatory'); };
+    actions.appendChild(obsBtn);
+  }
+  if (tool.drawer === 'audio' || toolId === 'neural-sim') {
+    const audBtn = document.createElement('button');
+    audBtn.className = 'tp-btn';
+    audBtn.textContent = '◉ Audio Dream Lab';
+    audBtn.onclick = () => { closeToolPanel(); openDrawer('audio'); };
+    actions.appendChild(audBtn);
+  }
+  if (tool.url && toolId !== 'neural-sim') {
+    const webBtn = document.createElement('button');
+    webBtn.className = 'tp-btn';
+    webBtn.textContent = '↗ Open';
+    webBtn.onclick = () => window.open(tool.url, '_blank', 'noopener');
+    actions.appendChild(webBtn);
+  }
+  if (toolId === 'artemis') {
+    const sageBtn = document.createElement('button');
+    sageBtn.className = 'tp-btn launch';
+    sageBtn.textContent = '◎ Sage Monitor (B)';
+    sageBtn.onclick = () => { closeToolPanel(); openSageMonitorAnywhere(); };
+    actions.appendChild(sageBtn);
+  }
+  if (actions.children.length) body.appendChild(actions);
 
-    if (tool.url) {
-      const webBtn = document.createElement('button');
-      webBtn.className = 'tp-btn';
-      webBtn.textContent = toolId === 'neural-sim' ? '🌐 Audio Dream Lab' : '🌐 Open';
-      webBtn.onclick = () => window.open(tool.url, '_blank');
-      actions.appendChild(webBtn);
-    }
-    if (toolId === 'neural-sim') {
-      const obsBtn = document.createElement('button');
-      obsBtn.className = 'tp-btn';
-      obsBtn.textContent = '◈ Open Observatory';
-      obsBtn.onclick = () => { window.location.href = '/'; };
-      actions.appendChild(obsBtn);
-    }
-
-    body.appendChild(actions);
+  if (tool.hasLaunch && !backendHasLauncher && toolId !== 'neural-sim') {
+    const note = document.createElement('div');
+    note.className = 'tp-note';
+    note.textContent = 'Standalone Neural-Sim mode — inspection view. Start dashboard_server.py to spawn external local processes.';
+    body.appendChild(note);
   }
 
   document.getElementById('lock-screen')?.classList.add('hidden');
@@ -1555,9 +1714,7 @@ function closeToolPanel() {
   toolPanelOpen = false;
   document.getElementById('tool-panel').classList.remove('open');
   document.body.style.cursor = 'default';
-  if (currentMode === 'fps' && !controls.isLocked && !isAnyModalOpen()) {
-    document.getElementById('lock-screen')?.classList.remove('hidden');
-  }
+  _maybeShowLockScreen();
 }
 
 // ═══════════════════════════════════════════════════
@@ -1571,13 +1728,15 @@ async function checkBackend() {
       backendOk = true;
       document.getElementById('status-dot').classList.add('ok');
       const data = await resp.json();
+      backendHasLauncher = Boolean(data.tools && typeof data.tools === 'object');
+      runningTools['neural-sim'] = true;
       // Update running status
-      if (data.tools) {
+      if (backendHasLauncher) {
         for (const [id, info] of Object.entries(data.tools)) {
-          runningTools[id] = info.running;
+          runningTools[id] = Boolean(info && info.running);
         }
-        refreshMonitors();
       }
+      refreshMonitors();
     }
   } catch {
     backendOk = false;
@@ -1653,9 +1812,7 @@ async function viewOutput(id) {
 function closeOutputModal() {
   outputModalOpen = false;
   document.getElementById('output-modal').classList.remove('open');
-  if (currentMode === 'fps' && !controls.isLocked && !isAnyModalOpen()) {
-    document.getElementById('lock-screen')?.classList.remove('hidden');
-  }
+  _maybeShowLockScreen();
 }
 
 function refreshMonitors() {
@@ -1664,6 +1821,9 @@ function refreshMonitors() {
     mesh.material.map = newTex;
     mesh.material.emissiveMap = newTex;
     mesh.material.needsUpdate = true;
+  }
+  if (worldManager && typeof worldManager.refreshToolScreens === 'function') {
+    worldManager.refreshToolScreens();
   }
 }
 
@@ -1691,6 +1851,7 @@ function initPostProcessing() {
     0.8,   // radius
     0.85   // threshold (only bright things bloom)
   );
+  bloomPassRef = bloomPass;
   composer.addPass(bloomPass);
 }
 
@@ -1721,39 +1882,35 @@ async function init() {
   renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
   renderer.toneMappingExposure = 1.0;
-  renderer.shadowMap.enabled = true;
-  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  renderer.shadowMap.enabled = false; // v3 uses lean PBR + emissive/HDR lighting (0 full-scene shadow pass)
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.domElement.style.cssText = 'position:fixed;inset:0;width:100%;height:100%;z-index:0;display:block;';
   document.body.appendChild(renderer.domElement);
 
-  updateLoadBar(10);
+  updateLoadBar(12);
 
-  // Materials
-  buildMaterials();
-  updateLoadBar(25);
+  // Persistent CoreShell root (reparented cleanly by fileGalaxy.init() when entering Galaxy Mode)
+  worldRoot = new THREE.Group();
+  worldRoot.name = 'CoreShell_WorldRoot';
+  scene.add(worldRoot);
 
-  // Build rooms
-  for (const room of ROOMS) {
-    buildRoom(room);
-  }
-  updateLoadBar(50);
+  brainRig = new THREE.Group();
+  brainRig.name = 'CoreShell_BrainRig';
+  brainRig.visible = false;
+  worldRoot.add(brainRig);
 
-  // Furniture and terminals
-  for (const room of ROOMS) {
-    buildRoomFurniture(room);
-  }
-  updateLoadBar(70);
+  updateLoadBar(24);
 
-  // Lighting
-  buildLighting();
-  updateLoadBar(80);
+  // Controls & post-processing (ready before WorldManager pre-compiles shaders)
+  initControls();
+  initPostProcessing();
+  updateLoadBar(38);
 
-  // Environment details
-  buildEnvironmentDetails();
+  // Persistent Sage 3-channel standalone wall monitor (lives inside CoreShell, survives cell swaps)
   sageBrowser = createSageBrowserMonitor({
     apiBase: API,
     getScene: () => scene,
+    getParent: () => worldRoot,
     getCamera: () => camera,
     getRenderer: () => renderer,
     getControls: () => controls,
@@ -1762,43 +1919,165 @@ async function init() {
     getMode: () => currentMode,
     showToast,
     playInteractSound,
-    onClosed: () => {
-      if (currentMode === 'fps' && !controls.isLocked && !isAnyModalOpen()) {
-        document.getElementById('lock-screen')?.classList.remove('hidden');
-      }
-    },
+    onClosed: _maybeShowLockScreen,
   });
   sageBrowser.init();
-  window.openSageBrowser = () => { if (sageBrowser) sageBrowser.open(); };
+  window.openSageBrowser = openSageMonitorAnywhere;
   window.closeSageBrowser = (opts) => { if (sageBrowser) sageBrowser.close(opts); };
-  updateLoadBar(85);
+  updateLoadBar(52);
 
-  // Controls
-  initControls();
-  updateLoadBar(90);
+  // Single-cell WorldManager (only 1 cell resident in VRAM at a time)
+  worldManager = createWorldManager({
+    apiBase: API,
+    getScene: () => scene,
+    getRenderer: () => renderer,
+    getCamera: () => camera,
+    getControls: () => controls,
+    getBloomPass: () => bloomPassRef,
+    getSageBrowser: () => sageBrowser,
+    getBrainRig: () => brainRig,
+    getTools: () => TOOLS,
+    getRunningTools: () => runningTools,
+    getState: () => ({
+      ai: latestAiData,
+      bio: latestBioData,
+      selfModLog,
+      backendOk,
+      trainingActive,
+      runningTools,
+    }),
+    getAudio: () => ({
+      audioCtx: typeof audioCtx !== 'undefined' ? audioCtx : null,
+      masterGain: typeof masterGain !== 'undefined' ? masterGain : null,
+    }),
+    interactiveObjects,
+    worldRoot,
+    closeAllModals: _closeAllOverlays,
+    showToast,
+    onCellChanged: _handleCellChanged,
+    onAfterElevator: _maybeShowLockScreen,
+    getTransitionPref: () => _gm_currentSettings().transitionStyle || 'auto',
+    getBaseFov: () => _gm_currentSettings().fov || 72,
+  });
 
-  // Post-processing
-  initPostProcessing();
-  updateLoadBar(95);
+  // Expose public streaming handle for debugging, Sage automation, and tests
+  window.artemisWorlds = {
+    goTo: (id, opts) => worldManager.goTo(id, opts),
+    getActiveCellId: () => worldManager.getActiveCellId(),
+    getStats: () => worldManager.getStats(),
+    getWorldsList: () => worldManager.getWorldsList(),
+    cycleMood: (dir) => worldManager.cycleMood(dir),
+    setMood: (m) => worldManager.setMood(m),
+    openDirectory,
+    openWorldsModal,
+    openElevatorPicker: () => worldManager.openElevatorPicker(),
+    openDrawer,
+    closeDrawer,
+    refresh: () => worldManager.refreshWorldsIndex(),
+  };
 
-  // Event listeners
+  // Discover optional drop-in Sketchfab GLB packs before loading the first cell (zero 404 probes)
+  await worldManager.refreshWorldsIndex();
+  updateLoadBar(68);
+
+  // Event listeners & backend health polling
   window.addEventListener('resize', onResize);
-
-  // Backend check
   checkBackend();
   setInterval(checkBackend, 8000);
 
-  // Loading complete — finish brain/HUD/galaxy scaffolding before revealing #lock-screen
+  // Mount persistent dual-brain rig (hidden outside Neural Observatory to save GPU)
   visitedRooms.clear();
-
   try { initBrainClouds(); } catch (e) { console.warn('[3d] initBrainClouds failed', e); }
   try { buildNeuralHUD(); } catch (e) { console.warn('[3d] buildNeuralHUD failed', e); }
   try { buildSelfModLog(); } catch (e) { console.warn('[3d] buildSelfModLog failed', e); }
+  updateLoadBar(82);
+
+  // Stream initial WorldCell (?cell=<id>&mood=<mood>, default central-atrium)
+  const params = new URLSearchParams(window.location.search);
+  const reqCell = params.get('cell');
+  const initialCell = (reqCell && validateCellId(reqCell)) ? reqCell : DEFAULT_CELL_ID;
+  const initialMood = params.get('mood') || undefined;
+  const loaded = await worldManager.goTo(initialCell, { transition: 'instant', mood: initialMood });
+  if (!loaded && initialCell !== DEFAULT_CELL_ID) {
+    await worldManager.goTo(DEFAULT_CELL_ID, { transition: 'instant' });
+  }
+  updateLoadBar(94);
+
+  // Microsoft Xbox One / Standard Gamepad API controller driver (alongside KB/mouse)
+  gamepadCtrl = createGamepadControls({
+    getSettings: _gm_currentSettings,
+    getMode: () => currentMode,
+    isLocked: () => Boolean(controls && controls.isLocked),
+    isGamepadActive: () => gamepadActive,
+    isTransitioning: () => Boolean(worldManager && worldManager.isTransitioning()),
+    isSageOpen: () => Boolean(sageBrowser && (sageBrowser.isOpen() || sageBrowser.isAnimatingCamera())),
+    getSageBrowser: () => sageBrowser,
+    getFileGalaxy: () => fileGalaxy,
+    isAimingInteract: () => Boolean(aimedObject),
+    onEnterGamepadFps: () => {
+      gamepadActive = true;
+      document.getElementById('lock-screen')?.classList.add('hidden');
+      document.getElementById('crosshair')?.classList.add('visible');
+      document.getElementById('hud')?.classList.add('visible');
+      if (!audioCtx) { try { initAudio(); } catch {} }
+      else if (audioCtx.state === 'suspended') audioCtx.resume().catch(() => {});
+      _setInputHintMode('gamepad');
+    },
+    onInteract: () => { handleInteract(); },
+    onJump: () => {
+      const res = stepVerticalMotion(verticalState, 0, { jumpPressed: true });
+      if (res.jumped && gamepadCtrl) gamepadCtrl.rumble(20, 0.1, 0.04);
+    },
+    onCrouchToggle: () => {
+      stepVerticalMotion(verticalState, 0, { crouchToggled: true });
+    },
+    onStandUp: () => {
+      if (!verticalState.crouched) return false;
+      stepVerticalMotion(verticalState, 0, { standPressed: true });
+      return true;
+    },
+    onToggleDirectory: () => { if (directoryOpen) closeDirectory(); else openDirectory(); },
+    onToggleMenu: () => { toggleMenu(); },
+    onOpenSage: () => { openSageMonitorAnywhere(); },
+    onToggleGalaxy: () => {
+      if (currentMode === 'galaxy' && typeof window.exitGalaxyMode === 'function') window.exitGalaxyMode();
+      else if (currentMode === 'fps' && typeof window.enterGalaxyMode === 'function') window.enterGalaxyMode();
+    },
+    onToggleDrawer: () => { if (drawerOpen) closeDrawer(); else openDrawer('observatory', 'observatory'); },
+    onOpenWorlds: () => { openWorldsModal(); },
+    onCycleMood: (dir) => { if (worldManager) worldManager.cycleMood(dir); },
+    onCloseTopModal: _closeTopModal,
+    onFpsInput: _applyGamepadLook,
+    onConnectionChange: (info) => {
+      _refreshGamepadUI();
+      if (info) {
+        showToast(`${info.label} connected`, 'success');
+      } else {
+        if (gamepadActive && currentMode === 'fps' && !controls.isLocked && !isAnyModalOpen()) {
+          gamepadActive = false;
+          _maybeShowLockScreen();
+        }
+        _setInputHintMode('keyboard');
+        showToast('Controller disconnected', 'info');
+      }
+    },
+    onInputActivity: () => _setInputHintMode('gamepad'),
+    onBlocked: (msg) => {
+      _gpBlockedMsg = msg;
+      _refreshGamepadUI();
+      showToast(msg, 'info');
+    },
+  });
+  _refreshGamepadUI();
+  window.artemisGamepad = gamepadCtrl;
+
+  // Bind File Galaxy AFTER worldRoot is populated so it captures the entire CoreShell cleanly
   showDatasetUploadBtn();
   initGalaxyScaffolding();
+  document.getElementById('hud')?.classList.add('visible');
 
   updateLoadBar(100);
-  await new Promise(r => setTimeout(r, 250));
+  await new Promise(r => setTimeout(r, 180));
   document.getElementById('loading').classList.add('done');
   document.getElementById('lock-screen').classList.remove('hidden');
 
@@ -1816,11 +2095,17 @@ function animate() {
   const delta = Math.min(clock.getDelta(), 0.05); // Cap delta to prevent tunneling
   const time = performance.now() * 0.001;
 
+  if (gamepadCtrl) gamepadCtrl.update(delta);
   if (sageBrowser) sageBrowser.update(delta);
 
-  if (currentMode === 'fps' && !(sageBrowser && (sageBrowser.isOpen() || sageBrowser.isAnimatingCamera()))) {
-    updateMovement(delta);
-    updateAimDetection();
+  if (currentMode === 'fps') {
+    if (worldManager) worldManager.update(delta, time, aimedObject);
+    if (!(sageBrowser && (sageBrowser.isOpen() || sageBrowser.isAnimatingCamera()))
+        && !(worldManager && worldManager.isTransitioning())
+        && !isAnyModalOpen()) {
+      updateMovement(delta);
+      updateAimDetection();
+    }
   } else if (currentMode === 'galaxy' || currentMode === 'transition') {
     if (fileGalaxy) fileGalaxy.update(delta, time);
   }
@@ -1828,12 +2113,12 @@ function animate() {
   // Cinematic mote burst (only active during transition)
   if (window.__fx_mote_update) window.__fx_mote_update(delta);
 
-  // ── BRAIN ANIMATION ─────────────────────────────────────────────────────
-  animateBrains(time);
-
-  // Self-mod log refresh (every 60 frames)
-  if (typeof brainAnimFrame !== 'undefined' && brainAnimFrame % 60 === 0) {
-    renderSelfModLog();
+  // ── BRAIN ANIMATION (skipped outside Neural Observatory) ────────────────
+  if (brainRig && brainRig.visible) {
+    animateBrains(time);
+    if (typeof brainAnimFrame !== 'undefined' && brainAnimFrame % 60 === 0) {
+      renderSelfModLog();
+    }
   }
 
   composer.render();
@@ -1867,18 +2152,14 @@ const fileGalaxy = createFileGalaxy({
   getMode: () => currentMode,
   setMode: (m) => {
     currentMode = m;
+    if (m === 'fps') {
+      if (worldManager) worldManager.restoreEnvForFps();
+      _maybeShowLockScreen();
+    }
     if (sageBrowser) sageBrowser.syncQuality();
   },
   isAnyModalOpen,
-  closeAllModals: () => {
-    if (toolPanelOpen) closeToolPanel();
-    if (datasetPanelOpen) closeDatasetPanel();
-    if (outputModalOpen) closeOutputModal();
-    if (analysisSummaryOpen) closeAnalysisSummary();
-    if (sageBrowser && sageBrowser.isOpen()) sageBrowser.close({ immediate: true });
-    const gm = document.getElementById('game-menu');
-    if (gm && gm.classList.contains('open')) hideMenu();
-  },
+  closeAllModals: _closeAllOverlays,
   showToast,
 });
 
@@ -1889,7 +2170,6 @@ function initGalaxyScaffolding() {
 // Start
 (async () => {
   await init();
-  initGalaxyScaffolding();
 })();
 
 // ═══════════════════════════════════════════════════
@@ -1912,6 +2192,11 @@ const GM_DEFAULTS = {
   walkSpeed: CFG.MOVE_SPEED,
   sprintMult: CFG.SPRINT_MULT,
   mouseSens: 1.0,
+  transitionStyle: 'auto',
+  gpLookSens: GAMEPAD_DEFAULTS.lookSens,
+  gpDeadzone: GAMEPAD_DEFAULTS.deadzone,
+  gpInvertY: GAMEPAD_DEFAULTS.invertY,
+  gpVibration: GAMEPAD_DEFAULTS.vibration,
   keys: { ...GM_DEFAULT_KEYS },
 };
 let _gm_listening_for = null;
@@ -2006,17 +2291,40 @@ function _gm_readUI() {
   s.walkSpeed  = num('gm-walk-speed',     s.walkSpeed);
   s.sprintMult = num('gm-sprint-mult',    s.sprintMult);
   s.mouseSens  = num('gm-mouse-sens',     s.mouseSens);
+  const trSel  = document.getElementById('gm-transition-style');
+  if (trSel && trSel.value) s.transitionStyle = trSel.value;
+  s.gpLookSens  = num('gm-gp-sens', s.gpLookSens ?? GAMEPAD_DEFAULTS.lookSens);
+  s.gpDeadzone  = num('gm-gp-deadzone', s.gpDeadzone ?? GAMEPAD_DEFAULTS.deadzone);
+  const invEl   = document.getElementById('gm-gp-invert-y');
+  if (invEl) s.gpInvertY = invEl.dataset.on === '1';
+  const vibEl   = document.getElementById('gm-gp-vibration');
+  if (vibEl) s.gpVibration = vibEl.dataset.on === '1';
   return s;
 }
 
 function _gm_writeUI(s) {
   const set = (id, val) => { const el = document.getElementById(id); if (el) el.value = val; };
-  set('gm-audio-master',   s.master);
-  set('gm-display-bright', s.brightness);
-  set('gm-display-fov',    s.fov);
-  set('gm-walk-speed',     s.walkSpeed);
-  set('gm-sprint-mult',    s.sprintMult);
-  set('gm-mouse-sens',     s.mouseSens);
+  set('gm-audio-master',      s.master);
+  set('gm-display-bright',    s.brightness);
+  set('gm-display-fov',       s.fov);
+  set('gm-walk-speed',        s.walkSpeed);
+  set('gm-sprint-mult',       s.sprintMult);
+  set('gm-mouse-sens',        s.mouseSens);
+  set('gm-transition-style',  s.transitionStyle || 'auto');
+  set('gm-gp-sens',           s.gpLookSens ?? GAMEPAD_DEFAULTS.lookSens);
+  set('gm-gp-deadzone',       s.gpDeadzone ?? GAMEPAD_DEFAULTS.deadzone);
+  const invEl = document.getElementById('gm-gp-invert-y');
+  if (invEl) {
+    const on = Boolean(s.gpInvertY);
+    invEl.dataset.on = on ? '1' : '0';
+    invEl.textContent = on ? 'On' : 'Off';
+  }
+  const vibEl = document.getElementById('gm-gp-vibration');
+  if (vibEl) {
+    const on = s.gpVibration === undefined ? true : Boolean(s.gpVibration);
+    vibEl.dataset.on = on ? '1' : '0';
+    vibEl.textContent = on ? 'On' : 'Off';
+  }
   const mute = document.getElementById('gm-audio-mute');
   if (mute) {
     mute.dataset.muted = s.mute ? '1' : '0';
@@ -2048,6 +2356,7 @@ function resetSettings() {
 function showMenu() {
   const menu = document.getElementById('game-menu');
   if (!menu) return;
+  _refreshGamepadUI();
   menu.classList.add('open');
   menu.setAttribute('aria-hidden', 'false');
   document.getElementById('lock-screen')?.classList.add('hidden');
@@ -2065,9 +2374,8 @@ function hideMenu() {
   saveSettings();
   _gm_listening_for = null;
   window.__artemis_consume_keys = false;
-  if (currentMode === 'fps' && (!controls || !controls.isLocked) && !isAnyModalOpen()) {
-    document.getElementById('lock-screen')?.classList.remove('hidden');
-  }
+  if (gamepadCtrl) gamepadCtrl.clearFocus();
+  _maybeShowLockScreen();
 }
 
 function toggleMenu() {
@@ -2142,6 +2450,31 @@ document.addEventListener('keydown', (e) => {
   for (const el of [master, bright, fov, walk, sprint, sens]) {
     if (el) el.addEventListener('input', () => _gm_applyToRuntime(_gm_readUI()));
   }
+  const trSel = $('gm-transition-style');
+  if (trSel) trSel.addEventListener('change', () => {
+    const s = _gm_readUI();
+    localStorage.setItem(GM_KEY, JSON.stringify(s));
+  });
+  for (const el of [$('gm-gp-sens'), $('gm-gp-deadzone')]) {
+    if (el) el.addEventListener('input', () => {
+      localStorage.setItem(GM_KEY, JSON.stringify(_gm_readUI()));
+    });
+  }
+  const gpInv = $('gm-gp-invert-y');
+  if (gpInv) gpInv.addEventListener('click', () => {
+    const now = gpInv.dataset.on === '1';
+    gpInv.dataset.on = now ? '0' : '1';
+    gpInv.textContent = now ? 'Off' : 'On';
+    localStorage.setItem(GM_KEY, JSON.stringify(_gm_readUI()));
+  });
+  const gpVib = $('gm-gp-vibration');
+  if (gpVib) gpVib.addEventListener('click', () => {
+    const now = gpVib.dataset.on === '1';
+    gpVib.dataset.on = now ? '0' : '1';
+    gpVib.textContent = now ? 'Off' : 'On';
+    localStorage.setItem(GM_KEY, JSON.stringify(_gm_readUI()));
+    if (!now && gamepadCtrl) gamepadCtrl.rumble(55, 0.25, 0.15);
+  });
 
   loadSettings();
 })();
@@ -2179,9 +2512,9 @@ const BRAIN = {
   N_SYNAPSES: 1200,  // synapse arc lines
   N_DUST   : 2000,   // floating particle dust
   SCALE    : 0.62,   // brain radius in world units
-  SEPARATION: 1.65,  // horizontal offset from center (each brain)
-  HEIGHT   : 2.5,    // y-position of brain center in room
-  Z_OFFSET : 14.0,   // z-position in AI Systems Lab
+  SEPARATION: 1.55,  // horizontal offset from center (each brain)
+  HEIGHT   : 2.25,   // y-position of brain center inside Neural Observatory rotunda
+  Z_OFFSET : 0.0,    // centered in brainRig at rotunda origin (0, 0, 0)
 };
 
 // Lobe color map — used for human brain
@@ -2763,8 +3096,9 @@ function initBrainClouds() {
   brainGroup.add(humanResult.group);
   brainGroup.add(aiResult.group);
 
-  // Add synapse arc groups at scene level
-  scene.add(aiResult.arcs);
+  const rig = brainRig || scene;
+  // Add synapse arc groups inside brainRig
+  rig.add(aiResult.arcs);
   aiResult.arcs.position.set(
     BRAIN.SEPARATION, BRAIN.HEIGHT, BRAIN.Z_OFFSET
   );
@@ -2772,20 +3106,20 @@ function initBrainClouds() {
   // Floating connection arcs between human & AI brains
   buildInterBrainConnections();
 
-  // Ambient light for brains
+  // Ambient light for brains (mounted inside brainRig so hidden outside Cell 02)
   const brainAmbient = new THREE.PointLight(0x204080, 0.8, 6.0, 1.5);
   brainAmbient.position.set(0, BRAIN.HEIGHT + 0.5, BRAIN.Z_OFFSET);
-  scene.add(brainAmbient);
+  rig.add(brainAmbient);
 
   const humanLight = new THREE.PointLight(0xff8833, 0.5, 3.5, 2.0);
   humanLight.position.set(-BRAIN.SEPARATION, BRAIN.HEIGHT + 0.3, BRAIN.Z_OFFSET);
-  scene.add(humanLight);
+  rig.add(humanLight);
 
   const aiLight = new THREE.PointLight(0x2090ff, 0.5, 3.5, 2.0);
   aiLight.position.set(+BRAIN.SEPARATION, BRAIN.HEIGHT + 0.3, BRAIN.Z_OFFSET);
-  scene.add(aiLight);
+  rig.add(aiLight);
 
-  scene.add(brainGroup);
+  rig.add(brainGroup);
 
   // Connect to neural-sim WebSocket
   connectNeuralSimWS();
@@ -2819,7 +3153,7 @@ function buildInterBrainConnections() {
     blending: THREE.AdditiveBlending, depthWrite: false,
   });
   brainConnLines = new THREE.LineSegments(geo, mat);
-  scene.add(brainConnLines);
+  (brainRig || scene).add(brainConnLines);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -3133,6 +3467,9 @@ function connectNeuralSimWS() {
           latestSelfModify = msg;
           triggerSelfModifyFlash();
           logSelfModify(msg);
+          if (worldManager) {
+            worldManager.notifyEvent(msg.rolled_back ? 'self_mod_rollback' : 'self_mod_accept');
+          }
         } else if (msg.type === 'train_state') {
           updateTrainStateHUD(msg.action);
         } else if (msg.type === 'cognitive_frame') {
@@ -3180,8 +3517,9 @@ function buildNeuralHUD() {
 
   const geo = new THREE.PlaneGeometry(2.2, 1.1);
   neuralHudMesh = new THREE.Mesh(geo, mat);
-  neuralHudMesh.position.set(0, BRAIN.HEIGHT - BRAIN.SCALE - 0.75, BRAIN.Z_OFFSET + 0.05);
-  scene.add(neuralHudMesh);
+  neuralHudMesh.position.set(0, BRAIN.HEIGHT - BRAIN.SCALE - 0.72, BRAIN.Z_OFFSET - 0.25);
+  neuralHudMesh.rotation.y = Math.PI; // face South (-Z) toward visitor entering rotunda
+  (brainRig || scene).add(neuralHudMesh);
 
   renderNeuralHUD({}, {});
 }
@@ -3275,13 +3613,14 @@ function updateNeuralHUD(ai, bio) {
 
 function updateTrainStateHUD(action) {
   // Flash the AI brain on training events
-  if (!aiBrainCloud) return;
   if (action === 'started') {
-    aiBrainCloud.material.uniforms.uLearning.value = 1.0;
+    trainingActive = true;
+    if (aiBrainCloud) aiBrainCloud.material.uniforms.uLearning.value = 1.0;
     showToast('Neural-Sim: Training Started', 'success');
-  } else if (action === 'completed') {
-    aiBrainCloud.material.uniforms.uLearning.value = 0.0;
-    showToast('Neural-Sim: Training Complete', 'success');
+  } else if (action === 'completed' || action === 'paused' || action === 'stopped') {
+    trainingActive = false;
+    if (aiBrainCloud) aiBrainCloud.material.uniforms.uLearning.value = 0.0;
+    if (action === 'completed') showToast('Neural-Sim: Training Complete', 'success');
   }
 }
 
@@ -3325,9 +3664,9 @@ function buildSelfModLog() {
   });
   const geo = new THREE.PlaneGeometry(1.6, 1.2);
   selfModLogMesh = new THREE.Mesh(geo, mat);
-  selfModLogMesh.position.set(BRAIN.SEPARATION + 1.3, BRAIN.HEIGHT + 0.2, BRAIN.Z_OFFSET + 0.1);
-  selfModLogMesh.rotation.y = -0.3;
-  scene.add(selfModLogMesh);
+  selfModLogMesh.position.set(-(BRAIN.SEPARATION + 1.25), BRAIN.HEIGHT + 0.1, BRAIN.Z_OFFSET - 0.15);
+  selfModLogMesh.rotation.y = Math.PI - 0.3; // face South (-Z) cleanly angled inward
+  (brainRig || scene).add(selfModLogMesh);
   renderSelfModLog();
 }
 
@@ -3423,9 +3762,7 @@ function openDatasetPanel() {
 function closeDatasetPanel() {
   datasetPanelOpen = false;
   document.getElementById('dataset-panel')?.classList.remove('open');
-  if (currentMode === 'fps' && (!controls || !controls.isLocked) && !isAnyModalOpen()) {
-    document.getElementById('lock-screen')?.classList.remove('hidden');
-  }
+  _maybeShowLockScreen();
 }
 
 // Show the upload button once scene is ready
@@ -4324,9 +4661,7 @@ function closeAnalysisSummary() {
   analysisSummaryOpen = false;
   document.getElementById('analysis-summary-modal')?.classList.remove('open');
   document.getElementById('brain-analysis-hud')?.classList.remove('visible');
-  if (currentMode === 'fps' && (!controls || !controls.isLocked) && !isAnyModalOpen()) {
-    document.getElementById('lock-screen')?.classList.remove('hidden');
-  }
+  _maybeShowLockScreen();
 }
 
 function replayAnalysis() {
@@ -4336,6 +4671,339 @@ function replayAnalysis() {
   analysisFrameIdx = 0;
   datasetAnalyzing = true;
   scheduleNextFrame();
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// ████  ARTEMIS TOWER v3 — DIRECTORY, WORLDS, DRAWER & REACTIVE ACTIONS  ████
+// ═══════════════════════════════════════════════════════════════════════════
+
+function _maybeShowLockScreen() {
+  if (currentMode !== 'fps' || isAnyModalOpen()) return;
+  if (controls && controls.isLocked) {
+    document.getElementById('lock-screen')?.classList.add('hidden');
+    document.getElementById('crosshair')?.classList.add('visible');
+    return;
+  }
+  if (gamepadActive) {
+    document.getElementById('lock-screen')?.classList.add('hidden');
+    document.getElementById('crosshair')?.classList.add('visible');
+    document.getElementById('hud')?.classList.add('visible');
+    return;
+  }
+  document.getElementById('lock-screen')?.classList.remove('hidden');
+  document.getElementById('crosshair')?.classList.remove('visible');
+}
+
+function _closeTopModal() {
+  const gm = document.getElementById('game-menu');
+  if (gm && gm.classList.contains('open')) { hideMenu(); return true; }
+  if (drawerOpen) { closeDrawer(); return true; }
+  if (directoryOpen) { closeDirectory(); return true; }
+  if (worldsModalOpen) { closeWorldsModal(); return true; }
+  if (worldManager && worldManager.isElevatorOpen()) { closeElevatorPicker(); return true; }
+  if (outputModalOpen) { closeOutputModal(); return true; }
+  if (datasetPanelOpen) { closeDatasetPanel(); return true; }
+  if (analysisSummaryOpen) { closeAnalysisSummary(); return true; }
+  if (toolPanelOpen) { closeToolPanel(); return true; }
+  return false;
+}
+
+function _applyGamepadLook(frame, dt) {
+  if (!camera || !frame) return;
+  if (Math.abs(frame.lookX) < 1e-4 && Math.abs(frame.lookY) < 1e-4) return;
+  const yawRate = 2.05;   // rad/sec at lookSens = 1.0
+  const pitchRate = 1.55; // rad/sec at lookSens = 1.0
+  _gpEuler.setFromQuaternion(camera.quaternion, 'YXZ');
+  _gpEuler.y -= frame.lookX * yawRate * dt;
+  _gpEuler.x -= frame.lookY * pitchRate * dt;
+  _gpEuler.x = Math.max(-GP_MAX_PITCH, Math.min(GP_MAX_PITCH, _gpEuler.x));
+  _gpEuler.z = 0;
+  camera.quaternion.setFromEuler(_gpEuler);
+}
+
+function _setInputHintMode(mode) {
+  if (mode === inputHintMode) return;
+  inputHintMode = mode;
+  document.body.classList.toggle('input-gamepad', mode === 'gamepad');
+}
+
+function _refreshGamepadUI() {
+  const info = gamepadCtrl ? gamepadCtrl.getInfo() : null;
+  const pill = document.getElementById('gamepad-badge');
+  if (pill) {
+    pill.textContent = info ? info.badge : 'XBOX';
+    pill.title = info ? `${info.label} connected` : 'No controller connected';
+    pill.classList.toggle('connected', Boolean(info));
+  }
+  const st = document.getElementById('gm-gp-status');
+  if (st) {
+    if (info) {
+      st.textContent = `Connected · ${info.label}`;
+      st.classList.add('connected');
+    } else if (_gpBlockedMsg) {
+      st.textContent = _gpBlockedMsg;
+      st.classList.remove('connected');
+    } else {
+      st.textContent = 'No controller detected — connect via USB/Bluetooth & press any button';
+      st.classList.remove('connected');
+    }
+  }
+  const lsHint = document.getElementById('ls-gp-hint');
+  if (lsHint) {
+    lsHint.classList.toggle('visible', Boolean(info));
+  }
+}
+
+function _closeAllOverlays() {
+  if (toolPanelOpen) closeToolPanel();
+  if (datasetPanelOpen) closeDatasetPanel();
+  if (outputModalOpen) closeOutputModal();
+  if (analysisSummaryOpen) closeAnalysisSummary();
+  if (directoryOpen) { directoryOpen = false; document.getElementById('directory-modal')?.classList.remove('open'); }
+  if (worldsModalOpen) { worldsModalOpen = false; document.getElementById('worlds-modal')?.classList.remove('open'); }
+  if (drawerOpen) { drawerOpen = false; document.getElementById('embed-drawer')?.classList.remove('open'); }
+  if (worldManager && worldManager.isElevatorOpen()) worldManager.closeElevatorPicker();
+  if (sageBrowser && sageBrowser.isOpen()) sageBrowser.close({ immediate: true });
+  const gm = document.getElementById('game-menu');
+  if (gm && gm.classList.contains('open')) hideMenu();
+}
+
+async function openSageMonitorAnywhere() {
+  if (!sageBrowser) return;
+  if (worldManager && worldManager.getActiveCellId() !== DEFAULT_CELL_ID) {
+    const ok = await worldManager.goTo(DEFAULT_CELL_ID, { transition: 'fast-travel' });
+    if (!ok) return;
+  }
+  sageBrowser.open();
+}
+
+function _handleCellChanged(manifest, stats, mood) {
+  verticalState.jumpY = 0;
+  verticalState.jumpVel = 0;
+  verticalState.grounded = true;
+  currentRoom = manifest.name;
+  const floorEl = document.getElementById('room-floor');
+  const nameEl = document.getElementById('room-name');
+  const srcEl = document.getElementById('room-src-badge');
+  if (floorEl) floorEl.textContent = manifest.floor;
+  if (nameEl) nameEl.textContent = manifest.name;
+  if (srcEl) {
+    srcEl.textContent = stats?.source === 'glb' ? 'GLB' : '';
+    srcEl.classList.toggle('visible', stats?.source === 'glb');
+  }
+  // Keep URL shareable without polluting browser history
+  try {
+    const u = new URL(window.location.href);
+    if (manifest.id === DEFAULT_CELL_ID) u.searchParams.delete('cell');
+    else u.searchParams.set('cell', manifest.id);
+    if (mood && mood !== 'default' && mood !== manifest.defaultMood) u.searchParams.set('mood', mood);
+    else u.searchParams.delete('mood');
+    window.history.replaceState(null, '', u.pathname + u.search + u.hash);
+  } catch {}
+  _renderMoodBar(manifest, mood);
+  // Subtle entry toast on swaps after initial load
+  if (stats && stats.swaps > 1) {
+    const moodLbl = manifest.moods?.find((m) => m.id === mood)?.label;
+    showToast(`${manifest.floor} · ${manifest.name}${moodLbl ? ` (${moodLbl})` : ''}`, 'info');
+  }
+}
+
+function _renderMoodBar(manifest, activeMood) {
+  const bar = document.getElementById('mood-bar');
+  if (!bar) return;
+  const moods = manifest?.moods || [];
+  if (!moods.length) {
+    bar.innerHTML = '';
+    bar.classList.remove('visible');
+    return;
+  }
+  bar.innerHTML = moods.map((m) => (
+    `<button type="button" class="mb-btn${m.id === activeMood ? ' active' : ''}" data-mood="${escapeHtml(m.id)}">${escapeHtml(m.label)}</button>`
+  )).join('');
+  bar.querySelectorAll('.mb-btn').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (worldManager) worldManager.setMood(btn.dataset.mood);
+    });
+  });
+  bar.classList.add('visible');
+}
+
+function openDirectory() {
+  if (!worldManager || worldManager.isTransitioning()) return;
+  _closeAllOverlays();
+  directoryOpen = true;
+  if (controls && controls.isLocked) controls.unlock();
+  document.getElementById('lock-screen')?.classList.add('hidden');
+  document.body.style.cursor = 'default';
+
+  const grid = document.getElementById('dir-grid');
+  const activeId = worldManager.getActiveCellId();
+  if (grid) {
+    grid.innerHTML = worldManager.getWorldsList().map(({ manifest: m, installed }) => {
+      const isCur = m.id === activeId;
+      const badge = installed?.has_model
+        ? `<span class="dir-badge glb">GLB · ${escapeHtml(formatBytesCompact(installed.model_bytes))}</span>`
+        : '<span class="dir-badge">Built-in PBR</span>';
+      return `
+        <button type="button" class="dir-card${isCur ? ' current' : ''}" data-cell-id="${escapeHtml(m.id)}" style="--cell-accent:${escapeHtml(m.accent)}">
+          <div class="dir-card-top">
+            <span class="dir-floor">${escapeHtml(m.floor)}</span>
+            <span class="dir-key">${escapeHtml(m.hotkey || '')}</span>
+          </div>
+          <div class="dir-name">${escapeHtml(m.name)}</div>
+          <div class="dir-tag">${escapeHtml(m.tagline)}</div>
+          <div class="dir-foot">${badge}${isCur ? '<span class="dir-here">HERE</span>' : ''}</div>
+        </button>`;
+    }).join('');
+    grid.querySelectorAll('.dir-card').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const cid = btn.dataset.cellId;
+        closeDirectory();
+        if (worldManager && cid) worldManager.goTo(cid, { transition: 'fast-travel' });
+      });
+    });
+  }
+  document.getElementById('directory-modal')?.classList.add('open');
+}
+
+function closeDirectory() {
+  directoryOpen = false;
+  document.getElementById('directory-modal')?.classList.remove('open');
+  _maybeShowLockScreen();
+}
+
+function _renderWorldsModal() {
+  if (!worldManager) return;
+  const list = document.getElementById('wm-list');
+  const statsBox = document.getElementById('wm-stats');
+  const st = worldManager.getStats();
+  if (statsBox) {
+    statsBox.innerHTML = `
+      <div><span>Active Cell</span><strong>${escapeHtml(st.cellId || '—')} (${escapeHtml(st.source)})</strong></div>
+      <div><span>Resident Tris</span><strong>${st.tris.toLocaleString()}</strong></div>
+      <div><span>Last Load</span><strong>${st.loadMs} ms</strong></div>
+      <div><span>Last Disposed</span><strong>${st.lastDisposed.geometries}g · ${st.lastDisposed.materials}m · ${st.lastDisposed.textures}t</strong></div>
+    `;
+  }
+  const activeId = worldManager.getActiveCellId();
+  if (list) {
+    list.innerHTML = worldManager.getWorldsList().map(({ manifest: m, installed }) => {
+      const hasModel = Boolean(installed?.has_model);
+      const hasEnv = Boolean(installed?.has_env);
+      const hasMan = Boolean(installed?.has_manifest);
+      const statusText = hasModel
+        ? `Custom GLB (${formatBytesCompact(installed.model_bytes)})${hasEnv ? ' + HDR' : ''}${hasMan ? ' + cell.json' : ''}`
+        : `Procedural PBR shell — drop worlds/${m.id}/scene.glb to replace`;
+      return `
+        <div class="wm-row${m.id === activeId ? ' active' : ''}">
+          <div class="wm-info">
+            <div class="wm-title">${escapeHtml(m.floor)} · ${escapeHtml(m.name)} <code>worlds/${escapeHtml(m.id)}/</code></div>
+            <div class="wm-sub ${hasModel ? 'ok' : ''}">${escapeHtml(statusText)}</div>
+          </div>
+          <button type="button" class="tp-btn" data-wm-go="${escapeHtml(m.id)}">${m.id === activeId ? 'Reload' : 'Visit'}</button>
+        </div>`;
+    }).join('');
+    list.querySelectorAll('[data-wm-go]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const cid = btn.dataset.wmGo;
+        closeWorldsModal();
+        worldManager.goTo(cid, { transition: 'fast-travel', force: cid === worldManager.getActiveCellId() });
+      });
+    });
+  }
+}
+
+async function openWorldsModal() {
+  if (!worldManager) return;
+  _closeAllOverlays();
+  worldsModalOpen = true;
+  if (controls && controls.isLocked) controls.unlock();
+  document.getElementById('lock-screen')?.classList.add('hidden');
+  document.body.style.cursor = 'default';
+  _renderWorldsModal();
+  document.getElementById('worlds-modal')?.classList.add('open');
+  await worldManager.refreshWorldsIndex();
+  if (worldsModalOpen) _renderWorldsModal();
+}
+
+function closeWorldsModal() {
+  worldsModalOpen = false;
+  document.getElementById('worlds-modal')?.classList.remove('open');
+  _maybeShowLockScreen();
+}
+
+async function refreshWorldsModal() {
+  if (!worldManager) return;
+  await worldManager.refreshWorldsIndex();
+  _renderWorldsModal();
+  showToast('Rescanned worlds/ directory', 'success');
+}
+
+function closeElevatorPicker() {
+  if (worldManager) worldManager.closeElevatorPicker();
+  _maybeShowLockScreen();
+}
+
+function rideElevatorTo(floorId) {
+  if (worldManager) worldManager.rideElevatorTo(floorId);
+}
+
+function openDrawer(kind, tab = 'observatory') {
+  _closeAllOverlays();
+  drawerOpen = true;
+  if (controls && controls.isLocked) controls.unlock();
+  document.getElementById('lock-screen')?.classList.add('hidden');
+  document.body.style.cursor = 'default';
+
+  const frame = document.getElementById('ed-frame');
+  const title = document.getElementById('ed-title');
+  const ext = document.getElementById('ed-open-tab');
+  const url = kind === 'audio'
+    ? '/audio_dream_lab.html'
+    : `/observatory${tab ? `?tab=${encodeURIComponent(tab)}` : ''}`;
+  if (title) title.textContent = kind === 'audio' ? 'Audio Dream Lab' : 'Neural-Sim Observatory';
+  if (ext) ext.href = url;
+  if (frame && frame.getAttribute('src') !== url) frame.setAttribute('src', url);
+  document.getElementById('embed-drawer')?.classList.add('open');
+}
+
+function closeDrawer() {
+  drawerOpen = false;
+  document.getElementById('embed-drawer')?.classList.remove('open');
+  _maybeShowLockScreen();
+}
+
+async function triggerTmsPulse() {
+  if (worldManager) worldManager.notifyEvent('tms');
+  if (gamepadCtrl) gamepadCtrl.rumble(95, 0.28, 0.38);
+  try {
+    await fetch(`${API}/api/bio/stimulate`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ target: 'frontal', amplitude: 22.0, duration_steps: 25, frequency_hz: 10.0, layer: 'all' }),
+    });
+  } catch {}
+  showToast('TMS pulse dispatched to prefrontal cortex', 'info');
+}
+
+async function toggleTraining() {
+  const endpoint = trainingActive ? '/api/train/pause' : '/api/train/quick-demo';
+  try {
+    const r = await fetch(`${API}${endpoint}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    if (r.ok) {
+      trainingActive = !trainingActive;
+      showToast(trainingActive ? 'Quick-demo training started' : 'Training paused', 'success');
+      return;
+    }
+  } catch {}
+  showToast('Open the Observatory wall (E) to configure a training run first.', 'info');
+}
+
+async function triggerEmergencyStop() {
+  trainingActive = false;
+  try { await fetch(`${API}/api/train/pause`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }); } catch {}
+  if (worldManager) worldManager.notifyEvent('self_mod_rollback');
+  showToast('Emergency Stop: training paused & systems placed in standby.', 'info');
 }
 
 // Expose inline HTML handlers referenced from attributes inside this ES module
@@ -4351,3 +5019,13 @@ window.dpFileSelected = dpFileSelected;
 window.dpStartAnalysis = dpStartAnalysis;
 window.closeAnalysisSummary = closeAnalysisSummary;
 window.replayAnalysis = replayAnalysis;
+window.openDirectory = openDirectory;
+window.closeDirectory = closeDirectory;
+window.openWorldsModal = openWorldsModal;
+window.closeWorldsModal = closeWorldsModal;
+window.refreshWorldsModal = refreshWorldsModal;
+window.rideElevatorTo = rideElevatorTo;
+window.closeElevatorPicker = closeElevatorPicker;
+window.openDrawer = openDrawer;
+window.closeDrawer = closeDrawer;
+window.openSageBrowser = openSageMonitorAnywhere;

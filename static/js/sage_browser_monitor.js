@@ -129,6 +129,7 @@ export function createSageBrowserMonitor(deps) {
   const {
     apiBase,
     getScene,
+    getParent,
     getCamera,
     getRenderer,
     getControls,
@@ -447,7 +448,8 @@ export function createSageBrowserMonitor(deps) {
     bounceLight.position.set(0, 0, 0.30);
     monitorGroup.add(bounceLight);
 
-    scene.add(monitorGroup);
+    const parent = (typeof getParent === 'function' && getParent()) || scene;
+    parent.add(monitorGroup);
     _redrawActiveCanvas();
   }
 
@@ -2676,11 +2678,71 @@ export function createSageBrowserMonitor(deps) {
     _refreshStatus();
   }
 
+  function setAnchor(opts = {}) {
+    if (typeof opts.x === 'number') MONITOR.x = opts.x;
+    if (typeof opts.y === 'number') MONITOR.y = opts.y;
+    if (typeof opts.z === 'number') MONITOR.z = opts.z;
+    if (typeof opts.rotY === 'number') MONITOR.rotY = opts.rotY;
+    if (typeof opts.focusDist === 'number') MONITOR.focusDist = opts.focusDist;
+    if (typeof opts.interactDist === 'number') MONITOR.interactDist = opts.interactDist;
+    const scale = (typeof opts.scale === 'number' && opts.scale > 0.1) ? opts.scale : 1.0;
+
+    if (monitorGroup) {
+      monitorGroup.position.set(MONITOR.x, MONITOR.y, MONITOR.z);
+      monitorGroup.rotation.set(0, MONITOR.rotY, 0);
+      monitorGroup.scale.setScalar(scale);
+    }
+    if (screenMesh && screenMesh.userData) {
+      screenMesh.userData.interactDist = MONITOR.interactDist;
+    }
+    // Recompute focus camera straight out along the monitor's outward normal (+Z rotated by rotY)
+    const nx = Math.sin(MONITOR.rotY);
+    const nz = Math.cos(MONITOR.rotY);
+    focusPos.set(MONITOR.x + nx * MONITOR.focusDist, MONITOR.y, MONITOR.z + nz * MONITOR.focusDist);
+    const lookMat = new THREE.Matrix4().lookAt(
+      focusPos,
+      new THREE.Vector3(MONITOR.x, MONITOR.y, MONITOR.z),
+      new THREE.Vector3(0, 1, 0)
+    );
+    focusQuat.setFromRotationMatrix(lookMat);
+    if (pannerNode) {
+      if (pannerNode.positionX) {
+        pannerNode.positionX.value = MONITOR.x;
+        pannerNode.positionY.value = MONITOR.y;
+        pannerNode.positionZ.value = MONITOR.z;
+      } else if (typeof pannerNode.setPosition === 'function') {
+        pannerNode.setPosition(MONITOR.x, MONITOR.y, MONITOR.z);
+      }
+    }
+    if (typeof opts.visible === 'boolean') setVisible(opts.visible);
+  }
+
+  function setVisible(vis) {
+    const show = Boolean(vis);
+    if (monitorGroup) monitorGroup.visible = show;
+    if (bounceLight) bounceLight.visible = show;
+    if (screenMesh) screenMesh.visible = show;
+    _syncStreamQuality();
+  }
+
+  function seekMediaBy(deltaSec) {
+    if (mediaMode !== 'video' || !videoEl || !Number.isFinite(videoEl.duration) || videoEl.duration <= 0) return;
+    const next = Math.max(0, Math.min(videoEl.duration, (videoEl.currentTime || 0) + Number(deltaSec || 0)));
+    videoEl.currentTime = next;
+    _updateHardwareAndChrome();
+  }
+
   return {
     init,
     open,
     close,
     update,
+    setAnchor,
+    setVisible,
+    togglePlay: _toggleMediaPlay,
+    seekMediaBy,
+    getGroup: () => monitorGroup,
+    getScreenMesh: () => screenMesh,
     setChannel: _setChannel,
     startSignal: _startSignal,
     isOpen: () => opened,

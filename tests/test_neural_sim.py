@@ -275,10 +275,18 @@ def test_server_endpoints_and_websocket():
     with TestClient(server.app) as client:
         home = client.get("/")
         assert home.status_code == 200
-        assert "NEURAL-SIM" in home.text
-        assert 'id="file-audio-local"' in home.text
-        assert 'accept="audio/*"' in home.text
-        assert 'data-tab="audio"' in home.text
+        assert "ARTEMIS" in home.text
+        assert "/static/vendor/three.module.min.js" in home.text
+        assert "cdn.jsdelivr.net" not in home.text
+
+        obs = client.get("/observatory")
+        assert obs.status_code == 200
+        assert "NEURAL-SIM" in obs.text
+        assert 'id="file-audio-local"' in obs.text
+        assert 'accept="audio/*"' in obs.text
+        assert 'data-tab="audio"' in obs.text
+        assert client.get("/observatory.html").status_code == 200
+
         d3 = client.get("/3d")
         assert d3.status_code == 200
         assert "/static/vendor/three.module.min.js" in d3.text
@@ -293,6 +301,54 @@ def test_server_endpoints_and_websocket():
         assert "javascript" in client.get("/static/vendor/three.module.min.js").headers.get("content-type", "")
         assert "javascript" in client.get("/static/vendor/addons/controls/PointerLockControls.js").headers.get("content-type", "")
         assert "javascript" in client.get("/static/vendor/addons/postprocessing/UnrealBloomPass.js").headers.get("content-type", "")
+        assert "javascript" in client.get("/static/vendor/addons/loaders/GLTFLoader.js").headers.get("content-type", "")
+        assert "javascript" in client.get("/static/vendor/addons/loaders/DRACOLoader.js").headers.get("content-type", "")
+        assert "javascript" in client.get("/static/vendor/addons/loaders/KTX2Loader.js").headers.get("content-type", "")
+        assert "javascript" in client.get("/static/vendor/addons/loaders/RGBELoader.js").headers.get("content-type", "")
+        assert "wasm" in client.get("/static/vendor/addons/libs/draco/gltf/draco_decoder.wasm").headers.get("content-type", "")
+        assert "wasm" in client.get("/static/vendor/addons/libs/basis/basis_transcoder.wasm").headers.get("content-type", "")
+        assert "javascript" in client.get("/static/js/world_manifests.js").headers.get("content-type", "")
+        assert "javascript" in client.get("/static/js/world_textures.js").headers.get("content-type", "")
+        assert "javascript" in client.get("/static/js/world_builders.js").headers.get("content-type", "")
+        assert "javascript" in client.get("/static/js/world_manager.js").headers.get("content-type", "")
+        assert "javascript" in client.get("/static/js/gamepad_core.js").headers.get("content-type", "")
+        assert "javascript" in client.get("/static/js/gamepad_controls.js").headers.get("content-type", "")
+
+        # WorldCell streaming catalog & safe traversal-protected serving
+        w = client.get("/api/worlds")
+        assert w.status_code == 200
+        wj = w.json()
+        assert len(wj["cells"]) >= 7
+        assert all("path" not in c for c in wj["cells"])  # never leak host filesystem paths
+        assert client.get("/worlds/../server.py").status_code in (400, 403, 404)
+        assert client.get("/worlds/central-atrium/../../server.py").status_code in (400, 403, 404)
+        assert client.get("/worlds/central-atrium/evil.py").status_code in (400, 403, 404)
+        assert client.get("/worlds/BAD_ID/scene.glb").status_code in (400, 403, 404)
+
+        # Also verify drop-in WorldCell pack serving + MIME types via temp ARTEMIS_WORLDS_DIR
+        import os as _os, tempfile as _tf
+        with _tf.TemporaryDirectory() as td:
+            gdir = Path(td) / "makers-garage"
+            gdir.mkdir()
+            (gdir / "scene.glb").write_bytes(b"glTF\x02\x00\x00\x00\x0c\x00\x00\x00")
+            (gdir / "cell.json").write_text('{"name":"Custom Garage"}', encoding="utf-8")
+            (gdir / "secret.py").write_text("print(1)", encoding="utf-8")
+            prev = _os.environ.get("ARTEMIS_WORLDS_DIR")
+            _os.environ["ARTEMIS_WORLDS_DIR"] = td
+            try:
+                w2 = client.get("/api/worlds").json()
+                assert w2["installed_models"] >= 1
+                mg = next(c for c in w2["cells"] if c["id"] == "makers-garage")
+                assert mg["has_model"] is True and mg["has_manifest"] is True and mg["model_bytes"] == 12
+                glb = client.get(mg["model_url"])
+                assert glb.status_code == 200 and glb.content.startswith(b"glTF")
+                assert "gltf-binary" in glb.headers.get("content-type", "")
+                assert client.get("/worlds/makers-garage/secret.py").status_code in (400, 403, 404)
+            finally:
+                if prev is None:
+                    _os.environ.pop("ARTEMIS_WORLDS_DIR", None)
+                else:
+                    _os.environ["ARTEMIS_WORLDS_DIR"] = prev
 
         h = client.get("/api/health").json()
         assert h["status"] == "ok" and h["backend"] == "numpy-transformer"

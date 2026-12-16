@@ -145,6 +145,9 @@ def main() -> int:
 
         # 3. Pages & static assets + Windows-safe MIME types
         code, _, body = _http_get(f"{base}/")
+        assert code == 200 and b"/static/vendor/three.module.min.js" in body and b"cdn.jsdelivr.net" not in body
+
+        code, _, body = _http_get(f"{base}/observatory")
         assert code == 200 and b"NEURAL-SIM" in body and b"file-audio-local" in body
 
         code, _, body = _http_get(f"{base}/3d")
