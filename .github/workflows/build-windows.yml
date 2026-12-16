@@ -82,11 +82,11 @@ jobs:
             $tail = (($filtered | Select-Object -Last 30) -join " | ") -replace "[\r\n]+", " "
             Write-Host "::error title=Edge E2E failure::$tail"
             $pyDiag = @'
-          import ctypes, os, pathlib, re, shutil, subprocess, tempfile, threading, time, urllib.request
+          import asyncio, ctypes, os, pathlib, re, shutil, subprocess, tempfile, threading, time, urllib.request
           from ctypes import wintypes
-          import sage_browser as sb
-          b = sb.find_browser_binary()
-          print("BIN", b)
+          import sage_browser as sb, websockets
+          b = sb.discover_browser()
+          print(f"BIN={b} cpus={os.cpu_count()} wsver={websockets.__version__}")
           def make_job(p, jf):
               k = ctypes.windll.kernel32
               k.CreateJobObjectW.restype = wintypes.HANDLE
@@ -102,9 +102,10 @@ jobs:
               ok1 = k.SetInformationJobObject(jh, 9, ctypes.byref(el), ctypes.sizeof(el))
               ok2 = k.AssignProcessToJobObject(jh, int(p._handle))
               return jh, ok1, ok2
-          def probe(name, extra, jf=None, cf=subprocess.CREATE_NO_WINDOW|subprocess.CREATE_NEW_PROCESS_GROUP, hl="--headless=new"):
+          def probe(name, extra, jf=None, cf=subprocess.CREATE_NO_WINDOW|subprocess.CREATE_NEW_PROCESS_GROUP, hl="--headless=new", vto=6.0):
               d = tempfile.mkdtemp(prefix="edg-")
               args = [b.path, hl, "--remote-debugging-port=0", f"--user-data-dir={d}", "--no-first-run", "--no-default-browser-check"] + extra + ["about:blank"]
+              t0 = time.monotonic()
               p = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, creationflags=cf)
               jh = None; jinfo = ""
               if jf is not None:
@@ -117,22 +118,31 @@ jobs:
                       m = re.search(r"(ws://\S+)", s)
                       if m and not ws: ws.append(m.group(1)); ev.set()
               threading.Thread(target=drain, daemon=True).start()
-              ev.wait(8.0)
-              ver = "none"
+              ev.wait(10.0)
+              t_ws = time.monotonic() - t0
+              ver = "none"; wsres = "skip"
               if ws:
                   port = ws[0].split(":")[2].split("/")[0]
+                  tv0 = time.monotonic()
                   try:
                       op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-                      with op.open(f"http://127.0.0.1:{port}/json/version", timeout=3.5) as r:
-                          ver = f"ok:{r.status}"
+                      with op.open(f"http://127.0.0.1:{port}/json/version", timeout=vto) as r:
+                          ver = f"ok:{r.status}({time.monotonic()-tv0:.1f}s)"
                   except Exception as e:
-                      ver = f"err:{type(e).__name__}:{e}"
-              time.sleep(0.3)
+                      ver = f"err:{type(e).__name__}({time.monotonic()-tv0:.1f}s):{str(e)[:60]}"
+                  async def try_ws():
+                      async with websockets.connect(ws[0], proxy=None, open_timeout=6, compression=None):
+                          return "ok"
+                  try:
+                      tw0 = time.monotonic()
+                      wsres = f"{asyncio.run(try_ws())}({time.monotonic()-tw0:.1f}s)"
+                  except Exception as e:
+                      wsres = f"err:{type(e).__name__}:{str(e)[:60]}"
               rc = p.poll()
               subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
               if jh: ctypes.windll.kernel32.CloseHandle(jh)
               shutil.rmtree(d, ignore_errors=True)
-              print(f"{name}: rc={rc}{jinfo} ws={bool(ws)} ver={ver} tail={lines[-2:]}")
+              print(f"{name}: rc={rc}{jinfo} dt={t_ws:.1f}s ver={ver} ws={wsres} tail={lines[-2:]}")
           sw = ["--use-gl=angle","--use-angle=swiftshader","--enable-unsafe-swiftshader","--ignore-gpu-blocklist","--disable-gpu-sandbox"]
           probe("min", [])
           probe("min+sw", sw)
@@ -141,7 +151,8 @@ jobs:
           probe("min+sw+cf0", sw, None, 0)
           probe("min+sw+nosb", sw+["--no-sandbox"])
           probe("min+disgpu", ["--disable-gpu"])
-          mgr = sb.SageBrowserManager()
+          probe("min+hl", sw, hl="--headless")
+          mgr = sb.SageBrowserManager(data_dir_provider=lambda: pathlib.Path("x"))
           probe("sage_nojob", mgr._build_launch_args(b.path, pathlib.Path("x"))[6:-1])
           '@
             $diag = python -c $pyDiag 2>&1
