@@ -1,0 +1,400 @@
+"""Tests for sage_browser.py — URL safety, CLI, mock-CDP lifecycle, REST/WS & proxy."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+import pytest
+import websockets
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+import sage_browser as sb
+import server
+
+
+# Minimal valid-header JPEG payload for mock screencast/screenshot frames
+FAKE_JPEG = b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9"
+FAKE_PNG = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde"
+
+
+class _FakeProc:
+    def __init__(self) -> None:
+        self.pid = 42424
+        self._rc: Optional[int] = None
+        self.terminated = False
+
+    def poll(self) -> Optional[int]:
+        return self._rc
+
+    def terminate(self) -> None:
+        self.terminated = True
+        self._rc = 0
+
+    def kill(self) -> None:
+        self.terminated = True
+        self._rc = -9
+
+    def wait(self, timeout: float = 0.0) -> int:
+        self._rc = 0 if self._rc is None else self._rc
+        return self._rc
+
+
+class _MockCDPServer:
+    """In-process real WebSocket server emulating Chromium's flattened CDP protocol."""
+
+    def __init__(self) -> None:
+        self.commands: List[Dict[str, Any]] = []
+        self.history: List[Dict[str, Any]] = [{"id": 1, "url": "about:blank", "title": ""}]
+        self.hist_idx = 0
+        self.screencast_on = False
+        self.acks: List[int] = []
+        self.closed_browser = False
+        self.url: str = ""
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._stop_evt: Optional[asyncio.Event] = None
+        self._ready = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._ws_conn: Any = None
+
+    def start(self) -> str:
+        self._thread.start()
+        assert self._ready.wait(timeout=5.0), "Mock CDP server failed to start"
+        return self.url
+
+    def stop(self) -> None:
+        if self._loop and self._stop_evt:
+            self._loop.call_soon_threadsafe(self._stop_evt.set)
+        self._thread.join(timeout=3.0)
+
+    def _run(self) -> None:
+        asyncio.run(self._serve())
+
+    async def _serve(self) -> None:
+        self._loop = asyncio.get_running_loop()
+        self._stop_evt = asyncio.Event()
+        async with websockets.serve(self._handler, "127.0.0.1", 0) as srv:
+            port = srv.sockets[0].getsockname()[1]
+            self.url = f"ws://127.0.0.1:{port}/devtools/browser/mock-1"
+            self._ready.set()
+            await self._stop_evt.wait()
+
+    async def _send_frame(self, ws: Any, frame_sid: int) -> None:
+        await ws.send(json.dumps({
+            "method": "Page.screencastFrame",
+            "sessionId": "sess-1",
+            "params": {
+                "sessionId": frame_sid,
+                "data": base64.b64encode(FAKE_JPEG).decode("ascii"),
+                "metadata": {"deviceWidth": 1280, "deviceHeight": 720},
+            },
+        }))
+
+    async def _handler(self, ws: Any) -> None:
+        self._ws_conn = ws
+        async for raw in ws:
+            msg = json.loads(raw)
+            self.commands.append(msg)
+            cid = msg["id"]
+            method = msg["method"]
+            params = msg.get("params") or {}
+            sid = msg.get("sessionId")
+            result: Dict[str, Any] = {}
+
+            if method == "Target.getTargets":
+                result = {"targetInfos": [{"targetId": "tgt-1", "type": "page", "url": "about:blank"}]}
+            elif method == "Target.attachToTarget":
+                result = {"sessionId": "sess-1"}
+            elif method == "Page.navigate":
+                u = params["url"]
+                title = "Sage Home" if u.startswith("data:text/html") else f"Title: {u}"
+                new_id = len(self.history) + 1
+                self.history = self.history[: self.hist_idx + 1] + [{"id": new_id, "url": u, "title": title}]
+                self.hist_idx = len(self.history) - 1
+                result = {"frameId": "f-1"}
+            elif method == "Page.getNavigationHistory":
+                result = {"currentIndex": self.hist_idx, "entries": self.history}
+            elif method == "Page.navigateToHistoryEntry":
+                eid = params["entryId"]
+                for i, e in enumerate(self.history):
+                    if e["id"] == eid:
+                        self.hist_idx = i
+                        break
+            elif method == "Page.startScreencast":
+                self.screencast_on = True
+                await ws.send(json.dumps({"id": cid, "result": {}, **({"sessionId": sid} if sid else {})}))
+                await self._send_frame(ws, 1)
+                continue
+            elif method == "Page.stopScreencast":
+                self.screencast_on = False
+            elif method == "Page.screencastFrameAck":
+                self.acks.append(int(params["sessionId"]))
+            elif method == "Page.captureScreenshot":
+                payload = FAKE_PNG if params.get("format") == "png" else FAKE_JPEG
+                result = {"data": base64.b64encode(payload).decode("ascii")}
+            elif method == "Runtime.evaluate":
+                expr = params.get("expression", "")
+                if "data-sage-id=\"2\"" in expr:
+                    result = {"result": {"value": {"x": 320, "y": 240, "w": 120, "h": 40}}}
+                elif "data-sage-id=\"999\"" in expr:
+                    result = {"result": {"value": None}}
+                else:
+                    cur = self.history[self.hist_idx]
+                    result = {"result": {"value": {
+                        "title": cur["title"],
+                        "url": cur["url"],
+                        "scroll_y": 0,
+                        "scroll_height": 1400,
+                        "viewport_width": 1280,
+                        "viewport_height": 720,
+                        "truncated": False,
+                        "text": "Hello Sage from mock page",
+                        "elements": [
+                            {"id": 1, "tag": "input", "role": "searchbox", "label": "Search", "value": "", "x": 640, "y": 200, "w": 400, "h": 40, "visible": True},
+                            {"id": 2, "tag": "a", "role": "link", "label": "Docs", "href": "https://example.com/docs", "x": 320, "y": 240, "w": 120, "h": 40, "visible": True},
+                        ],
+                    }}}
+            elif method == "Browser.close":
+                self.closed_browser = True
+
+            resp: Dict[str, Any] = {"id": cid, "result": result}
+            if sid:
+                resp["sessionId"] = sid
+            await ws.send(json.dumps(resp))
+
+
+# ---------------------------------------------------------------------------
+# Pure helpers & CLI validation
+# ---------------------------------------------------------------------------
+
+def test_normalize_url_and_scheme_blocking():
+    assert sb.normalize_url("") == sb.HOME_URL
+    assert sb.normalize_url("home") == sb.HOME_URL
+    assert sb.normalize_url("sage://home") == sb.HOME_URL
+    assert sb.normalize_url("about:blank") == "about:blank"
+    assert sb.normalize_url("https://example.com/a?b=1") == "https://example.com/a?b=1"
+    assert sb.normalize_url("github.com/flrtemis") == "https://github.com/flrtemis"
+    assert sb.normalize_url("127.0.0.1:7860") == "http://127.0.0.1:7860"
+    assert sb.normalize_url("localhost:3000/app") == "http://localhost:3000/app"
+    assert sb.normalize_url("example.com:8443/docs") == "https://example.com:8443/docs"
+    assert sb.normalize_url("what is neural sim") == "https://duckduckgo.com/?q=what+is+neural+sim"
+
+    for blocked in (
+        "file:///C:/Windows/win.ini",
+        "file:///etc/passwd",
+        "javascript:alert(1)",
+        "javascript:123",
+        "chrome://settings",
+        "edge://flags",
+        "data:text/html,<script>alert(1)</script>",
+        "view-source:https://example.com",
+    ):
+        with pytest.raises(ValueError):
+            sb.normalize_url(blocked)
+
+
+def test_validate_external_upstream():
+    assert sb.validate_external_upstream("") is None
+    assert sb.validate_external_upstream("http://127.0.0.1:9095/") == "http://127.0.0.1:9095"
+    assert sb.validate_external_upstream("http://localhost:9095") == "http://localhost:9095"
+    for bad in ("https://127.0.0.1:9095", "http://example.com:9095", "http://127.0.0.1", "http://192.168.1.5:9095"):
+        with pytest.raises(ValueError):
+            sb.validate_external_upstream(bad)
+
+
+def test_cli_rejects_port_8000_and_unflagged_remote():
+    with pytest.raises(SystemExit) as exc:
+        sb.parse_args(["--port", "8000"])
+    assert exc.value.code == 2
+
+    with pytest.raises(SystemExit) as exc2:
+        sb.parse_args(["--host", "0.0.0.0"])
+    assert exc2.value.code == 2
+
+    args = sb.parse_args(["--host", "0.0.0.0", "--port", "9096", "--allow-remote"])
+    assert args.port == 9096
+    assert args.allow_remote is True
+
+
+# ---------------------------------------------------------------------------
+# Full REST + WebSocket + CDP lifecycle
+# ---------------------------------------------------------------------------
+
+def test_browser_lifecycle_rest_and_ws_stream(tmp_path: Path):
+    cdp = _MockCDPServer()
+    ws_url = cdp.start()
+    procs: List[_FakeProc] = []
+    captured_args: List[List[str]] = []
+
+    def _launcher(args: List[str], profile: Path):
+        captured_args.append(list(args))
+        profile.mkdir(parents=True, exist_ok=True)
+        p = _FakeProc()
+        procs.append(p)
+        return p, ws_url
+
+    mgr = sb.SageBrowserManager(
+        data_dir_provider=lambda: tmp_path,
+        process_launcher=_launcher,
+    )
+    app = FastAPI()
+    app.include_router(sb.create_browser_router(
+        mgr,
+        is_enabled=lambda: True,
+        is_request_allowed=lambda _r: True,
+        is_ws_allowed=lambda _w: True,
+    ))
+
+    try:
+        with TestClient(app) as client:
+            # Standby initially (0 idle browser process)
+            st = client.get("/api/browser/status").json()
+            assert st["enabled"] is True
+            assert st["available"] is True
+            assert st["running"] is False
+            assert len(procs) == 0
+
+            # GET screenshot/text and standby pointer move must NOT auto-spawn the browser
+            assert client.get("/api/browser/screenshot").status_code == 503
+            assert client.get("/api/browser/text").status_code == 503
+            assert client.post("/api/browser/mouse", json={"event": "move", "x": 50, "y": 50}).status_code == 200
+            assert len(procs) == 0
+
+            # Start opens sage://home in an isolated profile with --headless=new and NO remote-allow-origins=*
+            started = client.post("/api/browser/start", json={}).json()
+            assert started["running"] is True
+            assert started["url"] == sb.HOME_URL
+            assert len(procs) == 1
+            assert "--headless=new" in captured_args[0]
+            assert f"--user-data-dir={tmp_path / 'sage_browser_profile'}" in captured_args[0]
+            assert not any("remote-allow-origins=*" in a for a in captured_args[0])
+
+            # Navigate + back/forward + blocked scheme
+            nav = client.post("/api/browser/navigate", json={"url": "https://example.com"}).json()
+            assert nav["url"] == "https://example.com"
+            assert nav["can_go_back"] is True
+
+            assert client.post("/api/browser/navigate", json={"url": "file:///etc/passwd"}).status_code == 400
+
+            back = client.post("/api/browser/back").json()
+            assert back["url"] == sb.HOME_URL
+            assert back["can_go_forward"] is True
+
+            fwd = client.post("/api/browser/forward").json()
+            assert fwd["url"] == "https://example.com"
+
+            # Dual semantic view + element_id click + missing element 404
+            sem = client.get("/api/browser/text").json()
+            assert "Hello Sage" in sem["text"]
+            assert len(sem["elements"]) == 2
+
+            clk = client.post("/api/browser/click", json={"element_id": 2})
+            assert clk.status_code == 200
+            assert clk.json() == {"ok": True, "x": 320.0, "y": 240.0}
+            assert client.post("/api/browser/click", json={"element_id": 999}).status_code == 404
+
+            # Type with clear + submit, scroll, screenshot jpeg & png
+            assert client.post("/api/browser/type", json={"text": "neural", "clear": True, "submit": True}).status_code == 200
+            assert any(c["method"] == "Input.insertText" and c["params"]["text"] == "neural" for c in cdp.commands)
+            assert client.post("/api/browser/scroll", json={"delta_y": 300}).status_code == 200
+            assert client.get("/api/browser/screenshot").content == FAKE_JPEG
+            assert client.get("/api/browser/screenshot?format=png").content == FAKE_PNG
+
+            # Live WebSocket stream receives initial state + binary JPEG + acks CDP frame + forwards input
+            with client.websocket_connect("/ws/browser") as ws:
+                first_txt = json.loads(ws.receive_text())
+                assert first_txt["type"] == "state"
+                assert first_txt["running"] is True
+                frame = ws.receive_bytes()
+                assert frame == FAKE_JPEG
+                ws.send_text(json.dumps({"type": "mouse", "event": "move", "x": 100, "y": 120}))
+                ws.send_text(json.dumps({"type": "insert_text", "text": "hi"}))
+                time.sleep(0.08)
+
+            # Give WS disconnect cleanup a moment to stop screencast
+            time.sleep(0.1)
+            assert 1 in cdp.acks
+            assert cdp.screencast_on is False
+            assert any(c["method"] == "Input.dispatchMouseEvent" and c["params"]["type"] == "mouseMoved" for c in cdp.commands)
+
+            # Stop shuts down gracefully
+            stopped = client.post("/api/browser/stop").json()
+            assert stopped["running"] is False
+            assert stopped["url"] == sb.HOME_URL
+            assert cdp.closed_browser is True
+            assert procs[0].terminated is True
+    finally:
+        cdp.stop()
+
+
+# ---------------------------------------------------------------------------
+# Security gating inside server.py (loopback-only)
+# ---------------------------------------------------------------------------
+
+def test_server_browser_routes_block_non_loopback(monkeypatch):
+    monkeypatch.setattr(server, "_bind_host", "0.0.0.0")
+    monkeypatch.delenv("NEURAL_SIM_LOCAL_SCAN", raising=False)
+    with TestClient(server.app) as client:
+        # GET /status returns HTTP 200 with enabled=False (no console 403 noise, no profile path leak)
+        r = client.get("/api/browser/status")
+        assert r.status_code == 200
+        body = r.json()
+        assert body["enabled"] is False
+        assert body["available"] is False
+        assert body["profile_dir"] == ""
+
+        # Mutating / read-content routes return 403
+        assert client.post("/api/browser/start", json={}).status_code == 403
+        assert client.post("/api/browser/navigate", json={"url": "https://example.com"}).status_code == 403
+        assert client.get("/api/browser/text").status_code == 403
+        assert client.get("/api/browser/screenshot").status_code == 403
+
+    # Even on 127.0.0.1, proxied requests carrying X-Forwarded-For are blocked
+    monkeypatch.setattr(server, "_bind_host", "127.0.0.1")
+    with TestClient(server.app) as client:
+        r = client.get("/api/browser/status", headers={"X-Forwarded-For": "203.0.113.5"})
+        assert r.status_code == 200 and r.json()["enabled"] is False
+        assert client.post("/api/browser/start", json={}, headers={"X-Forwarded-For": "203.0.113.5"}).status_code == 403
+
+
+def test_standalone_app_health_and_csrf_guard(tmp_path: Path):
+    standalone = sb.create_standalone_app(data_dir=tmp_path)
+    with TestClient(standalone) as client:
+        h = client.get("/health")
+        assert h.status_code == 200 and h.json()["ok"] is True
+        assert h.json()["mode"] == "standalone"
+        # External browser origin blocked on POST and preflight OPTIONS
+        assert client.post("/api/browser/start", json={}, headers={"Origin": "https://evil.example"}).status_code == 403
+        assert client.options("/api/browser/start", headers={"Origin": "https://evil.example"}).status_code == 403
+        # Same-loopback origin allowed on preflight OPTIONS
+        ok = client.options("/api/browser/start", headers={"Origin": "http://127.0.0.1:7860"})
+        assert ok.status_code == 204
+        assert ok.headers.get("access-control-allow-origin") == "http://127.0.0.1:7860"
+
+
+def test_external_upstream_offline_status_is_graceful(tmp_path: Path):
+    mgr = sb.SageBrowserManager(data_dir_provider=lambda: tmp_path)
+    app = FastAPI()
+    app.include_router(sb.create_browser_router(
+        mgr,
+        is_enabled=lambda: True,
+        is_request_allowed=lambda _r: True,
+        is_ws_allowed=lambda _w: True,
+        upstream_url="http://127.0.0.1:19999",
+    ))
+    with TestClient(app) as client:
+        st = client.get("/api/browser/status").json()
+        assert st["enabled"] is True
+        assert st["available"] is False
+        assert st["mode"] == "external"

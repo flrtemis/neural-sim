@@ -19,8 +19,9 @@
 <!-- Lock screen (click to start FPS) -->
 <div id="lock-screen" class="hidden">
   <h2>Click to Enter</h2>
-  <p>WASD to move &middot; Mouse to look &middot; E to interact &middot; F File Galaxy &middot; M Menu &middot; ESC to release</p>
+  <p>WASD to move &middot; Mouse to look &middot; E to interact &middot; B Sage Browser &middot; F File Galaxy &middot; M Menu &middot; ESC to release</p>
   <div class="ls-actions" onclick="event.stopPropagation()">
+    <button type="button" class="ls-btn" onclick="openSageBrowser()">◎ Sage Browser (B)</button>
     <button type="button" class="ls-btn" onclick="enterGalaxyMode()">✦ File Galaxy (F)</button>
     <button type="button" class="ls-btn" onclick="openDatasetPanel()">⬆ Upload Dataset</button>
     <button type="button" class="ls-btn" onclick="toggleMenu()">⚙ Settings (M)</button>
@@ -37,7 +38,7 @@
   <div id="backend-status">BACKEND <div id="status-dot"></div></div>
   <div id="interact-prompt">Press E to interact</div>
   <div id="controls-hint">
-    <span>WASD Move</span><span>Mouse Look</span><span>E Interact</span><span>F Galaxy</span><span>M Menu</span><span>ESC Pause</span><span>SHIFT Sprint</span>
+    <span>WASD Move</span><span>Mouse Look</span><span>E Interact</span><span>B Browser</span><span>F Galaxy</span><span>M Menu</span><span>ESC Pause</span><span>SHIFT Sprint</span>
   </div>
   <div id="narrator"></div>
 </div>
@@ -423,6 +424,56 @@
   <div class="gs-section" id="gi-sib-title" style="margin:4px 0 0">Same folder</div>
   <div id="gi-sib-list"></div>
 </div>
+
+<!-- ══════════ SAGE WALL BROWSER CHROME ══════════ -->
+<div id="sage-browser-bar" role="toolbar" aria-label="Sage Browser Controls">
+  <div class="sb-nav">
+    <button type="button" id="sb-back" class="sb-icon-btn" title="Back (Alt+←)" aria-label="Back">←</button>
+    <button type="button" id="sb-fwd" class="sb-icon-btn" title="Forward (Alt+→)" aria-label="Forward">→</button>
+    <button type="button" id="sb-reload" class="sb-icon-btn" title="Reload (Ctrl+R)" aria-label="Reload">↻</button>
+    <button type="button" id="sb-home" class="sb-icon-btn" title="Sage Home" aria-label="Home">⌂</button>
+  </div>
+  <form id="sb-url-form" autocomplete="off">
+    <span id="sb-dot" class="sb-dot" aria-hidden="true"></span>
+    <input id="sb-url" type="text" spellcheck="false" placeholder="Search or enter URL (Ctrl+L)…" aria-label="Address bar">
+    <span id="sb-status" class="sb-status">Standby</span>
+  </form>
+  <div class="sb-actions">
+    <button type="button" id="sb-text-btn" class="sb-pill-btn" title="Inspect structured text &amp; links visible to Sage">Sage View</button>
+    <button type="button" id="sb-expand-btn" class="sb-icon-btn" title="Expand crisp 1:1 view" aria-label="Toggle 1:1 view">⤢</button>
+    <button type="button" id="sb-power-btn" class="sb-icon-btn" title="Wake browser" aria-label="Toggle browser power">⏻</button>
+    <button type="button" id="sb-close-btn" class="sb-pill-btn sb-close" title="Step back from monitor (ESC)">Step Back</button>
+  </div>
+</div>
+
+<div id="sage-browser-wake" aria-live="polite">
+  <div id="sb-wake-title">Sage’s Browser is in Standby</div>
+  <div id="sb-wake-sub">Isolated profile · 0 idle RAM</div>
+  <button type="button" id="sb-wake-btn" class="sb-wake-btn">⏻ Wake Browser</button>
+</div>
+
+<div id="sage-browser-stage">
+  <canvas id="sage-browser-canvas" width="1280" height="720"></canvas>
+</div>
+
+<aside id="sage-browser-drawer" aria-label="Sage Semantic View">
+  <div class="sb-d-head">
+    <div>
+      <div class="sb-d-title">Sage Semantic View</div>
+      <div id="sb-drawer-meta" class="sb-d-meta">—</div>
+    </div>
+    <div class="sb-d-btns">
+      <button type="button" id="sb-drawer-refresh" class="sb-icon-btn" title="Refresh DOM snapshot" aria-label="Refresh">↻</button>
+      <button type="button" id="sb-drawer-close" class="sb-icon-btn" title="Close" aria-label="Close">✕</button>
+    </div>
+  </div>
+  <div class="sb-d-label">Interactive Elements (click to activate)</div>
+  <div id="sb-drawer-elements" class="sb-d-elements"></div>
+  <div class="sb-d-label">Readable Text</div>
+  <pre id="sb-drawer-text" class="sb-d-text"></pre>
+</aside>
+
+<div id="sage-browser-hint">Click, scroll &amp; type directly on the 3D monitor &middot; Ctrl+L address &middot; ESC step back</div>
 
 <!-- ════════════ THREE.JS ════════════ -->
 <script type="importmap">

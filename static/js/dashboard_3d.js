@@ -5,6 +5,7 @@ import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { createFileGalaxy } from '/static/js/file_galaxy.js';
 import { escapeHtml } from '/static/js/file_galaxy_core.js';
+import { createSageBrowserMonitor } from '/static/js/sage_browser_monitor.js';
 
 // Guard against optional/undefined objects being added to the scene graph.
 const _origObject3DAdd = THREE.Object3D.prototype.add;
@@ -47,10 +48,12 @@ let toolPanelOpen = false;
 let datasetPanelOpen = false;
 let outputModalOpen = false;
 let analysisSummaryOpen = false;
+let sageBrowser = null;
 
 function isAnyModalOpen() {
   const gm = document.getElementById('game-menu');
   return toolPanelOpen || datasetPanelOpen || outputModalOpen || analysisSummaryOpen
+    || Boolean(sageBrowser && sageBrowser.isOpen())
     || Boolean(gm && gm.classList.contains('open'));
 }
 
@@ -1217,7 +1220,7 @@ function initControls() {
   if (renderer && renderer.domElement) {
     renderer.domElement.addEventListener('click', () => {
       if (typeof currentMode !== 'undefined' && currentMode !== 'fps') return;
-      if (!controls.isLocked && !isAnyModalOpen() && lockScreen.classList.contains('hidden')) {
+      if (!controls.isLocked && !isAnyModalOpen() && !(sageBrowser && sageBrowser.isAnimatingCamera()) && lockScreen.classList.contains('hidden')) {
         lockScreen.classList.remove('hidden');
       }
     });
@@ -1272,6 +1275,14 @@ function initControls() {
       return;
     }
     if ((typeof currentMode !== 'undefined' && currentMode !== 'fps') || isAnyModalOpen()) return;
+    if (e.code === 'KeyB' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.repeat) {
+      const tag = (e.target && e.target.tagName) || '';
+      if (tag !== 'INPUT' && tag !== 'TEXTAREA' && !(e.target && e.target.isContentEditable)) {
+        e.preventDefault();
+        if (sageBrowser) sageBrowser.open();
+        return;
+      }
+    }
     switch (action) {
       case 'forward':  moveState.forward  = true; break;
       case 'backward': moveState.backward = true; break;
@@ -1408,26 +1419,39 @@ function updateAimDetection() {
   raycaster.setFromCamera(new THREE.Vector2(0,0), camera);
   const intersects = raycaster.intersectObjects(interactiveObjects, true);
 
-  if (intersects.length > 0 && intersects[0].distance <= CFG.INTERACT_DIST) {
+  if (intersects.length > 0) {
     const obj = intersects[0].object;
-    if (obj.userData.toolId) {
+    const maxDist = (obj.userData && obj.userData.interactDist) || CFG.INTERACT_DIST;
+    if (intersects[0].distance <= maxDist && obj.userData && obj.userData.type === 'sage-browser') {
+      if (aimedObject !== obj) {
+        aimedObject = obj;
+        interactPrompt.textContent = `Press E — ${obj.userData.label || "Sage's Browser Monitor"}`;
+        interactPrompt.classList.add('visible');
+      }
+      return;
+    }
+    if (intersects[0].distance <= maxDist && obj.userData && obj.userData.toolId) {
       if (aimedObject !== obj) {
         aimedObject = obj;
         const tool = TOOLS[obj.userData.toolId];
         interactPrompt.textContent = `Press E — ${tool ? tool.name : obj.userData.toolId}`;
         interactPrompt.classList.add('visible');
       }
+      return;
     }
-  } else {
-    if (aimedObject) {
-      aimedObject = null;
-      interactPrompt.classList.remove('visible');
-    }
+  }
+  if (aimedObject) {
+    aimedObject = null;
+    interactPrompt.classList.remove('visible');
   }
 }
 
 function handleInteract() {
   if (!aimedObject) return;
+  if (aimedObject.userData && aimedObject.userData.type === 'sage-browser') {
+    if (sageBrowser) sageBrowser.open();
+    return;
+  }
   const toolId = aimedObject.userData.toolId;
   if (toolId) {
     playInteractSound();
@@ -1727,6 +1751,26 @@ async function init() {
 
   // Environment details
   buildEnvironmentDetails();
+  sageBrowser = createSageBrowserMonitor({
+    apiBase: API,
+    getScene: () => scene,
+    getCamera: () => camera,
+    getRenderer: () => renderer,
+    getControls: () => controls,
+    interactiveObjects,
+    moveState,
+    getMode: () => currentMode,
+    showToast,
+    playInteractSound,
+    onClosed: () => {
+      if (currentMode === 'fps' && !controls.isLocked && !isAnyModalOpen()) {
+        document.getElementById('lock-screen')?.classList.remove('hidden');
+      }
+    },
+  });
+  sageBrowser.init();
+  window.openSageBrowser = () => { if (sageBrowser) sageBrowser.open(); };
+  window.closeSageBrowser = (opts) => { if (sageBrowser) sageBrowser.close(opts); };
   updateLoadBar(85);
 
   // Controls
@@ -1772,7 +1816,9 @@ function animate() {
   const delta = Math.min(clock.getDelta(), 0.05); // Cap delta to prevent tunneling
   const time = performance.now() * 0.001;
 
-  if (currentMode === 'fps') {
+  if (sageBrowser) sageBrowser.update(delta);
+
+  if (currentMode === 'fps' && !(sageBrowser && (sageBrowser.isOpen() || sageBrowser.isAnimatingCamera()))) {
     updateMovement(delta);
     updateAimDetection();
   } else if (currentMode === 'galaxy' || currentMode === 'transition') {
@@ -1819,13 +1865,17 @@ const fileGalaxy = createFileGalaxy({
     ambientGain: typeof ambientGain !== 'undefined' ? ambientGain : null,
   }),
   getMode: () => currentMode,
-  setMode: (m) => { currentMode = m; },
+  setMode: (m) => {
+    currentMode = m;
+    if (sageBrowser) sageBrowser.syncQuality();
+  },
   isAnyModalOpen,
   closeAllModals: () => {
     if (toolPanelOpen) closeToolPanel();
     if (datasetPanelOpen) closeDatasetPanel();
     if (outputModalOpen) closeOutputModal();
     if (analysisSummaryOpen) closeAnalysisSummary();
+    if (sageBrowser && sageBrowser.isOpen()) sageBrowser.close({ immediate: true });
     const gm = document.getElementById('game-menu');
     if (gm && gm.classList.contains('open')) hideMenu();
   },
@@ -2049,6 +2099,7 @@ document.addEventListener('keydown', (e) => {
     window.__artemis_consume_keys = false;
     return;
   }
+  if (window.__artemis_consume_keys) return;
   if (e.code === 'KeyM' && !e.repeat) {
     const tag = (document.activeElement && document.activeElement.tagName) || '';
     if (tag === 'INPUT' || tag === 'TEXTAREA') return;

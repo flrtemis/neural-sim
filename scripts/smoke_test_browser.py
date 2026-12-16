@@ -198,6 +198,97 @@ def _run_suite(base: str, scan_dir: Path, *, webgpu_probe: bool = False) -> None
                     timeout=10_000,
                 )
                 print("  /3d File Galaxy layout/color/native-scan/exit verified")
+
+                # 4. Sage standalone wall browser monitor (real isolated Edge/Chromium via CDP)
+                opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                with opener.open(f"{base}/api/browser/status", timeout=5.0) as r:
+                    sb_status = json.loads(r.read().decode("utf-8"))
+                assert sb_status["enabled"] is True, f"Expected browser enabled on loopback: {sb_status}"
+                assert sb_status["running"] is False, "Expected browser in 0-idle-RAM standby initially"
+
+                # Wait for File Galaxy exit transition to return to FPS mode before opening
+                page.wait_for_function(
+                    """() => {
+                        const bar = document.getElementById('sage-browser-bar');
+                        if (!bar) return false;
+                        if (!bar.classList.contains('visible') && typeof window.openSageBrowser === 'function') {
+                            window.openSageBrowser();
+                        }
+                        return bar.classList.contains('visible');
+                    }""",
+                    timeout=10_000,
+                )
+                if sb_status["available"]:
+                    req_start = urllib.request.Request(
+                        f"{base}/api/browser/start", data=b"{}",
+                        headers={"Content-Type": "application/json"}, method="POST",
+                    )
+                    with opener.open(req_start, timeout=45.0) as r:
+                        started = json.loads(r.read().decode("utf-8"))
+                    assert started["running"] is True, f"Expected browser running: {started}"
+                    page.wait_for_function(
+                        "() => (document.getElementById('sb-status')?.textContent || '').includes('Live')",
+                        timeout=15_000,
+                    )
+                    # Navigate to deterministic local page
+                    nav_body = json.dumps({"url": f"{base}/audio-dream-lab"}).encode("utf-8")
+                    req_nav = urllib.request.Request(
+                        f"{base}/api/browser/navigate", data=nav_body,
+                        headers={"Content-Type": "application/json"}, method="POST",
+                    )
+                    with opener.open(req_nav, timeout=30.0) as r:
+                        nav = json.loads(r.read().decode("utf-8"))
+                    assert "/audio-dream-lab" in nav["url"], f"Unexpected nav url: {nav}"
+                    page.wait_for_timeout(500)
+
+                    # Dual semantic + visual views
+                    with opener.open(f"{base}/api/browser/text", timeout=10.0) as r:
+                        sem = json.loads(r.read().decode("utf-8"))
+                    assert len(sem.get("text", "")) > 20, f"Expected non-empty text: {sem}"
+                    assert isinstance(sem.get("elements"), list), "Expected elements list"
+                    with opener.open(f"{base}/api/browser/screenshot", timeout=15.0) as r:
+                        shot = r.read()
+                    assert shot[:3] == b"\xff\xd8\xff", f"Expected JPEG screenshot, got {len(shot)} bytes"
+
+                    # Blocked scheme check
+                    bad_req = urllib.request.Request(
+                        f"{base}/api/browser/navigate",
+                        data=json.dumps({"url": "file:///C:/Windows/win.ini"}).encode("utf-8"),
+                        headers={"Content-Type": "application/json"}, method="POST",
+                    )
+                    try:
+                        opener.open(bad_req, timeout=5.0)
+                        raise AssertionError("Expected file:// URL to be rejected with HTTP 400")
+                    except urllib.error.HTTPError as exc:
+                        assert exc.code == 400, f"Expected 400 for file://, got {exc.code}"
+
+                    # Open Sage View drawer inside /3d
+                    page.click("#sb-text-btn")
+                    page.wait_for_function(
+                        "() => document.getElementById('sage-browser-drawer')?.classList.contains('open')",
+                        timeout=5_000,
+                    )
+                    page.wait_for_timeout(400)
+
+                    # Clean sleep/stop
+                    req_stop = urllib.request.Request(
+                        f"{base}/api/browser/stop", data=b"{}",
+                        headers={"Content-Type": "application/json"}, method="POST",
+                    )
+                    with opener.open(req_stop, timeout=15.0) as r:
+                        stopped = json.loads(r.read().decode("utf-8"))
+                    assert stopped["running"] is False, f"Expected browser stopped: {stopped}"
+                    print(f"  /3d Sage wall browser verified ({started['engine']}, screenshot={len(shot)} B, elements={len(sem['elements'])})")
+                elif sys.platform == "win32":
+                    raise AssertionError(f"Expected Edge/Chromium available on Windows runner: {sb_status}")
+                else:
+                    print(f"  /3d Sage wall browser UI verified (engine unavailable on host: {sb_status.get('reason')})")
+
+                page.evaluate("() => window.closeSageBrowser({ immediate: true })")
+                page.wait_for_function(
+                    "() => !document.getElementById('sage-browser-bar')?.classList.contains('visible')",
+                    timeout=5_000,
+                )
             ctx.close()
         finally:
             browser.close()

@@ -58,6 +58,7 @@ hiddenimports = [
     "micro_transformer",
     "neuro_bridge",
     "persistence",
+    "sage_browser",
     "self_modify",
     "server",
 ]

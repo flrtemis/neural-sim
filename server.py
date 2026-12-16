@@ -62,6 +62,7 @@ from bio_model import IzhikevichNetwork
 from corpora import CORPORA, SAMPLE_DATASETS, list_corpora, list_sample_datasets
 from dataset_analyzer import DatasetAnalyzer
 from galaxy_local import (
+    LOOPBACK_HOSTS,
     GalaxyScanRequest,
     can_pick_folder_native,
     extract_host_only,
@@ -87,6 +88,7 @@ from persistence import (
     save_experiments,
     save_last_checkpoint,
 )
+from sage_browser import SageBrowserManager, create_browser_router
 from self_modify import SelfModificationEngine
 
 
@@ -554,11 +556,18 @@ async def lifespan(_app: FastAPI):
             _ambient_task.cancel()
         if _trainer is not None:
             _trainer.stop()
+        if _sage_browser is not None:
+            await _sage_browser.stop()
         if _auto_save_enabled():
             _save_current_checkpoint_to_disk()
 
 
 app = FastAPI(title="Neural-Sim v2 Observatory", version="2.0.0", lifespan=lifespan)
+
+_sage_browser = SageBrowserManager(
+    data_dir_provider=get_data_dir,
+    mode="embedded",
+)
 
 
 @app.middleware("http")
@@ -803,6 +812,32 @@ def _local_scan_enabled() -> bool:
 
 def _is_loopback_request(request: Request) -> bool:
     return is_loopback_request(request)
+
+
+def _browser_ws_allowed(ws: WebSocket) -> bool:
+    for hdr in ("x-forwarded-for", "x-forwarded-host", "forwarded"):
+        if ws.headers.get(hdr):
+            return False
+    client_host = (ws.client.host if ws.client else "") or ""
+    if client_host.lower() not in LOOPBACK_HOSTS:
+        return False
+    host_hdr = ws.headers.get("host", "")
+    host_only = extract_host_only(host_hdr)
+    if host_only and host_only not in LOOPBACK_HOSTS:
+        return False
+    origin = (ws.headers.get("origin") or "").strip()
+    if origin and not _is_origin_allowed(origin, host_hdr):
+        return False
+    return True
+
+
+app.include_router(create_browser_router(
+    _sage_browser,
+    is_enabled=_local_scan_enabled,
+    is_request_allowed=_is_loopback_request,
+    is_ws_allowed=_browser_ws_allowed,
+    upstream_url=os.environ.get("SAGE_BROWSER_URL", ""),
+))
 
 
 def _require_local_scan(request: Request) -> None:
