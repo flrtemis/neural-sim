@@ -415,7 +415,10 @@ def _attach_windows_job_object(proc: subprocess.Popen) -> Optional[int]:
         if not job:
             return None
         info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
-        info.BasicLimitInformation.LimitFlags = 0x00002000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        # KILL_ON_JOB_CLOSE (0x2000) cleans up the browser tree if our process dies;
+        # BREAKAWAY_OK (0x0800) permits Chromium/Edge sandbox & crashpad helpers that
+        # explicitly spawn with CREATE_BREAKAWAY_FROM_JOB instead of failing access checks.
+        info.BasicLimitInformation.LimitFlags = 0x00002000 | 0x00000800
         ok = kernel32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info))
         if not ok or not kernel32.AssignProcessToJobObject(job, int(proc._handle)):  # type: ignore[attr-defined]
             kernel32.CloseHandle(job)
@@ -793,7 +796,10 @@ class SageBrowserManager:
             "--disable-background-networking",
             "--disable-component-update",
             "--disable-breakpad",
-            "--disable-features=Translate,msEdgeAccountConsistency,msHubApps,msEdgeSidebarV2,OptimizationHints",
+            "--disable-features=Translate,AcceptCHFrame,MediaRouter,DialMediaRouteProvider,GlobalMediaControls,AutoDeElevate",
+            "--disable-extensions",
+            "--disable-background-timer-throttling",
+            "--disable-renderer-backgrounding",
             "--autoplay-policy=document-user-interaction-required",
         ]
         if os.environ.get("SAGE_BROWSER_MUTE") == "1":
