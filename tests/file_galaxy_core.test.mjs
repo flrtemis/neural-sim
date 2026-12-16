@@ -190,4 +190,74 @@ describe('layouts, colors, search, duplicates, and top largest', () => {
     assert.equal(prep.raw.files[1].src, 'web');
     assert.equal(prep.raw.files[1].m, 5678);
   });
+
+  it('tracks true total_bytes_scanned and custom maxFiles cap in normalizeDataset & mergeDatasets', () => {
+    const raw = { files: Array.from({ length: 100 }, (_, i) => ({ n: `f${i}.bin`, s: 1000 })) };
+    const norm = normalizeDataset(raw, 'Big', null, null, 20);
+    assert.equal(norm.files.length, 20);
+    assert.equal(norm.meta.total_indexed, 100);
+    assert.equal(norm.meta.total_bytes, 20_000);
+    assert.equal(norm.meta.total_bytes_scanned, 100_000);
+
+    const a = normalizeDataset({ files: [{ n: 'a.txt', p: 'sub/a.txt', src: 'sub', s: 10, _rootId: 'r1' }] }, 'RootA');
+    const b = normalizeDataset({ files: [{ n: 'b.txt', p: 'sub/b.txt', src: 'sub', s: 25, _rootId: 'r2' }] }, 'RootB');
+    const merged = mergeDatasets(a, b, new Map(), new Map(), 50);
+    assert.equal(merged.dataset.meta.total_bytes_scanned, 35);
+    assert.equal(merged.dataset.files[0]._rootId, 'r1');
+    assert.equal(merged.dataset.files[0]._relPath, 'sub/a.txt');
+    assert.equal(merged.dataset.files[1]._rootId, 'r2');
+    assert.equal(merged.dataset.files[1]._relPath, 'sub/b.txt');
+    assert.equal(formatBytes(2 * 1024 ** 5), '2.00 PB');
+  });
+
+  it('streams chunks with deterministic reservoir sampling, merges, and server replacements', async () => {
+    const {
+      compactTupleToRaw,
+      computeSingleFileColor,
+      computeStreamingSpiralPos,
+      createStreamingAccumulator,
+    } = await import('../static/js/file_galaxy_core.js');
+
+    const acc = createStreamingAccumulator({ maxStars: 50, origin: 'Archive', seed: 42 });
+    for (let b = 0; b < 4; b++) {
+      const batch = Array.from({ length: 100 }, (_, i) => ({
+        n: `f_${b}_${i}.dat`,
+        p: `dir${b}/f_${b}_${i}.dat`,
+        src: `dir${b}`,
+        s: 500,
+        m: 1_700_000_000_000 + b * 1000 + i,
+      }));
+      const handles = batch.map((x) => ({ h: x.n }));
+      acc.pushBatch(batch, handles);
+    }
+    const { dataset, fileMap } = acc.finalize();
+    assert.equal(dataset.files.length, 50);
+    assert.equal(dataset.meta.total_indexed, 400);
+    assert.equal(dataset.meta.total_bytes_scanned, 200_000);
+    assert.equal(fileMap.size, 50);
+    // Reservoir sample should draw from multiple batches (not just batch 0)
+    const distinctSources = new Set(dataset.files.map((f) => f.src));
+    assert.ok(distinctSources.size >= 3, `Expected spread across sources, got ${distinctSources.size}`);
+
+    // Compact NDJSON tuple & server replacement path
+    const raw = compactTupleToRaw(['models/weights.safetensors', 4096, 1700000000000]);
+    assert.equal(raw.src, 'models');
+    assert.equal(raw.ext, '.safetensors');
+    const accSrv = createStreamingAccumulator({ maxStars: 2, origin: 'Disk', rootId: 'abc123' });
+    accSrv.pushBatch([compactTupleToRaw(['a.txt', 10, 0]), compactTupleToRaw(['b.txt', 20, 0])], null, null, { seen: 2, bytes: 30 });
+    accSrv.pushBatch(null, null, [{ slot: 0, raw: compactTupleToRaw(['c.txt', 99, 0]) }], { seen: 10, bytes: 999 });
+    const srvOut = accSrv.finalize();
+    assert.equal(srvOut.dataset.files[0].n, 'c.txt');
+    assert.equal(srvOut.dataset.files[0]._rootId, 'abc123');
+    assert.equal(srvOut.dataset.meta.total_indexed, 10);
+    assert.equal(srvOut.dataset.meta.total_bytes_scanned, 999);
+
+    // Deterministic streaming spiral placement & single-file color are finite
+    const pos = new Float32Array(3);
+    computeStreamingSpiralPos(0.4, 0.5, 0.6, pos, 0);
+    assert.ok(pos.every(Number.isFinite));
+    const col = new Float32Array(3);
+    computeSingleFileColor(dataset.files[0], 'type', [1, 0, 0], 6, 0, 0, 2, col, 0);
+    assert.ok(col.every((v) => Number.isFinite(v) && v >= 0 && v <= 1));
+  });
 });

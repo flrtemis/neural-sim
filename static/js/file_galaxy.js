@@ -1,28 +1,44 @@
-// File Galaxy v2 — GPU-morphing 3D file universe controller for ARTEMIS / Neural-Sim.
-// 100% client-side, offline-capable, zero uploads, zero external URLs.
+// File Galaxy v3 — Streaming, hybrid WebGPU/WebGL2 3D file universe controller for ARTEMIS / Neural-Sim.
+// 100% client-side & local loopback only, offline-capable, zero uploads, zero external URLs.
 
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import {
-  COLOR_MODES,
+  ABSOLUTE_MAX_STARS,
+  DIRTY_ALL,
+  DIRTY_ALPHA,
+  DIRTY_COL,
+  DIRTY_FLAG,
+  DIRTY_POS,
+  DIRTY_SIZE,
+  DIRTY_TGT,
+  createGalaxyEngine,
+} from './engine.js';
+import {
   FILE_CATEGORIES,
   LAYOUT_META,
   MAX_GALAXY_FILES,
   MIN_SIZE_STOPS,
   buildExportPayload,
   buildFolderIndex,
+  buildSiblingEdges,
+  compactTupleToRaw,
+  computeBoundsAndClusters,
   computeColors,
   computeLayout,
+  computeSingleFileColor,
+  computeStreamingSpiralPos,
+  createStreamingAccumulator,
   detectPreviewKind,
   escapeHtml,
   findDuplicateGroups,
   formatBytes,
   formatDate,
   getTopLargest,
+  hash32,
   matchSearch,
   mergeDatasets,
   normalizeDataset,
-  rawEntriesFromFileList,
 } from './file_galaxy_core.js';
 
 const LAYOUT_ORDER = ['spiral', 'tree', 'sphere', 'timeline', 'size'];
@@ -30,6 +46,11 @@ const COLOR_ORDER = ['source', 'type', 'size', 'age', 'depth'];
 const TEXT_PREVIEW_BYTES = 12_288;
 const MORPH_DURATION_MS = 950;
 const TOUR_INTERVAL_MS = 4_200;
+const STREAM_CHUNK_SIZE = 4_000;
+const STREAM_FLUSH_MS = 90;
+const STREAM_CONCURRENCY = 24;
+const LAZY_INDEX_THRESHOLD = 200_000;
+const MAX_SOURCE_TOGGLE_ROWS = 150;
 
 function makeStarTex(size = 128) {
   const c = document.createElement('canvas');
@@ -87,140 +108,213 @@ function makeCoreTex(size = 256) {
   return tex;
 }
 
+function isTopLevelWindow() {
+  try {
+    return window.self === window.top;
+  } catch {
+    return false;
+  }
+}
+
+function yieldFrame() {
+  return new Promise((resolve) => requestAnimationFrame(resolve));
+}
+
+function rawFromRelAndMeta(relPath, size, lastModified, stripRoot = false) {
+  const norm = String(relPath || 'file').replace(/\\/g, '/').replace(/^\/+/, '');
+  const parts = norm.split('/');
+  const inside = stripRoot && parts.length > 1 ? parts.slice(1).join('/') : norm;
+  const insideParts = inside.split('/');
+  const name = insideParts[insideParts.length - 1] || 'file';
+  const dot = name.lastIndexOf('.');
+  const ext = dot > 0 ? name.slice(dot).toLowerCase() : '';
+  const src = insideParts.length > 1 ? insideParts[0] : (ext ? ext.slice(1) : 'root');
+  return {
+    n: name,
+    p: inside,
+    ext,
+    src,
+    s: Math.max(0, Number(size) || 0),
+    m: Math.max(0, Number(lastModified) || 0),
+  };
+}
+
+function growFloat32(prev, newLen) {
+  if (prev && prev.length >= newLen) return prev;
+  const next = new Float32Array(newLen);
+  if (prev && prev.length > 0) next.set(prev.subarray(0, Math.min(prev.length, newLen)));
+  return next;
+}
+
 async function readAllDirectoryEntries(dirReader) {
   const out = [];
   while (true) {
     const batch = await new Promise((resolve, reject) => dirReader.readEntries(resolve, reject));
     if (!batch || batch.length === 0) break;
-    for (const entry of batch) out.push(entry);
+    for (let i = 0; i < batch.length; i++) out.push(batch[i]);
   }
   return out;
 }
 
-async function collectDroppedFiles(dataTransfer, onProgress) {
-  const items = dataTransfer && dataTransfer.items ? Array.from(dataTransfer.items) : [];
-  const hasEntryApi = items.length > 0 && typeof items[0].webkitGetAsEntry === 'function';
-  if (!hasEntryApi) {
-    return Array.from((dataTransfer && dataTransfer.files) || []);
+async function streamDroppedEntries(rootEntries, onBatch, isCancelled) {
+  // Breadth-first traversal with O(1) head-cursor queue & batched concurrency.
+  // Walks every file in the dropped tree with no hard count cap; caller applies
+  // live reservoir sampling & tracks true total files and total bytes.
+  const dirQueue = [];
+  const pendingFileEntries = [];
+  let head = 0;
+  let skippedDirs = 0;
+
+  for (let i = 0; i < rootEntries.length; i++) {
+    const e = rootEntries[i];
+    if (!e) continue;
+    if (e.isDirectory) dirQueue.push({ entry: e, prefix: e.name });
+    else if (e.isFile) pendingFileEntries.push({ entry: e, rel: e.name });
   }
-  const results = [];
-  const queue = [];
-  for (const item of items) {
-    if (item.kind !== 'file') continue;
-    const entry = item.webkitGetAsEntry();
-    if (entry) queue.push({ entry, prefix: '' });
+
+  let batchRaw = [];
+  let batchHandles = [];
+  let lastFlush = performance.now();
+
+  async function flushIfNeeded(force = false) {
+    if (batchRaw.length === 0) return;
+    const now = performance.now();
+    if (!force && batchRaw.length < STREAM_CHUNK_SIZE && (now - lastFlush) < STREAM_FLUSH_MS) return;
+    const r = batchRaw;
+    const h = batchHandles;
+    batchRaw = [];
+    batchHandles = [];
+    lastFlush = now;
+    onBatch(r, h);
+    await yieldFrame();
   }
-  while (queue.length > 0 && results.length < MAX_GALAXY_FILES) {
-    const { entry, prefix } = queue.shift();
-    if (entry.isFile) {
-      const file = await new Promise((resolve) => entry.file(resolve, () => resolve(null)));
-      if (file) {
-        try {
-          Object.defineProperty(file, '_relPath', { value: prefix ? `${prefix}/${file.name}` : file.name });
-        } catch { /* non-fatal */ }
-        results.push(file);
-        if (onProgress && results.length % 500 === 0) onProgress(results.length);
+
+  async function drainPendingFiles() {
+    while (pendingFileEntries.length > 0 && !isCancelled()) {
+      const slice = pendingFileEntries.splice(0, STREAM_CONCURRENCY);
+      const resolved = await Promise.all(
+        slice.map(({ entry, rel }) => new Promise((resolve) => {
+          entry.file(
+            (file) => resolve({ file, rel }),
+            () => resolve(null),
+          );
+        })),
+      );
+      for (let i = 0; i < resolved.length; i++) {
+        const item = resolved[i];
+        if (!item || !item.file) continue;
+        batchRaw.push(rawFromRelAndMeta(item.rel, item.file.size, item.file.lastModified, rootEntries.length === 1 && rootEntries[0].isDirectory));
+        batchHandles.push(item.file);
       }
-    } else if (entry.isDirectory) {
-      const nextPrefix = prefix ? `${prefix}/${entry.name}` : entry.name;
-      try {
-        const children = await readAllDirectoryEntries(entry.createReader());
-        for (const ch of children) queue.push({ entry: ch, prefix: nextPrefix });
-      } catch { /* skip unreadable directory */ }
+      await flushIfNeeded(false);
     }
   }
-  return results;
+
+  await drainPendingFiles();
+  while (head < dirQueue.length && !isCancelled()) {
+    const { entry, prefix } = dirQueue[head++];
+    if (head > 4096 && head * 2 > dirQueue.length) {
+      dirQueue.splice(0, head);
+      head = 0;
+    }
+    let children;
+    try {
+      children = await readAllDirectoryEntries(entry.createReader());
+    } catch {
+      skippedDirs++;
+      continue;
+    }
+    for (let i = 0; i < children.length; i++) {
+      const ch = children[i];
+      if (!ch) continue;
+      if (ch.isDirectory) {
+        dirQueue.push({ entry: ch, prefix: `${prefix}/${ch.name}` });
+      } else if (ch.isFile) {
+        pendingFileEntries.push({ entry: ch, rel: `${prefix}/${ch.name}` });
+      }
+    }
+    if (pendingFileEntries.length >= STREAM_CONCURRENCY * 2) {
+      await drainPendingFiles();
+    }
+  }
+  await drainPendingFiles();
+  await flushIfNeeded(true);
+  return { skippedDirs };
 }
 
-function createStarMaterial(pixelRatio) {
-  return new THREE.ShaderMaterial({
-    uniforms: {
-      uTime:       { value: 0.0 },
-      uOpacity:    { value: 1.0 },
-      uMorph:      { value: 1.0 },
-      uPixelRatio: { value: pixelRatio },
-      uPulse:      { value: 0.0 },
-      uStarTex:    { value: makeStarTex(128) },
-    },
-    vertexShader: `
-      attribute vec3 aTarget;
-      attribute float alpha;
-      attribute float aSize;
-      attribute float phase;
-      attribute float aFlag;
-      uniform float uTime;
-      uniform float uMorph;
-      uniform float uPixelRatio;
-      uniform float uPulse;
-      varying vec3 vColor;
-      varying float vAlpha;
-      varying float vFlag;
-      varying float vSpike;
-      void main() {
-        vColor = color;
-        vFlag = aFlag;
-        float twinkle = 0.86 + 0.14 * sin(uTime * 1.7 + phase * 6.28318);
-        float flagBoost = aFlag > 2.5 ? 1.85 : (aFlag > 1.5 ? 1.35 : (aFlag > 0.5 ? 1.15 : 1.0));
-        float pulseScale = 1.0 + uPulse * (0.28 + 0.45 * sin(phase * 12.56 + uTime * 6.0));
-        vAlpha = alpha * twinkle;
-        vSpike = clamp((aSize - 5.5) / 8.0, 0.0, 1.0);
-        vec3 pos = mix(position, aTarget, uMorph);
-        if (uPulse > 0.005) {
-          float plen = length(pos);
-          vec3 pdir = plen > 0.001 ? (pos / plen) : vec3(0.0, 1.0, 0.0);
-          pos += pdir * (uPulse * (0.4 + phase * 1.1));
-        }
-        vec4 mvPosition = modelViewMatrix * vec4(pos, 1.0);
-        float dist = max(1.0, -mvPosition.z);
-        float pt = aSize * flagBoost * pulseScale * uPixelRatio * (220.0 / dist);
-        gl_PointSize = clamp(pt, alpha > 0.01 ? 1.4 * uPixelRatio : 0.0, 72.0 * uPixelRatio);
-        gl_Position = projectionMatrix * mvPosition;
+async function streamDirectoryHandle(rootHandle, onBatch, isCancelled) {
+  // Modern File System Access API streaming walk — no "Upload X files" prompt,
+  // and stores lazy FileSystemFileHandles instead of keeping File blobs open.
+  const dirQueue = [{ handle: rootHandle, prefix: '' }];
+  let head = 0;
+  let skippedDirs = 0;
+  let batchRaw = [];
+  let batchHandles = [];
+  let pending = [];
+  let lastFlush = performance.now();
+
+  async function flushIfNeeded(force = false) {
+    if (batchRaw.length === 0) return;
+    const now = performance.now();
+    if (!force && batchRaw.length < STREAM_CHUNK_SIZE && (now - lastFlush) < STREAM_FLUSH_MS) return;
+    const r = batchRaw;
+    const h = batchHandles;
+    batchRaw = [];
+    batchHandles = [];
+    lastFlush = now;
+    onBatch(r, h);
+    await yieldFrame();
+  }
+
+  async function drainPending() {
+    while (pending.length > 0 && !isCancelled()) {
+      const slice = pending.splice(0, STREAM_CONCURRENCY);
+      const resolved = await Promise.all(
+        slice.map(async ({ handle, rel }) => {
+          try {
+            const f = await handle.getFile();
+            return { handle, rel, size: f.size, mtime: f.lastModified };
+          } catch {
+            return null;
+          }
+        }),
+      );
+      for (let i = 0; i < resolved.length; i++) {
+        const it = resolved[i];
+        if (!it) continue;
+        batchRaw.push(rawFromRelAndMeta(it.rel, it.size, it.mtime, false));
+        batchHandles.push(it.handle);
       }
-    `,
-    fragmentShader: `
-      uniform sampler2D uStarTex;
-      uniform float uOpacity;
-      uniform float uTime;
-      varying vec3 vColor;
-      varying float vAlpha;
-      varying float vFlag;
-      varying float vSpike;
-      void main() {
-        if (vAlpha <= 0.005 || uOpacity <= 0.005) discard;
-        vec2 uv = gl_PointCoord - vec2(0.5);
-        float r = length(uv);
-        if (r > 0.5) discard;
-        vec4 texel = texture2D(uStarTex, gl_PointCoord);
-        float glow = texel.r;
+      await flushIfNeeded(false);
+    }
+  }
 
-        // Subtle 4-point diffraction spikes on large or highlighted stars
-        float spikeAmt = max(vSpike * 0.65, vFlag > 0.5 ? 0.9 : 0.0);
-        float spike = 0.0;
-        if (spikeAmt > 0.02) {
-          float sx = exp(-abs(uv.y) * 34.0) * exp(-abs(uv.x) * 6.5);
-          float sy = exp(-abs(uv.x) * 34.0) * exp(-abs(uv.y) * 6.5);
-          spike = (sx + sy) * spikeAmt * 0.55;
+  while (head < dirQueue.length && !isCancelled()) {
+    const { handle, prefix } = dirQueue[head++];
+    if (head > 4096 && head * 2 > dirQueue.length) {
+      dirQueue.splice(0, head);
+      head = 0;
+    }
+    try {
+      for await (const [name, child] of handle.entries()) {
+        if (isCancelled()) break;
+        const rel = prefix ? `${prefix}/${name}` : name;
+        if (child.kind === 'directory') {
+          dirQueue.push({ handle: child, prefix: rel });
+        } else if (child.kind === 'file') {
+          pending.push({ handle: child, rel });
+          if (pending.length >= STREAM_CONCURRENCY * 2) {
+            await drainPending();
+          }
         }
-
-        // Crisp luminous ring on selected star (flag == 3)
-        float ring = 0.0;
-        if (vFlag > 2.5) {
-          float targetR = 0.36 + 0.04 * sin(uTime * 5.0);
-          float dr = (r - targetR) * 28.0;
-          ring = exp(-(dr * dr)) * 0.9;
-        }
-
-        float intensity = clamp(glow + spike + ring, 0.0, 1.5);
-        if (intensity < 0.01) discard;
-        vec3 col = mix(vColor, vec3(1.0, 0.97, 0.90), clamp(glow * glow * 0.65 + ring, 0.0, 0.85));
-        gl_FragColor = vec4(col * intensity, clamp(vAlpha * intensity * uOpacity, 0.0, 1.0));
       }
-    `,
-    transparent: true,
-    depthWrite: false,
-    vertexColors: true,
-    blending: THREE.AdditiveBlending,
-  });
+    } catch {
+      skippedDirs++;
+    }
+  }
+  await drainPending();
+  await flushIfNeeded(true);
+  return { skippedDirs };
 }
 
 export function createFileGalaxy(deps) {
@@ -249,7 +343,7 @@ export function createFileGalaxy(deps) {
   let coreGroup = null;
   let coreRing = null;
   let coreSprite = null;
-  let filePoints = null;
+  let engine = null;
   let edgeLines = null;
   let reticleMesh = null;
   let tetherLines = null;
@@ -257,6 +351,7 @@ export function createFileGalaxy(deps) {
   let dataset = null;
   let localFileMap = new Map();
   let folderIndex = new Map();
+  let folderIndexBuilt = false;
   let currentLayout = 'spiral';
   let layoutCache = new Map();
   let activePositions = null;
@@ -277,6 +372,16 @@ export function createFileGalaxy(deps) {
   let timePlayRaf = 0;
   let timePlayLast = 0;
 
+  let starBudget = MAX_GALAXY_FILES;
+  let userPickedBudget = false;
+  let localScanCaps = { local_scan: false, pick_folder: false, quick_paths: [] };
+  let activeStream = null; // { id, cancelled, abortCtrl, acc, startTs, merge, origin, label, knownTotal, lastHudTs }
+  let streamSeq = 0;
+  let galaxyRotationY = 0;
+  let currentGalaxyOpacity = 0;
+  let lastFrameTime = 0;
+  let lastPerfHudTs = 0;
+
   let labelsVisible = true;
   let edgesVisible = true;
   let autoOrbit = false;
@@ -289,6 +394,7 @@ export function createFileGalaxy(deps) {
   let searchSet = new Set();
   let searchCursor = 0;
   let dupesMode = false;
+  let dupesComputed = false;
   let dupesData = { groups: [], indexSet: new Set(), totalReclaimable: 0 };
 
   let loaded = false;
@@ -308,8 +414,6 @@ export function createFileGalaxy(deps) {
   let originalBackground = null;
   const savedFpsPos = new THREE.Vector3();
   const savedFpsQuat = new THREE.Quaternion();
-  const raycaster = new THREE.Raycaster();
-  const mouseNdc = new THREE.Vector2(-999, -999);
   const galKeys = new Set();
 
   // Audio-reactive preview state (only active when playing an audio file in inspector)
@@ -700,7 +804,7 @@ export function createFileGalaxy(deps) {
     mat.userData.__origOpacity = baseOp;
     edgeLines = new THREE.LineSegments(geom, mat);
     edgeLines.visible = edgesVisible;
-    if (filePoints) edgeLines.rotation.y = filePoints.rotation.y;
+    edgeLines.rotation.y = galaxyRotationY;
     galaxyGroup.add(edgeLines);
   }
 
@@ -711,7 +815,7 @@ export function createFileGalaxy(deps) {
       tetherLines.material.dispose();
       tetherLines = null;
     }
-    if (!filePoints || !activePositions || centerIdx < 0 || !neighborIndices || neighborIndices.length === 0) return;
+    if (!engine || !activePositions || centerIdx < 0 || !neighborIndices || neighborIndices.length === 0) return;
     const capped = neighborIndices.filter((i) => i !== centerIdx).slice(0, 32);
     if (capped.length === 0) return;
     const arr = new Float32Array(capped.length * 6);
@@ -731,7 +835,7 @@ export function createFileGalaxy(deps) {
       color: colorHex, transparent: true, opacity: 0.48,
       blending: THREE.AdditiveBlending, depthWrite: false,
     }));
-    tetherLines.rotation.y = filePoints.rotation.y;
+    tetherLines.rotation.y = galaxyRotationY;
     galaxyGroup.add(tetherLines);
   }
 
@@ -767,9 +871,22 @@ export function createFileGalaxy(deps) {
     }
   }
 
+  function getSiblings(dir) {
+    if (!dataset) return [];
+    if (!folderIndexBuilt) {
+      folderIndex = buildFolderIndex(dataset.files);
+      folderIndexBuilt = true;
+    }
+    return folderIndex.get(dir || '') || [];
+  }
+
   function getOrComputeLayout(name) {
     if (!dataset) return null;
     if (layoutCache.has(name)) return layoutCache.get(name);
+    if (dataset.files.length > 400_000 && layoutCache.size >= 2) {
+      const oldest = layoutCache.keys().next().value;
+      if (oldest !== undefined) layoutCache.delete(oldest);
+    }
     const res = computeLayout(dataset.files, name, dataset.meta);
     layoutCache.set(name, res);
     return res;
@@ -803,7 +920,7 @@ export function createFileGalaxy(deps) {
     if (!camera) return;
     const w = window.innerWidth;
     const h = window.innerHeight;
-    const rotY = filePoints ? filePoints.rotation.y : 0;
+    const rotY = galaxyRotationY;
     const cosY = Math.cos(rotY);
     const sinY = Math.sin(rotY);
     const placed = [];
@@ -832,29 +949,17 @@ export function createFileGalaxy(deps) {
   }
 
   function getStarWorldPos(idx, out) {
-    if (!filePoints || !activePositions || idx < 0) return null;
+    if (!engine || !activePositions || idx < 0) return null;
+    let morphT = 1.0;
     if (morphing && morphFrom) {
       const k = Math.min(1, (performance.now() - morphStart) / MORPH_DURATION_MS);
-      const e = k * k * (3 - 2 * k);
-      out.set(
-        morphFrom[idx * 3] + (activePositions[idx * 3] - morphFrom[idx * 3]) * e,
-        morphFrom[idx * 3 + 1] + (activePositions[idx * 3 + 1] - morphFrom[idx * 3 + 1]) * e,
-        morphFrom[idx * 3 + 2] + (activePositions[idx * 3 + 2] - morphFrom[idx * 3 + 2]) * e,
-      );
-    } else {
-      out.set(activePositions[idx * 3], activePositions[idx * 3 + 1], activePositions[idx * 3 + 2]);
+      morphT = k * k * (3 - 2 * k);
     }
-    return out.applyMatrix4(filePoints.matrixWorld);
+    return engine.getStarWorldPos(idx, out, morphFrom, morphT, activePositions);
   }
 
   function buildPointsFromDataset() {
-    if (filePoints) {
-      galaxyGroup.remove(filePoints);
-      filePoints.material?.uniforms?.uStarTex?.value?.dispose();
-      filePoints.geometry.dispose();
-      filePoints.material.dispose();
-      filePoints = null;
-    }
+    if (!engine) return;
     const files = dataset ? dataset.files : [];
     const n = files.length;
     layoutCache.clear();
@@ -873,6 +978,7 @@ export function createFileGalaxy(deps) {
     rebuildClusterLabelNodes();
 
     if (n === 0) {
+      engine.clear();
       baseLogSizes = new Float32Array(0);
       baseRgb = new Float32Array(0);
       updateTethers(-1, []);
@@ -892,45 +998,36 @@ export function createFileGalaxy(deps) {
     baseRgb = colRes.colors;
     renderColorLegend(colRes.legend);
 
-    const posCopy = new Float32Array(activePositions);
-    const tgtCopy = new Float32Array(activePositions);
-    const geom = new THREE.BufferGeometry();
-    geom.setAttribute('position', new THREE.BufferAttribute(posCopy, 3));
-    geom.setAttribute('aTarget', new THREE.BufferAttribute(tgtCopy, 3));
-    geom.setAttribute('color', new THREE.BufferAttribute(new Float32Array(n * 3), 3));
-    geom.setAttribute('alpha', new THREE.BufferAttribute(new Float32Array(n).fill(1), 1));
-    geom.setAttribute('aSize', new THREE.BufferAttribute(new Float32Array(n), 1));
-    geom.setAttribute('phase', new THREE.BufferAttribute(new Float32Array(n), 1));
-    geom.setAttribute('aFlag', new THREE.BufferAttribute(new Float32Array(n), 1));
-    const phaseArr = geom.getAttribute('phase').array;
-    for (let i = 0; i < n; i++) phaseArr[i] = Math.random();
-
-    const pr = Math.min(window.devicePixelRatio || 1, 2);
-    const mat = createStarMaterial(pr);
-    filePoints = new THREE.Points(geom, mat);
-    galaxyGroup.add(filePoints);
+    const arr = engine.ensureCapacity(n, { preserve: false });
+    engine.setCount(n);
+    arr.pos.set(activePositions.subarray(0, n * 3));
+    arr.tgt.set(activePositions.subarray(0, n * 3));
+    for (let i = 0; i < n; i++) arr.phase[i] = hash32(`ph:${i}:${files[i].n}`);
+    arr.birth.fill(0, 0, n);
+    engine.setMorph(1.0);
+    engine.setRotationY(galaxyRotationY);
+    engine.setOpacity(currentGalaxyOpacity);
+    engine.setVisible(Boolean(galaxyGroup?.visible));
+    engine.markDirty(0, n, DIRTY_ALL);
   }
 
   function updateVisibility() {
-    if (!dataset) return;
+    if (!dataset || !engine || activeStream) return;
     const files = dataset.files;
     const n = files.length;
     const origin = dataset.meta.origin ? ` · ${dataset.meta.origin}` : '';
     const statsEl = $('gs-stats');
 
-    if (!filePoints || n === 0) {
+    if (n === 0) {
       if (statsEl) statsEl.textContent = `0 / 0 stars · 0 B${origin}`;
       return;
     }
 
-    const alphaAttr = filePoints.geometry.getAttribute('alpha');
-    const colorAttr = filePoints.geometry.getAttribute('color');
-    const sizeAttr = filePoints.geometry.getAttribute('aSize');
-    const flagAttr = filePoints.geometry.getAttribute('aFlag');
-    const alphaArr = alphaAttr.array;
-    const colorArr = colorAttr.array;
-    const sizeArr = sizeAttr.array;
-    const flagArr = flagAttr.array;
+    const arr = engine.getArrays();
+    const alphaArr = arr.alpha;
+    const colorArr = arr.col;
+    const sizeArr = arr.size;
+    const flagArr = arr.flag;
 
     const minBytes = MIN_SIZE_STOPS[minSizeIdx]?.bytes || 0;
     const minM = dataset.meta.min_mtime || 0;
@@ -939,7 +1036,7 @@ export function createFileGalaxy(deps) {
     const cutoffMs = hasTimeFilter ? minM + (maxM - minM) * timeCutoffFrac : Infinity;
     const hasSearch = searchQuery.length > 0;
     const useDupes = dupesMode && dupesData.indexSet.size > 0;
-    const selectedSibs = selectedIndex >= 0 ? new Set(folderIndex.get(files[selectedIndex].dir || '') || []) : null;
+    const selectedSibs = selectedIndex >= 0 ? new Set(getSiblings(files[selectedIndex].dir || '')) : null;
     const cx = galaxyCenter.x, cz = galaxyCenter.z;
     const invMaxR = 1 / Math.max(1, galaxyRadius);
     const invMaxLog = 1 / Math.max(1, maxLogSize);
@@ -1025,13 +1122,13 @@ export function createFileGalaxy(deps) {
       }
     }
 
-    alphaAttr.needsUpdate = true;
-    colorAttr.needsUpdate = true;
-    sizeAttr.needsUpdate = true;
-    flagAttr.needsUpdate = true;
+    engine.markDirty(0, n, DIRTY_ALPHA | DIRTY_COL | DIRTY_SIZE | DIRTY_FLAG);
 
     if (statsEl) {
-      statsEl.textContent = `${visCount.toLocaleString()} / ${n.toLocaleString()} stars · ${formatBytes(visBytes)}${origin}`;
+      const total = dataset.meta.total_indexed || n;
+      const scannedBytes = dataset.meta.total_bytes_scanned || dataset.meta.total_bytes || 0;
+      const scannedNote = total > n ? ` (of ${total.toLocaleString()} · ${formatBytes(scannedBytes)})` : '';
+      statsEl.textContent = `${visCount.toLocaleString()} / ${n.toLocaleString()} stars · ${formatBytes(visBytes)}${scannedNote}${origin}`;
     }
   }
 
@@ -1039,14 +1136,18 @@ export function createFileGalaxy(deps) {
     const sub = $('galaxy-subtitle');
     if (!sub || !dataset) return;
     const n = dataset.files.length;
-    const total = dataset.meta.total_indexed;
-    const bytes = formatBytes(dataset.meta.total_bytes || 0);
+    const total = dataset.meta.total_indexed || n;
+    const sampledBytes = dataset.meta.total_bytes || 0;
+    const scannedBytes = dataset.meta.total_bytes_scanned || sampledBytes;
     const origin = dataset.meta.origin || '';
     const layoutLabel = (LAYOUT_META[currentLayout] && LAYOUT_META[currentLayout].label) || currentLayout;
     const countTxt = total > n
       ? `${n.toLocaleString()} of ${total.toLocaleString()} files`
       : `${n.toLocaleString()} files`;
-    sub.textContent = `${countTxt} · ${bytes} · ${origin} · ${layoutLabel}`;
+    const byteTxt = total > n && scannedBytes > sampledBytes
+      ? `${formatBytes(scannedBytes)} scanned`
+      : formatBytes(sampledBytes);
+    sub.textContent = `${countTxt} · ${byteTxt} · ${origin} · ${layoutLabel}`;
   }
 
   function renderColorLegend(legend) {
@@ -1092,11 +1193,24 @@ export function createFileGalaxy(deps) {
     });
   }
 
-  function renderDupesList() {
+  function renderDupesList({ force = false } = {}) {
     const btn = $('gs-dupes-btn');
     const root = $('gs-dupes-list');
     if (!dataset) return;
-    dupesData = findDuplicateGroups(dataset.files);
+    if (!dupesComputed && !force && dataset.files.length > LAZY_INDEX_THRESHOLD) {
+      dupesData = { groups: [], indexSet: new Set(), totalReclaimable: 0 };
+      if (btn) {
+        btn.textContent = 'Dupes: click to scan';
+        btn.classList.remove('active');
+        btn.disabled = false;
+      }
+      if (root) root.innerHTML = '';
+      return;
+    }
+    if (!dupesComputed || force) {
+      dupesData = findDuplicateGroups(dataset.files);
+      dupesComputed = true;
+    }
     if (btn) {
       btn.textContent = dupesData.groups.length > 0
         ? `Dupes: ${dupesData.groups.length} (${formatBytes(dupesData.totalReclaimable)})`
@@ -1130,8 +1244,10 @@ export function createFileGalaxy(deps) {
     activeSources.clear();
     const entries = Object.entries(dataset.meta.sources || {})
       .sort((a, b) => (b[1].sampled_files || 0) - (a[1].sampled_files || 0));
-    for (const [key, meta] of entries) {
-      activeSources.add(key);
+    for (let i = 0; i < entries.length; i++) activeSources.add(entries[i][0]);
+    const shown = entries.slice(0, MAX_SOURCE_TOGGLE_ROWS);
+    const frag = document.createDocumentFragment();
+    for (const [key, meta] of shown) {
       const row = document.createElement('label');
       row.className = 'gs-src-row';
       const cb = document.createElement('input');
@@ -1151,12 +1267,19 @@ export function createFileGalaxy(deps) {
       cnt.className = 'gs-src-count';
       cnt.textContent = `${Number(meta.sampled_files || 0).toLocaleString()} · ${formatBytes(meta.total_bytes || 0)}`;
       row.append(cb, dot, lbl, cnt);
-      root.appendChild(row);
+      frag.appendChild(row);
     }
+    if (entries.length > MAX_SOURCE_TOGGLE_ROWS) {
+      const more = document.createElement('div');
+      more.className = 'gs-result-more';
+      more.textContent = `Showing top ${MAX_SOURCE_TOGGLE_ROWS} of ${entries.length.toLocaleString()} sources (all enabled).`;
+      frag.appendChild(more);
+    }
+    root.appendChild(frag);
     root.querySelectorAll('.gs-src-cb').forEach((cb) => {
       cb.addEventListener('change', () => {
-        activeSources.clear();
-        root.querySelectorAll('.gs-src-cb').forEach((x) => { if (x.checked) activeSources.add(x.dataset.src); });
+        if (cb.checked) activeSources.add(cb.dataset.src);
+        else activeSources.delete(cb.dataset.src);
         updateVisibility();
       });
     });
@@ -1164,13 +1287,47 @@ export function createFileGalaxy(deps) {
 
   function setAllSources(checked) {
     const root = $('gs-source-toggles');
-    if (!root) return;
     activeSources.clear();
-    root.querySelectorAll('.gs-src-cb').forEach((cb) => {
-      cb.checked = checked;
-      if (checked) activeSources.add(cb.dataset.src);
-    });
+    if (checked && dataset) {
+      for (const k of Object.keys(dataset.meta.sources || {})) activeSources.add(k);
+    }
+    if (root) root.querySelectorAll('.gs-src-cb').forEach((cb) => { cb.checked = checked; });
     updateVisibility();
+  }
+
+  function updateEngineHud(info = (engine ? engine.getInfo() : null)) {
+    if (!info) return;
+    const badge = $('gs-eng-badge');
+    if (badge) {
+      badge.textContent = info.backend === 'webgpu' ? 'WebGPU' : 'WebGL2';
+      badge.classList.toggle('webgpu', info.backend === 'webgpu');
+      badge.title = info.webgpuReason || '';
+    }
+    const gpuEl = $('gs-eng-gpu');
+    if (gpuEl) {
+      const extra = info.backend === 'webgl2' && !info.webgpuSupported ? ' · WebGPU unavailable' : '';
+      gpuEl.textContent = `${info.gpuName}${extra}`;
+      gpuEl.title = `${info.gpuName}\n${info.webgpuReason || ''}`;
+    }
+    const wgBtn = $('gs-btn-webgpu');
+    if (wgBtn) wgBtn.title = info.webgpuReason || 'Use WebGPU instanced renderer';
+    document.querySelectorAll('[data-gal-backend]').forEach((b) => {
+      b.classList.toggle('active', b.dataset.galBackend === info.preferred);
+    });
+    document.querySelectorAll('[data-gal-budget]').forEach((b) => {
+      b.classList.toggle('active', Number(b.dataset.galBudget) === starBudget);
+    });
+    const lodCb = $('gs-auto-lod');
+    if (lodCb) lodCb.checked = Boolean(info.autoLod);
+  }
+
+  function updateEnginePerf() {
+    if (!engine) return;
+    const perfEl = $('gs-eng-perf');
+    if (!perfEl) return;
+    const info = engine.getInfo();
+    const lodTxt = info.lodStride > 1 ? ` · LOD 1/${info.lodStride}` : '';
+    perfEl.textContent = `${info.fps} FPS${lodTxt}`;
   }
 
   function syncToolbarAndPills() {
@@ -1179,6 +1336,9 @@ export function createFileGalaxy(deps) {
     });
     document.querySelectorAll('[data-gal-color]').forEach((b) => {
       b.classList.toggle('active', b.dataset.galColor === colorMode);
+    });
+    document.querySelectorAll('[data-gal-budget]').forEach((b) => {
+      b.classList.toggle('active', Number(b.dataset.galBudget) === starBudget);
     });
     $('gtb-labels')?.classList.toggle('active', labelsVisible);
     $('gtb-edges')?.classList.toggle('active', edgesVisible);
@@ -1230,6 +1390,15 @@ export function createFileGalaxy(deps) {
     timePlayRaf = requestAnimationFrame(tick);
   }
 
+  function defaultPointSizeForCount(n) {
+    if (n < 150) return 6.5;
+    if (n < 800) return 4.5;
+    if (n < 15_000) return 3.0;
+    if (n < 150_000) return 2.2;
+    if (n < 500_000) return 1.8;
+    return 1.5;
+  }
+
   function applyDataset(nextData, nextFileMap = new Map(), { recenter = false } = {}) {
     flyId++;
     stopTour();
@@ -1237,7 +1406,12 @@ export function createFileGalaxy(deps) {
     closeInspector();
     dataset = nextData;
     localFileMap = nextFileMap;
-    folderIndex = buildFolderIndex(dataset.files);
+    folderIndex = new Map();
+    folderIndexBuilt = false;
+    if (dataset.files.length <= LAZY_INDEX_THRESHOLD) {
+      folderIndex = buildFolderIndex(dataset.files);
+      folderIndexBuilt = true;
+    }
     hoveredIndex = -1;
     selectedIndex = -1;
     searchQuery = '';
@@ -1245,11 +1419,13 @@ export function createFileGalaxy(deps) {
     searchSet = new Set();
     searchCursor = 0;
     dupesMode = false;
+    dupesComputed = false;
+    dupesData = { groups: [], indexSet: new Set(), totalReclaimable: 0 };
     minSizeIdx = 0;
     timeCutoffFrac = 1.0;
 
     const n = dataset.files.length;
-    pointSize = n < 150 ? 6.5 : (n < 800 ? 4.5 : (n < 15_000 ? 3.0 : 2.2));
+    pointSize = defaultPointSizeForCount(n);
     densityPct = 100;
 
     const setVal = (id, v) => { const el = $(id); if (el) el.value = String(v); };
@@ -1279,12 +1455,12 @@ export function createFileGalaxy(deps) {
   }
 
   // ── Layout morphing & color mode ────────────────────────
-  function setLayout(name) {
-    if (!LAYOUT_ORDER.includes(name) || name === currentLayout) return;
+  function setLayout(name, { force = false } = {}) {
+    if (!LAYOUT_ORDER.includes(name) || (!force && name === currentLayout)) return;
     currentLayout = name;
     syncToolbarAndPills();
     updateSubtitle();
-    if (!dataset) return;
+    if (!dataset || activeStream) return;
 
     const next = getOrComputeLayout(name);
     if (!next) return;
@@ -1295,23 +1471,23 @@ export function createFileGalaxy(deps) {
     rebuildEdges(next.edges);
     rebuildClusterLabelNodes();
 
-    if (filePoints && dataset.files.length > 0) {
-      const posAttr = filePoints.geometry.getAttribute('position');
-      const tgtAttr = filePoints.geometry.getAttribute('aTarget');
-      // Bake any in-progress morph into `position` before starting the new morph
+    const n = dataset.files.length;
+    if (engine && n > 0) {
+      const arr = engine.getArrays();
       if (morphing && morphFrom) {
         const k = Math.min(1, (performance.now() - morphStart) / MORPH_DURATION_MS);
         const e = k * k * (3 - 2 * k);
-        const pArr = posAttr.array;
-        const tArr = tgtAttr.array;
-        for (let i = 0; i < pArr.length; i++) pArr[i] = pArr[i] + (tArr[i] - pArr[i]) * e;
+        const pArr = arr.pos;
+        const tArr = arr.tgt;
+        const len = n * 3;
+        for (let i = 0; i < len; i++) pArr[i] = pArr[i] + (tArr[i] - pArr[i]) * e;
       }
-      morphFrom = new Float32Array(posAttr.array);
-      tgtAttr.array.set(next.positions);
-      posAttr.needsUpdate = true;
-      tgtAttr.needsUpdate = true;
+      morphFrom = new Float32Array(n * 3);
+      morphFrom.set(arr.pos.subarray(0, n * 3));
+      arr.tgt.set(next.positions.subarray(0, n * 3));
+      engine.markDirty(0, n, DIRTY_POS | DIRTY_TGT);
       activePositions = next.positions;
-      filePoints.material.uniforms.uMorph.value = 0.0;
+      engine.setMorph(0.0);
       morphStart = performance.now();
       morphing = true;
     } else {
@@ -1326,7 +1502,7 @@ export function createFileGalaxy(deps) {
     if (!COLOR_ORDER.includes(mode) || mode === colorMode) return;
     colorMode = mode;
     syncToolbarAndPills();
-    if (!dataset) return;
+    if (!dataset || activeStream) return;
     const res = computeColors(dataset.files, colorMode, dataset.meta);
     baseRgb = res.colors;
     renderColorLegend(res.legend);
@@ -1338,6 +1514,11 @@ export function createFileGalaxy(deps) {
     searchQuery = String(q || '').trim();
     const resultsEl = $('galaxy-search-results');
     const navEl = $('gs-search-nav');
+    if (activeStream) {
+      if (resultsEl) resultsEl.innerHTML = '<div class="gs-result-more">Finish or Stop streaming to search…</div>';
+      if (navEl) navEl.style.display = 'none';
+      return;
+    }
     if (!dataset || !searchQuery) {
       searchIndices = [];
       searchSet = new Set();
@@ -1449,7 +1630,7 @@ export function createFileGalaxy(deps) {
 
   function toggleTour() {
     if (tourTimer) { stopTour(); showToast('Warp Tour stopped', 'info'); return; }
-    if (!dataset || dataset.files.length === 0) return;
+    if (!dataset || dataset.files.length === 0 || activeStream) return;
     // Mix largest files with sampled spread across the galaxy
     const picks = new Set(getTopLargest(dataset.files, 10).map((t) => t.idx));
     const n = dataset.files.length;
@@ -1512,26 +1693,60 @@ export function createFileGalaxy(deps) {
     const myTok = previewToken;
     box.innerHTML = '';
 
-    const localFile = localFileMap.get(idx);
+    const handleOrFile = localFileMap.get(idx);
+    const hasNativeRoot = Boolean(fileMeta._rootId && localScanCaps.local_scan);
     const kind = detectPreviewKind(fileMeta.ext, fileMeta.n);
-    if (!localFile) {
-      box.innerHTML = '<div class="gi-note">Metadata only (loaded from index JSON). Scan the folder locally to preview code, images, audio, or video — nothing leaves your device.</div>';
+    if (!handleOrFile && !hasNativeRoot) {
+      box.innerHTML = '<div class="gi-note">Metadata only (loaded from index JSON). Scan or stream the folder locally to preview code, images, audio, or video — nothing leaves your device.</div>';
       return;
     }
+
+    let localFile = null;
+    let nativeUrl = null;
+    if (handleOrFile) {
+      if (typeof handleOrFile.getFile === 'function') {
+        box.innerHTML = '<div class="gi-note">Opening local file handle…</div>';
+        try {
+          localFile = await handleOrFile.getFile();
+          if (myTok !== previewToken) return;
+          box.innerHTML = '';
+        } catch (err) {
+          if (myTok !== previewToken) return;
+          box.innerHTML = `<div class="gi-note">Could not open file: ${escapeHtml(err.message)}</div>`;
+          return;
+        }
+      } else {
+        localFile = handleOrFile;
+      }
+    } else if (hasNativeRoot) {
+      const rel = fileMeta._relPath || fileMeta.p;
+      nativeUrl = `${apiBase}/api/galaxy/local-file?root_id=${encodeURIComponent(fileMeta._rootId)}&rel=${encodeURIComponent(rel)}`;
+    }
+
     if (kind === 'text') {
       box.innerHTML = '<div class="gi-note">Reading local preview…</div>';
       try {
-        const text = await localFile.slice(0, TEXT_PREVIEW_BYTES).text();
+        let text = '';
+        let totalSize = fileMeta.s || 0;
+        if (localFile) {
+          text = await localFile.slice(0, TEXT_PREVIEW_BYTES).text();
+          totalSize = localFile.size;
+        } else {
+          const resp = await fetch(`${nativeUrl}&max_bytes=${TEXT_PREVIEW_BYTES}`);
+          if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+          const buf = await resp.arrayBuffer();
+          text = new TextDecoder('utf-8', { fatal: false }).decode(buf);
+        }
         if (myTok !== previewToken) return;
         const pre = document.createElement('pre');
         pre.className = 'gi-code';
         pre.textContent = text;
         box.innerHTML = '';
         box.appendChild(pre);
-        if (localFile.size > TEXT_PREVIEW_BYTES) {
+        if (totalSize > TEXT_PREVIEW_BYTES) {
           const note = document.createElement('div');
           note.className = 'gi-note';
-          note.textContent = `Showing first ${formatBytes(TEXT_PREVIEW_BYTES)} of ${formatBytes(localFile.size)}.`;
+          note.textContent = `Showing first ${formatBytes(TEXT_PREVIEW_BYTES)} of ${formatBytes(totalSize)}.`;
           box.appendChild(note);
         }
       } catch (err) {
@@ -1539,16 +1754,16 @@ export function createFileGalaxy(deps) {
         box.innerHTML = `<div class="gi-note">Could not read preview: ${escapeHtml(err.message)}</div>`;
       }
     } else if (kind === 'image') {
-      const url = URL.createObjectURL(localFile);
-      previewObjUrl = url;
+      const url = localFile ? URL.createObjectURL(localFile) : nativeUrl;
+      if (localFile) previewObjUrl = url;
       const img = document.createElement('img');
       img.className = 'gi-media';
       img.alt = fileMeta.n;
       img.src = url;
       box.appendChild(img);
     } else if (kind === 'audio') {
-      const url = URL.createObjectURL(localFile);
-      previewObjUrl = url;
+      const url = localFile ? URL.createObjectURL(localFile) : nativeUrl;
+      if (localFile) previewObjUrl = url;
       const audio = document.createElement('audio');
       audio.controls = true;
       audio.src = url;
@@ -1563,8 +1778,8 @@ export function createFileGalaxy(deps) {
       cap.textContent = 'Press play to pulse the entire File Galaxy live to this track (100% local).';
       box.append(audio, cap);
     } else if (kind === 'video') {
-      const url = URL.createObjectURL(localFile);
-      previewObjUrl = url;
+      const url = localFile ? URL.createObjectURL(localFile) : nativeUrl;
+      if (localFile) previewObjUrl = url;
       const vid = document.createElement('video');
       vid.controls = true;
       vid.muted = true;
@@ -1591,7 +1806,7 @@ export function createFileGalaxy(deps) {
     if (!fromTour) stopTour();
     selectedIndex = idx;
     const f = dataset.files[idx];
-    const sibs = folderIndex.get(f.dir || '') || [];
+    const sibs = getSiblings(f.dir || '');
     const dupeKey = `${f.n.toLowerCase()}|${f.s}`;
     const dupeGroup = dupesMode ? dupesData.groups.find((g) => g.key === dupeKey) : null;
     updateTethers(idx, dupeGroup ? dupeGroup.indices : sibs, dupeGroup ? '#ff7b9c' : '#5ce1e6');
@@ -1651,7 +1866,7 @@ export function createFileGalaxy(deps) {
     if (!dataset || selectedIndex < 0) return;
     if (searchIndices.length > 0) { stepSearch(delta); return; }
     const f = dataset.files[selectedIndex];
-    const sibs = folderIndex.get(f.dir || '') || [];
+    const sibs = getSiblings(f.dir || '');
     if (sibs.length < 2) return;
     const pos = sibs.indexOf(selectedIndex);
     const nextIdx = sibs[(pos + delta + sibs.length) % sibs.length];
@@ -1684,6 +1899,7 @@ export function createFileGalaxy(deps) {
   // ── Data ingestion (fetch, folder, merge, JSON, drop, export) ──
   async function loadBuiltinData(tid, { force = false } = {}) {
     if (loaded && !force) return;
+    stopActiveStream({ keep: false });
     if (abortCtrl) { try { abortCtrl.abort(); } catch { /* ignore */ } }
     const ctrl = new AbortController();
     abortCtrl = ctrl;
@@ -1701,7 +1917,7 @@ export function createFileGalaxy(deps) {
       if (tid !== undefined && tid !== transitionId) return;
       if (status) status.textContent = 'Rendering galactic disk…';
       if (fill) fill.style.width = '82%';
-      applyDataset(normalizeDataset(raw, 'Neural-Sim'), new Map(), { recenter: force });
+      applyDataset(normalizeDataset(raw, 'Neural-Sim', null, null, starBudget), new Map(), { recenter: force });
       if (fill) fill.style.width = '100%';
       loaded = true;
     } catch (err) {
@@ -1713,51 +1929,609 @@ export function createFileGalaxy(deps) {
     }
   }
 
-  async function ingestFileList(fileList, { merge = false } = {}) {
-    const prepared = rawEntriesFromFileList(fileList);
-    if (!prepared) return;
-    const loading = $('galaxy-loading');
-    const status = $('gl-status');
-    const fill = $('gl-fill');
-    if (loading && prepared.list.length > 2000) loading.classList.add('visible');
-    try {
-      if (status) status.textContent = `Indexing ${prepared.list.length.toLocaleString()} local files…`;
-      if (fill) fill.style.width = '45%';
-      await new Promise((r) => requestAnimationFrame(r));
-      const nextMap = new Map();
-      const normalized = normalizeDataset(prepared.raw, prepared.rootName, nextMap, prepared.list);
-      if (fill) fill.style.width = '85%';
-      await new Promise((r) => requestAnimationFrame(r));
-      if (merge && dataset && dataset.files.length > 0) {
-        const merged = mergeDatasets(dataset, normalized, localFileMap, nextMap);
-        applyDataset(merged.dataset, merged.fileMap, { recenter: true });
-        showToast(`Merged ${normalized.files.length.toLocaleString()} files from ${prepared.rootName} (${merged.dataset.files.length.toLocaleString()} total).`, 'success');
-      } else {
-        applyDataset(normalized, nextMap, { recenter: true });
-        const cappedNote = prepared.list.length > MAX_GALAXY_FILES
-          ? `Sampled ${MAX_GALAXY_FILES.toLocaleString()} of ${prepared.list.length.toLocaleString()} files from ${prepared.rootName}.`
-          : `Loaded ${normalized.files.length.toLocaleString()} files from ${prepared.rootName} (local only).`;
-        showToast(cappedNote, 'success');
+  // ── Live chunked streaming pipeline (v3) ────────────────
+  function renderNativePanel() {
+    const panel = $('gs-native-panel');
+    if (!panel) return;
+    const enabled = Boolean(localScanCaps && localScanCaps.local_scan);
+    panel.classList.toggle('visible', enabled);
+    if (!enabled) return;
+    const browseBtn = $('gs-native-browse');
+    if (browseBtn) browseBtn.style.display = localScanCaps.pick_folder ? '' : 'none';
+    const qRoot = $('gs-quick-paths');
+    if (qRoot) {
+      qRoot.innerHTML = '';
+      for (const item of (localScanCaps.quick_paths || [])) {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'gs-qpath';
+        b.textContent = item.label;
+        b.title = item.path;
+        b.addEventListener('click', () => {
+          const inp = $('gs-native-path');
+          if (inp) inp.value = item.path;
+        });
+        qRoot.appendChild(b);
       }
-      loaded = true;
-    } finally {
-      loading?.classList.remove('visible');
     }
+  }
+
+  async function loadLocalCapabilities() {
+    try {
+      const resp = await fetch(`${apiBase}/api/galaxy/capabilities`, { cache: 'no-store' });
+      if (!resp.ok) return;
+      const data = await resp.json();
+      if (data && typeof data === 'object') {
+        localScanCaps = data;
+        renderNativePanel();
+      }
+    } catch {
+      // Static-site / offline without local backend — browser streaming still works.
+    }
+  }
+
+  function updateStreamBanner(stream, force = false) {
+    if (!stream) return;
+    const now = performance.now();
+    if (!force && now - stream.lastHudTs < 110) return;
+    stream.lastHudTs = now;
+    const st = stream.acc.getStats();
+    const elapsedSec = Math.max(0.05, (now - stream.startTs) / 1000);
+    const rate = Math.round(st.totalSeen / elapsedSec);
+    const titleEl = $('gsb-title');
+    const detailEl = $('gsb-detail');
+    const fillEl = $('gsb-fill');
+    const verb = stream.merge ? 'Merging' : 'Streaming';
+    if (titleEl) titleEl.textContent = `${verb} ${stream.origin} · ${stream.label}`;
+    if (detailEl) {
+      const renderedTxt = st.sampled
+        ? `${st.sampledCount.toLocaleString()} rendered (even sample) of ${st.totalSeen.toLocaleString()} scanned`
+        : `${st.totalSeen.toLocaleString()} files`;
+      detailEl.textContent = `${renderedTxt} · ${formatBytes(st.totalBytesScanned)} · ${rate.toLocaleString()}/s`;
+    }
+    if (fillEl) {
+      if (stream.knownTotal > 0) {
+        fillEl.classList.remove('indeterminate');
+        const pct = Math.min(100, (st.totalSeen / stream.knownTotal) * 100);
+        fillEl.style.width = `${pct.toFixed(1)}%`;
+      } else {
+        fillEl.classList.add('indeterminate');
+        fillEl.style.width = '';
+      }
+    }
+    const sub = $('galaxy-subtitle');
+    if (sub) {
+      sub.textContent = `${verb} ${st.totalSeen.toLocaleString()} files · ${formatBytes(st.totalBytesScanned)} · ${stream.origin}`;
+    }
+    const statsEl = $('gs-stats');
+    if (statsEl) {
+      statsEl.textContent = `${st.sampledCount.toLocaleString()} stars live · ${st.totalSeen.toLocaleString()} scanned · ${formatBytes(st.totalBytesScanned)}`;
+    }
+  }
+
+  function stopActiveStream({ keep = true } = {}) {
+    if (!activeStream) return false;
+    activeStream.cancelled = true;
+    activeStream.keepOnCancel = keep;
+    if (activeStream.abortCtrl) {
+      try { activeStream.abortCtrl.abort(); } catch { /* ignore */ }
+    }
+    if (!keep) {
+      $('galaxy-stream-bar')?.classList.remove('visible');
+      activeStream = null;
+    }
+    return true;
+  }
+
+  function startStreamSession({ origin, merge = false, rootId = '', label = 'chunked', knownTotal = 0 }) {
+    stopActiveStream({ keep: false });
+    flyId++;
+    stopTour();
+    stopTimePlay();
+    closeInspector();
+    morphing = false;
+    morphFrom = null;
+    layoutCache.clear();
+    hoveredIndex = -1;
+    selectedIndex = -1;
+    searchQuery = '';
+    searchIndices = [];
+    searchSet = new Set();
+    searchCursor = 0;
+    dupesMode = false;
+    dupesComputed = false;
+    dupesData = { groups: [], indexSet: new Set(), totalReclaimable: 0 };
+    if ($('galaxy-tooltip')) $('galaxy-tooltip').classList.remove('visible');
+
+    const effectiveBudget = Math.max(
+      10_000,
+      Math.min(engine ? engine.getInfo().maxStars : ABSOLUTE_MAX_STARS, starBudget),
+    );
+    const useMerge = Boolean(merge && dataset && dataset.files.length > 0);
+    const acc = createStreamingAccumulator({
+      maxStars: effectiveBudget,
+      origin,
+      rootId,
+      baseDataset: useMerge ? dataset : null,
+      baseFileMap: useMerge ? localFileMap : null,
+      seed: (Date.now() ^ (++streamSeq * 2654435761)) >>> 0,
+    });
+
+    const stream = {
+      id: streamSeq,
+      cancelled: false,
+      keepOnCancel: true,
+      abortCtrl: new AbortController(),
+      acc,
+      startTs: performance.now(),
+      merge: useMerge,
+      origin,
+      label,
+      knownTotal,
+      lastHudTs: 0,
+      skippedDirs: 0,
+      hadIncoming: false,
+      prevDataset: dataset,
+      prevFileMap: localFileMap,
+    };
+    activeStream = stream;
+
+    if (!useMerge) {
+      activeSources.clear();
+      pointSize = 2.4;
+      densityPct = 100;
+      minSizeIdx = 0;
+      timeCutoffFrac = 1.0;
+      maxLogSize = 7; // Smooth initial scale (~10 MB) — re-normalized on finalize
+      galaxyCenter.set(0, 0, 0);
+      galaxyRadius = 72;
+      activeClusters = [];
+      rebuildNebulae(galaxyCenter, galaxyRadius);
+      styleCoreForLayout();
+      rebuildEdges(null);
+      rebuildClusterLabelNodes();
+      updateTethers(-1, []);
+      if (reticleMesh) reticleMesh.visible = false;
+      if (engine) {
+        engine.clear();
+        const arr = engine.ensureCapacity(Math.min(effectiveBudget, 32_768), { preserve: false });
+        activePositions = new Float32Array(arr.capacity * 3);
+        baseLogSizes = new Float32Array(arr.capacity);
+        baseRgb = new Float32Array(arr.capacity * 3);
+        engine.setMorph(1.0);
+        engine.setRotationY(galaxyRotationY);
+        engine.setOpacity(1.0);
+        currentGalaxyOpacity = 1.0;
+        engine.setVisible(true);
+      }
+      if (getMode() === 'galaxy') setCameraPreset('overview', { instant: false });
+    } else if (engine) {
+      const cap = engine.getCapacity();
+      activePositions = growFloat32(activePositions, cap * 3);
+      baseLogSizes = growFloat32(baseLogSizes, cap);
+      baseRgb = growFloat32(baseRgb, cap * 3);
+      rebuildEdges(null);
+    }
+
+    $('galaxy-stream-bar')?.classList.add('visible');
+    updateStreamBanner(stream, true);
+    return stream;
+  }
+
+  function writeStreamSlot(idx, f, acc, arr, nowSec, invMaxLog, minM, maxM, maxDepth) {
+    const i3 = idx * 3;
+    computeStreamingSpiralPos(f.x, f.y, f.z, arr.pos, i3);
+    arr.tgt[i3] = arr.pos[i3];
+    arr.tgt[i3 + 1] = arr.pos[i3 + 1];
+    arr.tgt[i3 + 2] = arr.pos[i3 + 2];
+    activePositions[i3] = arr.pos[i3];
+    activePositions[i3 + 1] = arr.pos[i3 + 1];
+    activePositions[i3 + 2] = arr.pos[i3 + 2];
+
+    const ls = Math.log10((f.s || 1) + 1);
+    baseLogSizes[idx] = ls;
+    const srcRgb = acc.getSourceRgb(f.src);
+    computeSingleFileColor(f, colorMode, srcRgb, Math.max(1, 1 / invMaxLog), minM, maxM, maxDepth, baseRgb, i3);
+    arr.col[i3] = baseRgb[i3];
+    arr.col[i3 + 1] = baseRgb[i3 + 1];
+    arr.col[i3 + 2] = baseRgb[i3 + 2];
+    arr.size[idx] = pointSize * (0.5 + Math.min(1.15, ls * invMaxLog) * 2.1);
+    arr.alpha[idx] = 0.9;
+    arr.phase[idx] = hash32(`ph:${idx}:${f.n}`);
+    arr.flag[idx] = 0;
+    arr.birth[idx] = nowSec;
+  }
+
+  function pushStreamBatch(stream, rawItems, handles = null, replacements = null, serverStats = null) {
+    if (!stream || activeStream !== stream || !engine) return;
+    if ((rawItems && rawItems.length > 0) || (replacements && replacements.length > 0)) {
+      stream.hadIncoming = true;
+    }
+    const res = stream.acc.pushBatch(rawItems, handles, replacements, serverStats);
+    for (let i = 0; i < res.newSources.length; i++) activeSources.add(res.newSources[i]);
+
+    const files = stream.acc.files;
+    const n = files.length;
+    if (n > 0) {
+      pointSize = defaultPointSizeForCount(n);
+      const arr = engine.ensureCapacity(n, { preserve: true });
+      if (activePositions.length < arr.capacity * 3) {
+        activePositions = growFloat32(activePositions, arr.capacity * 3);
+        baseLogSizes = growFloat32(baseLogSizes, arr.capacity);
+        baseRgb = growFloat32(baseRgb, arr.capacity * 3);
+      }
+      const st = stream.acc.getStats();
+      maxLogSize = Math.max(maxLogSize, Math.log10((st.maxSize || 1) + 1));
+      const invMaxLog = 1 / Math.max(1, maxLogSize);
+      const nowSec = lastFrameTime > 0 ? lastFrameTime : (performance.now() * 0.001);
+
+      if (res.appendedCount > 0) {
+        const end = res.appendedStart + res.appendedCount;
+        for (let i = res.appendedStart; i < end; i++) {
+          writeStreamSlot(i, files[i], stream.acc, arr, nowSec, invMaxLog, st.minMtime, st.maxMtime, st.maxDepth);
+        }
+        engine.markDirty(res.appendedStart, res.appendedCount, DIRTY_ALL);
+      }
+      if (res.replacedSlots.length > 0) {
+        for (let k = 0; k < res.replacedSlots.length; k++) {
+          const slot = res.replacedSlots[k];
+          writeStreamSlot(slot, files[slot], stream.acc, arr, nowSec, invMaxLog, st.minMtime, st.maxMtime, st.maxDepth);
+          engine.markDirty(slot, 1, DIRTY_ALL);
+        }
+      }
+      engine.setCount(n);
+    }
+    updateStreamBanner(stream, false);
+  }
+
+  function finishStreamSession(stream, { skippedDirs = 0, errorMsg = '' } = {}) {
+    if (!stream || activeStream !== stream) return;
+    $('galaxy-stream-bar')?.classList.remove('visible');
+    const wasCancelled = stream.cancelled;
+    const keep = !wasCancelled || stream.keepOnCancel;
+    activeStream = null;
+    if (!keep) return;
+
+    const { dataset: finalData, fileMap: finalMap } = stream.acc.finalize();
+    const n = finalData.files.length;
+    if (n === 0 && !stream.merge) {
+      if (stream.prevDataset) {
+        applyDataset(stream.prevDataset, stream.prevFileMap || new Map(), { recenter: false });
+      }
+      showToast(errorMsg || 'No readable files found in that folder.', errorMsg ? 'error' : 'info');
+      return;
+    }
+
+    dataset = finalData;
+    localFileMap = finalMap;
+    loaded = true;
+    folderIndex = new Map();
+    folderIndexBuilt = false;
+    if (n <= LAZY_INDEX_THRESHOLD) {
+      folderIndex = buildFolderIndex(dataset.files);
+      folderIndexBuilt = true;
+    }
+    pointSize = defaultPointSizeForCount(n);
+    densityPct = 100;
+    minSizeIdx = 0;
+    timeCutoffFrac = 1.0;
+
+    const setVal = (id, v) => { const el = $(id); if (el) el.value = String(v); };
+    const setTxt = (id, v) => { const el = $(id); if (el) el.textContent = String(v); };
+    setVal('gs-density', 100); setTxt('gs-density-val', '100%');
+    setVal('gs-size', pointSize); setTxt('gs-size-val', pointSize);
+    setVal('gs-minsize', 0); setTxt('gs-minsize-val', MIN_SIZE_STOPS[0].label);
+    setVal('galaxy-search', '');
+    if ($('galaxy-search-results')) $('galaxy-search-results').innerHTML = '';
+    if ($('gs-search-nav')) $('gs-search-nav').style.display = 'none';
+
+    maxLogSize = 1;
+    if (baseLogSizes.length < n) baseLogSizes = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      const ls = Math.log10((dataset.files[i].s || 1) + 1);
+      baseLogSizes[i] = ls;
+      if (ls > maxLogSize) maxLogSize = ls;
+    }
+
+    const colRes = computeColors(dataset.files, colorMode, dataset.meta);
+    baseRgb = colRes.colors;
+    renderColorLegend(colRes.legend);
+
+    // Keep the already-streamed spiral positions live with zero reload flash
+    const posView = activePositions ? activePositions.subarray(0, n * 3) : new Float32Array(n * 3);
+    const bounds = computeBoundsAndClusters(dataset.files, posView, dataset.meta);
+    const edges = buildSiblingEdges(dataset.files, posView);
+    const spiralLayout = { positions: new Float32Array(posView), edges, ...bounds };
+    layoutCache.clear();
+    layoutCache.set('spiral', spiralLayout);
+    activePositions = spiralLayout.positions;
+    galaxyCenter.set(...bounds.center);
+    galaxyRadius = bounds.radius;
+    activeClusters = bounds.clusters;
+    styleCoreForLayout();
+    rebuildEdges(edges);
+    rebuildClusterLabelNodes();
+
+    populateSourceToggles();
+    renderStorageBar();
+    renderTopLargest();
+    renderDupesList();
+    updateTimeSliceUI();
+    updateVisibility();
+    updateSubtitle();
+    syncToolbarAndPills();
+
+    if (currentLayout !== 'spiral' && n > 0) {
+      setLayout(currentLayout, { force: true });
+    }
+
+    const elapsedSec = Math.max(0.05, (performance.now() - stream.startTs) / 1000);
+    const total = dataset.meta.total_indexed || n;
+    const scannedBytes = dataset.meta.total_bytes_scanned || dataset.meta.total_bytes || 0;
+    const skipNote = skippedDirs > 0 ? ` · skipped ${skippedDirs.toLocaleString()} protected folder(s)` : '';
+    const stopNote = wasCancelled ? 'Stopped early — kept ' : '';
+    if (errorMsg) {
+      showToast(`${errorMsg} Kept ${n.toLocaleString()} stars.`, 'error');
+    } else if (total > n) {
+      showToast(
+        `${stopNote}Sampled ${n.toLocaleString()} of ${total.toLocaleString()} files (${formatBytes(scannedBytes)} scanned) in ${elapsedSec.toFixed(1)}s${skipNote}.`,
+        'success',
+      );
+    } else {
+      showToast(
+        `${stopNote}${stream.merge ? 'Merged' : 'Streamed'} ${n.toLocaleString()} files (${formatBytes(scannedBytes)}) in ${elapsedSec.toFixed(1)}s${skipNote}.`,
+        'success',
+      );
+    }
+  }
+
+  async function ingestFileList(fileList, { merge = false } = {}) {
+    const list = Array.from(fileList || []);
+    if (list.length === 0) return;
+    const firstRel = (list[0].webkitRelativePath || list[0]._relPath || list[0].name).replace(/\\/g, '/');
+    const rootName = firstRel.includes('/') ? firstRel.split('/')[0] : 'Local folder';
+    const hasRoot = firstRel.includes('/');
+    const stream = startStreamSession({
+      origin: rootName,
+      merge,
+      label: 'chunked',
+      knownTotal: list.length,
+    });
+    const CHUNK = 6_000;
+    try {
+      for (let i = 0; i < list.length && !stream.cancelled && activeStream === stream; i += CHUNK) {
+        const end = Math.min(list.length, i + CHUNK);
+        const batchRaw = new Array(end - i);
+        const batchHandles = new Array(end - i);
+        for (let j = i; j < end; j++) {
+          const f = list[j];
+          const rel = f.webkitRelativePath || f._relPath || f.name;
+          batchRaw[j - i] = rawFromRelAndMeta(rel, f.size, f.lastModified, hasRoot);
+          batchHandles[j - i] = f;
+        }
+        pushStreamBatch(stream, batchRaw, batchHandles);
+        await yieldFrame();
+      }
+      finishStreamSession(stream);
+    } catch (err) {
+      finishStreamSession(stream, { errorMsg: `Folder scan failed: ${err?.message || err}.` });
+    }
+  }
+
+  async function ingestDirectoryHandle(dirHandle, { merge = false } = {}) {
+    if (!dirHandle) return;
+    const stream = startStreamSession({
+      origin: dirHandle.name || 'Local folder',
+      merge,
+      label: 'live browser stream',
+    });
+    try {
+      const { skippedDirs } = await streamDirectoryHandle(
+        dirHandle,
+        (raw, handles) => pushStreamBatch(stream, raw, handles),
+        () => stream.cancelled || activeStream !== stream,
+      );
+      finishStreamSession(stream, { skippedDirs });
+    } catch (err) {
+      finishStreamSession(stream, { errorMsg: `Directory stream failed: ${err?.message || err}.` });
+    }
+  }
+
+  async function ingestDroppedEntries(entries, { merge = false } = {}) {
+    if (!entries || entries.length === 0) return;
+    const rootName = entries.length === 1
+      ? (entries[0].name || 'Dropped folder')
+      : `${entries.length} dropped items`;
+    const stream = startStreamSession({
+      origin: rootName,
+      merge,
+      label: 'live drop stream',
+    });
+    try {
+      const { skippedDirs } = await streamDroppedEntries(
+        entries,
+        (raw, handles) => pushStreamBatch(stream, raw, handles),
+        () => stream.cancelled || activeStream !== stream,
+      );
+      finishStreamSession(stream, { skippedDirs });
+    } catch (err) {
+      finishStreamSession(stream, { errorMsg: `Drop stream failed: ${err?.message || err}.` });
+    }
+  }
+
+  async function ingestNativeFolder(folderPath, { merge = false } = {}) {
+    const clean = String(folderPath || '').trim().replace(/^["']|["']$/g, '');
+    if (!clean) {
+      showToast('Enter a folder path or click Browse first.', 'info');
+      return;
+    }
+    if (!localScanCaps.local_scan) {
+      showToast('Native local drive streaming is only available when running locally on 127.0.0.1.', 'info');
+      return;
+    }
+    const skipSystem = Boolean($('gs-skip-system')?.checked);
+    const effectiveBudget = Math.max(
+      10_000,
+      Math.min(engine ? engine.getInfo().maxStars : ABSOLUTE_MAX_STARS, starBudget),
+    );
+    const ctrl = new AbortController();
+    let resp;
+    try {
+      resp = await fetch(`${apiBase}/api/galaxy/scan-stream`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          path: clean,
+          max_stars: effectiveBudget,
+          chunk_size: STREAM_CHUNK_SIZE,
+          skip_system: skipSystem,
+        }),
+        signal: ctrl.signal,
+      });
+    } catch (err) {
+      showToast(`Could not start local stream: ${err?.message || err}`, 'error');
+      return;
+    }
+    if (!resp.ok || !resp.body) {
+      let detail = `HTTP ${resp.status}`;
+      try {
+        const j = await resp.json();
+        if (j && j.detail) detail = j.detail;
+      } catch { /* ignore */ }
+      showToast(`Could not scan folder: ${detail}`, 'error');
+      return;
+    }
+
+    let stream = null;
+    let skippedDirs = 0;
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let leftover = '';
+    try {
+      while (true) {
+        if (stream && (stream.cancelled || activeStream !== stream)) {
+          try { await reader.cancel(); } catch { /* ignore */ }
+          break;
+        }
+        const { value, done } = await reader.read();
+        if (done) break;
+        leftover += decoder.decode(value, { stream: true });
+        let nl = leftover.indexOf('\n');
+        let flushedThisRead = false;
+        while (nl >= 0) {
+          const line = leftover.slice(0, nl).trim();
+          leftover = leftover.slice(nl + 1);
+          nl = leftover.indexOf('\n');
+          if (!line) continue;
+          let msg;
+          try { msg = JSON.parse(line); } catch { continue; }
+          if (msg.t === 'meta') {
+            stream = startStreamSession({
+              origin: msg.root_name || clean,
+              merge,
+              rootId: msg.root_id || '',
+              label: 'OS-native stream',
+            });
+            stream.abortCtrl = ctrl;
+          } else if (msg.t === 'c' && stream) {
+            const appends = Array.isArray(msg.a) ? msg.a.map(compactTupleToRaw) : null;
+            const reps = Array.isArray(msg.r) && msg.r.length > 0
+              ? msg.r.map((it) => ({ slot: it[0], raw: compactTupleToRaw([it[1], it[2], it[3]]) }))
+              : null;
+            skippedDirs = Number(msg.skipped) || skippedDirs;
+            pushStreamBatch(stream, appends, null, reps, { seen: msg.seen, bytes: msg.bytes });
+            flushedThisRead = true;
+          } else if (msg.t === 'done') {
+            skippedDirs = Number(msg.skipped) || skippedDirs;
+            if (stream) {
+              pushStreamBatch(stream, null, null, null, { seen: msg.seen, bytes: msg.bytes });
+            }
+          } else if (msg.t === 'err') {
+            throw new Error(msg.message || 'Scanner error');
+          }
+        }
+        if (flushedThisRead) await yieldFrame();
+      }
+      const tail = leftover.trim();
+      if (tail && stream && !stream.cancelled) {
+        try {
+          const msg = JSON.parse(tail);
+          if (msg.t === 'done') skippedDirs = Number(msg.skipped) || skippedDirs;
+        } catch { /* ignore */ }
+      }
+      if (stream) finishStreamSession(stream, { skippedDirs });
+    } catch (err) {
+      if (stream && stream.cancelled) {
+        finishStreamSession(stream, { skippedDirs });
+      } else if (stream) {
+        finishStreamSession(stream, { skippedDirs, errorMsg: `Local stream error: ${err?.message || err}.` });
+      } else if (err?.name !== 'AbortError') {
+        showToast(`Local stream error: ${err?.message || err}`, 'error');
+      }
+    } finally {
+      try { reader.releaseLock(); } catch { /* ignore */ }
+    }
+  }
+
+  async function pickNativeFolder() {
+    if (!localScanCaps.local_scan || !localScanCaps.pick_folder) return;
+    const btn = $('gs-native-browse');
+    if (btn) btn.disabled = true;
+    try {
+      const resp = await fetch(`${apiBase}/api/galaxy/pick-folder`, { method: 'POST' });
+      const data = await resp.json();
+      if (data && data.status === 'ok' && data.path) {
+        const inp = $('gs-native-path');
+        if (inp) inp.value = data.path;
+        ingestNativeFolder(data.path, { merge: false });
+      }
+    } catch (err) {
+      showToast(`Could not open folder picker: ${err?.message || err}`, 'error');
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  let dirPickerBlocked = false;
+
+  async function triggerFolderPick(merge = false) {
+    // Prefer modern streaming File System Access picker when supported at top-level
+    // (no "Upload X files" prompt, true live streaming, lazy file handles).
+    if (!dirPickerBlocked && typeof window.showDirectoryPicker === 'function' && isTopLevelWindow()) {
+      try {
+        const handle = await window.showDirectoryPicker({ mode: 'read' });
+        if (handle) {
+          ingestDirectoryHandle(handle, { merge });
+          return;
+        }
+      } catch (err) {
+        if (err && err.name === 'AbortError') return; // User clicked Cancel
+        dirPickerBlocked = true;
+        showToast('Live browser picker unavailable here — switching to standard folder picker (click again or drag & drop).', 'info');
+      }
+    }
+    const inputId = merge ? 'gs-merge-input' : 'gs-folder-input';
+    $(inputId)?.click();
   }
 
   async function ingestJsonFile(file, { merge = false } = {}) {
     if (!file) return;
+    stopActiveStream({ keep: false });
     try {
       const text = await file.text();
       const parsed = JSON.parse(text);
-      const normalized = normalizeDataset(parsed, file.name);
+      const normalized = normalizeDataset(parsed, file.name, null, null, starBudget);
       if (merge && dataset && dataset.files.length > 0) {
-        const merged = mergeDatasets(dataset, normalized, localFileMap, new Map());
+        const merged = mergeDatasets(dataset, normalized, localFileMap, new Map(), starBudget);
         applyDataset(merged.dataset, merged.fileMap, { recenter: true });
         showToast(`Merged ${normalized.files.length.toLocaleString()} stars from ${file.name}.`, 'success');
       } else {
         applyDataset(normalized, new Map(), { recenter: true });
-        showToast(`Loaded ${normalized.files.length.toLocaleString()} stars from ${file.name}.`, 'success');
+        const total = normalized.meta.total_indexed;
+        const msg = total > normalized.files.length
+          ? `Sampled ${normalized.files.length.toLocaleString()} of ${total.toLocaleString()} stars from ${file.name}.`
+          : `Loaded ${normalized.files.length.toLocaleString()} stars from ${file.name}.`;
+        showToast(msg, 'success');
       }
       loaded = true;
     } catch (err) {
@@ -1766,6 +2540,7 @@ export function createFileGalaxy(deps) {
   }
 
   function exportGalaxyJson() {
+    if (activeStream) { showToast('Finish streaming (or click Stop & Keep) before exporting.', 'info'); return; }
     if (!dataset || dataset.files.length === 0) { showToast('Nothing to export yet.', 'info'); return; }
     const payload = buildExportPayload(dataset);
     const blob = new Blob([JSON.stringify(payload)], { type: 'application/json' });
@@ -1787,19 +2562,8 @@ export function createFileGalaxy(deps) {
   // ── Pointer & drag-and-drop ─────────────────────────────
   function findVisibleHit(clientX, clientY) {
     const camera = getCamera();
-    if (!camera || !filePoints || !dataset) return -1;
-    mouseNdc.x = (clientX / window.innerWidth) * 2 - 1;
-    mouseNdc.y = -(clientY / window.innerHeight) * 2 + 1;
-    raycaster.setFromCamera(mouseNdc, camera);
-    const camDist = orbitControls ? camera.position.distanceTo(orbitControls.target) : 50;
-    raycaster.params.Points.threshold = Math.max(0.35, Math.min(3.2, camDist * 0.018));
-    const hits = raycaster.intersectObject(filePoints);
-    if (hits.length === 0) return -1;
-    const alphaArr = filePoints.geometry.getAttribute('alpha').array;
-    for (let i = 0; i < hits.length; i++) {
-      if (alphaArr[hits[i].index] > 0.05) return hits[i].index;
-    }
-    return -1;
+    if (!camera || !engine || !dataset || activeStream) return -1;
+    return engine.pickStar(clientX, clientY, window.innerWidth, window.innerHeight, camera, 15);
   }
 
   function onPointerDown(e) {
@@ -1813,14 +2577,14 @@ export function createFileGalaxy(deps) {
   function onPointerMove(e) {
     const tip = $('galaxy-tooltip');
     const renderer = getRenderer();
-    if (getMode() !== 'galaxy' || !filePoints || !dataset || morphing || (renderer && e.target !== renderer.domElement)) {
+    if (getMode() !== 'galaxy' || !engine || !dataset || morphing || activeStream || (renderer && e.target !== renderer.domElement)) {
       hoveredIndex = -1;
       tip?.classList.remove('visible');
       if (getMode() === 'galaxy') document.body.style.cursor = 'default';
       return;
     }
     const n = dataset.files.length;
-    if (n > 45_000) return; // keep 60 FPS on massive galaxies; click still raycasts
+    if (n > 45_000) return; // keep 60 FPS on massive galaxies; click still picks
     const now = performance.now();
     if (n > 15_000 && now - lastHoverTs < 55) return;
     lastHoverTs = now;
@@ -1845,7 +2609,7 @@ export function createFileGalaxy(deps) {
 
   function onPointerClick(e) {
     const renderer = getRenderer();
-    if (getMode() !== 'galaxy' || morphing || (renderer && e.target !== renderer.domElement)) return;
+    if (getMode() !== 'galaxy' || morphing || activeStream || (renderer && e.target !== renderer.domElement)) return;
     if (Math.hypot(e.clientX - downX, e.clientY - downY) > 6) return;
     const idx = (dataset && dataset.files.length > 45_000)
       ? findVisibleHit(e.clientX, e.clientY)
@@ -1873,31 +2637,38 @@ export function createFileGalaxy(deps) {
       dragDepth = Math.max(0, dragDepth - 1);
       if (dragDepth === 0) zone?.classList.remove('visible');
     });
-    window.addEventListener('drop', async (e) => {
+    window.addEventListener('drop', (e) => {
       if (getMode() !== 'galaxy') return;
       e.preventDefault();
       dragDepth = 0;
       zone?.classList.remove('visible');
       const merge = Boolean(e.shiftKey);
-      const loading = $('galaxy-loading');
-      const status = $('gl-status');
-      const fill = $('gl-fill');
-      loading?.classList.add('visible');
-      if (status) status.textContent = 'Scanning dropped folder…';
-      if (fill) fill.style.width = '18%';
-      try {
-        const files = await collectDroppedFiles(e.dataTransfer, (cnt) => {
-          if (status) status.textContent = `Scanning dropped folder (${cnt.toLocaleString()} files)…`;
-        });
-        loading?.classList.remove('visible');
-        if (files.length === 1 && files[0].name.toLowerCase().endsWith('.json') && !files[0]._relPath?.includes('/')) {
-          await ingestJsonFile(files[0], { merge });
-        } else if (files.length > 0) {
-          await ingestFileList(files, { merge });
+      // Extract DataTransfer entries synchronously before any await (browsers
+      // clear DataTransfer once the drop event handler returns).
+      const dt = e.dataTransfer;
+      const items = dt && dt.items ? Array.from(dt.items) : [];
+      const fallbackFiles = dt && dt.files ? Array.from(dt.files) : [];
+      const hasEntryApi = items.length > 0 && typeof items[0].webkitGetAsEntry === 'function';
+      const entries = [];
+      if (hasEntryApi) {
+        for (let i = 0; i < items.length; i++) {
+          if (items[i].kind !== 'file') continue;
+          const entry = items[i].webkitGetAsEntry();
+          if (entry) entries.push(entry);
         }
-      } catch (err) {
-        loading?.classList.remove('visible');
-        showToast(`Drop failed: ${err.message}`, 'error');
+      }
+      if (entries.length === 1 && entries[0].isFile && entries[0].name.toLowerCase().endsWith('.json') && fallbackFiles.length === 1) {
+        ingestJsonFile(fallbackFiles[0], { merge });
+        return;
+      }
+      if (!hasEntryApi && fallbackFiles.length === 1 && fallbackFiles[0].name.toLowerCase().endsWith('.json')) {
+        ingestJsonFile(fallbackFiles[0], { merge });
+        return;
+      }
+      if (hasEntryApi && entries.length > 0) {
+        ingestDroppedEntries(entries, { merge });
+      } else if (fallbackFiles.length > 0) {
+        ingestFileList(fallbackFiles, { merge });
       }
     });
   }
@@ -1917,12 +2688,13 @@ export function createFileGalaxy(deps) {
 
   function restoreFpsImmediate() {
     flyId++;
+    stopActiveStream({ keep: false });
     stopTour();
     stopTimePlay();
     revokePreview();
     galKeys.clear();
     fxResetAll();
-    for (const id of ['galaxy-loading', 'galaxy-hud', 'galaxy-sidebar-toggle', 'galaxy-tooltip', 'galaxy-dropzone', 'galaxy-toolbar']) {
+    for (const id of ['galaxy-loading', 'galaxy-stream-bar', 'galaxy-hud', 'galaxy-sidebar-toggle', 'galaxy-tooltip', 'galaxy-dropzone', 'galaxy-toolbar']) {
       $(id)?.classList.remove('visible', 'shifted');
     }
     $('galaxy-sidebar')?.classList.remove('open');
@@ -1930,6 +2702,11 @@ export function createFileGalaxy(deps) {
     for (const item of labelNodes) item.el.style.display = 'none';
     if (orbitControls) orbitControls.enabled = false;
     if (galaxyGroup) galaxyGroup.visible = false;
+    currentGalaxyOpacity = 0;
+    if (engine) {
+      engine.setVisible(false);
+      engine.setOpacity(0);
+    }
     if (roomGroup) roomGroup.visible = true;
     restoreRoomMaterials();
     const scene = getScene();
@@ -2009,10 +2786,17 @@ export function createFileGalaxy(deps) {
       }
 
       galaxyGroup.visible = true;
+      currentGalaxyOpacity = 0;
+      if (engine) {
+        engine.setVisible(true);
+        engine.setOpacity(0);
+        engine.flushUploads();
+      }
       galaxyGroup.traverse((obj) => {
         if (!obj.material) return;
         const arr = Array.isArray(obj.material) ? obj.material : [obj.material];
         for (const m of arr) {
+          if (m.userData && m.userData.__engineManaged) continue;
           if (m.userData.__origOpacity === undefined) m.userData.__origOpacity = m.opacity ?? 1;
           if (m.userData.__origTransparent === undefined) m.userData.__origTransparent = Boolean(m.transparent);
           m.transparent = true;
@@ -2065,6 +2849,7 @@ export function createFileGalaxy(deps) {
       galaxyGroup.traverse((obj) => {
         if (!obj.material) return;
         for (const m of (Array.isArray(obj.material) ? obj.material : [obj.material])) {
+          if (m.userData && m.userData.__engineManaged) continue;
           galMats.push({ mat: m, to: m.userData.__origOpacity ?? 1 });
         }
       });
@@ -2079,6 +2864,8 @@ export function createFileGalaxy(deps) {
           for (const r of roomMats) r.mat.opacity = r.from * (1 - t);
           const gt = Math.max(0, (t - 0.12) / 0.88);
           const ge = gt * gt * (3 - 2 * gt);
+          currentGalaxyOpacity = ge;
+          if (engine) engine.setOpacity(ge);
           for (const g of galMats) {
             const op = g.to * ge;
             g.mat.opacity = op;
@@ -2128,6 +2915,7 @@ export function createFileGalaxy(deps) {
 
   async function exit() {
     if (getMode() !== 'galaxy') return;
+    stopActiveStream({ keep: false });
     const tid = ++transitionId;
     flyId++;
     stopTour();
@@ -2167,9 +2955,11 @@ export function createFileGalaxy(deps) {
       galaxyGroup.traverse((obj) => {
         if (!obj.material) return;
         for (const m of (Array.isArray(obj.material) ? obj.material : [obj.material])) {
+          if (m.userData && m.userData.__engineManaged) continue;
           galMats.push({ mat: m, from: m.opacity ?? 1 });
         }
       });
+      const exitEngineFrom = currentGalaxyOpacity;
       const bgFrom = new THREE.Color(scene.background ? scene.background.getHex() : 0x050508);
       const bgTo = new THREE.Color((originalBackground && originalBackground.isColor) ? originalBackground.getHex() : 0x1a1a1a);
       const bgAnim = bgFrom.clone();
@@ -2186,6 +2976,8 @@ export function createFileGalaxy(deps) {
           const t = raw * raw * (3 - 2 * raw);
           const gt = Math.min(1, t / 0.7);
           const ge = gt * gt * (3 - 2 * gt);
+          currentGalaxyOpacity = exitEngineFrom * (1 - ge);
+          if (engine) engine.setOpacity(currentGalaxyOpacity);
           for (const g of galMats) {
             const op = g.from * (1 - ge);
             g.mat.opacity = op;
@@ -2249,33 +3041,40 @@ export function createFileGalaxy(deps) {
     }
     smoothedPulse += (targetPulse - smoothedPulse) * Math.min(1, delta * 12);
 
+    lastFrameTime = time;
     const rotDelta = 0.00012 * spinSpeed;
-    if (filePoints) {
-      filePoints.rotation.y += rotDelta;
-      const u = filePoints.material.uniforms;
-      u.uTime.value = time;
-      u.uPulse.value = smoothedPulse;
-      if (morphing) {
+    galaxyRotationY += rotDelta;
+    if (engine) {
+      engine.setRotationY(galaxyRotationY);
+      engine.setUniforms({ time, pulse: smoothedPulse });
+      if (morphing && dataset) {
         const k = Math.min(1, (performance.now() - morphStart) / MORPH_DURATION_MS);
         const e = k * k * (3 - 2 * k);
-        u.uMorph.value = e;
+        engine.setMorph(e);
         if (k >= 1) {
           morphing = false;
           morphFrom = null;
-          const posAttr = filePoints.geometry.getAttribute('position');
-          posAttr.array.set(activePositions);
-          posAttr.needsUpdate = true;
-          filePoints.geometry.computeBoundingSphere();
-          u.uMorph.value = 1.0;
-          if (selectedIndex >= 0 && dataset) {
-            const sibs = folderIndex.get(dataset.files[selectedIndex].dir || '') || [];
-            updateTethers(selectedIndex, sibs);
+          const n = dataset.files.length;
+          if (n > 0 && activePositions) {
+            const arr = engine.getArrays();
+            arr.pos.set(activePositions.subarray(0, n * 3));
+            engine.markDirty(0, n, DIRTY_POS);
+          }
+          engine.setMorph(1.0);
+          if (selectedIndex >= 0) {
+            updateTethers(selectedIndex, getSiblings(dataset.files[selectedIndex].dir || ''));
           }
         }
       }
+      engine.render(camera, delta);
+      const nowMs = performance.now();
+      if (mode === 'galaxy' && nowMs - lastPerfHudTs > 500) {
+        lastPerfHudTs = nowMs;
+        updateEnginePerf();
+      }
     }
-    if (edgeLines && filePoints) edgeLines.rotation.y = filePoints.rotation.y;
-    if (tetherLines && filePoints) tetherLines.rotation.y = filePoints.rotation.y;
+    if (edgeLines) edgeLines.rotation.y = galaxyRotationY;
+    if (tetherLines) tetherLines.rotation.y = galaxyRotationY;
 
     if (coreGroup && mode === 'galaxy') {
       const s = 1 + smoothedPulse * 0.32 + Math.sin(time * 1.2) * 0.04;
@@ -2314,8 +3113,8 @@ export function createFileGalaxy(deps) {
   }
 
   function onResize() {
-    if (filePoints?.material?.uniforms?.uPixelRatio) {
-      filePoints.material.uniforms.uPixelRatio.value = Math.min(window.devicePixelRatio || 1, 2);
+    if (engine) {
+      engine.onResize(window.innerWidth, window.innerHeight, Math.min(window.devicePixelRatio || 1, 2));
     }
   }
 
@@ -2340,6 +3139,7 @@ export function createFileGalaxy(deps) {
         if (mode === 'transition') { e.preventDefault(); abort(); return; }
         if (mode === 'galaxy') {
           if (inInput) { e.target.blur(); return; }
+          if (activeStream) { e.preventDefault(); stopActiveStream({ keep: true }); return; }
           const ins = $('galaxy-inspector');
           if (ins && ins.classList.contains('open')) { e.preventDefault(); closeInspector(); return; }
           const sb = $('galaxy-sidebar');
@@ -2418,6 +3218,29 @@ export function createFileGalaxy(deps) {
     scene.add(galaxyGroup);
 
     createBackdrop();
+    engine = createGalaxyEngine({
+      THREE,
+      parentGroup: galaxyGroup,
+      webglRenderer: getRenderer(),
+      canvasParent: document.body,
+      initialBackend: 'auto',
+      onBackendChange: (info) => {
+        if (!userPickedBudget && info && info.recommendedBudget) {
+          starBudget = Math.min(info.maxStars || ABSOLUTE_MAX_STARS, info.recommendedBudget);
+        }
+        updateEngineHud(info);
+      },
+      onError: (msg) => {
+        if (getMode() === 'galaxy' && msg) showToast(msg, 'info');
+      },
+    });
+    engine.onResize(window.innerWidth, window.innerHeight, Math.min(window.devicePixelRatio || 1, 2));
+    engine.init().then((info) => {
+      updateEngineHud(info);
+      updateEnginePerf();
+    }).catch(() => {});
+    loadLocalCapabilities();
+
     window.addEventListener('pointerdown', onPointerDown);
     window.addEventListener('mousemove', onPointerMove);
     window.addEventListener('click', onPointerClick);
@@ -2451,7 +3274,19 @@ export function createFileGalaxy(deps) {
     window.toggleGalaxyEdges = () => setEdgesVisible(!edgesVisible);
     window.toggleGalaxyAutoOrbit = () => { autoOrbit = !autoOrbit; syncToolbarAndPills(); };
     window.toggleGalaxyTour = toggleTour;
-    window.toggleGalaxyDupes = () => { dupesMode = !dupesMode; renderDupesList(); updateVisibility(); };
+    window.toggleGalaxyDupes = () => {
+      if (!dataset || activeStream) return;
+      if (!dupesComputed) {
+        renderDupesList({ force: true });
+        if (dupesData.groups.length === 0) {
+          showToast('No duplicate filename + size candidates found.', 'info');
+          return;
+        }
+      }
+      dupesMode = !dupesMode;
+      renderDupesList();
+      updateVisibility();
+    };
     window.toggleGalaxyTimePlay = toggleTimePlay;
     window.setAllGalaxySources = setAllSources;
     window.onGalaxyDensityChange = (v) => {
@@ -2490,6 +3325,41 @@ export function createFileGalaxy(deps) {
       const list = inp && inp.files ? Array.from(inp.files) : [];
       if (inp) inp.value = '';
       if (list.length > 0) ingestFileList(list, { merge });
+    };
+    window.triggerGalaxyFolderPick = (merge = false) => triggerFolderPick(Boolean(merge));
+    window.stopGalaxyStream = () => {
+      if (stopActiveStream({ keep: true })) {
+        showToast('Stopping scan — keeping all streamed stars…', 'info');
+      }
+    };
+    window.setGalaxyBackend = async (mode) => {
+      if (!engine) return;
+      const info = await engine.setBackend(mode);
+      updateEngineHud(info);
+      showToast(`Renderer: ${info.backend === 'webgpu' ? 'WebGPU' : 'WebGL2'} (${info.gpuName})`, 'info');
+    };
+    window.setGalaxyStarBudget = (val) => {
+      const n = Math.max(10_000, Math.min(ABSOLUTE_MAX_STARS, parseInt(val, 10) || MAX_GALAXY_FILES));
+      starBudget = n;
+      userPickedBudget = true;
+      updateEngineHud();
+      syncToolbarAndPills();
+      showToast(`Star budget set to ${n.toLocaleString()} (applies to next scan/stream/JSON load).`, 'info');
+    };
+    window.toggleGalaxyAutoLod = (checked) => {
+      if (engine) engine.setAutoLod(Boolean(checked));
+      updateEnginePerf();
+    };
+    window.pickGalaxyNativeFolder = pickNativeFolder;
+    window.startGalaxyNativeScan = (merge = false) => {
+      const path = $('gs-native-path')?.value || '';
+      ingestNativeFolder(path, { merge: Boolean(merge) });
+    };
+    window.onGalaxyNativePathKey = (e) => {
+      if (e && e.key === 'Enter') {
+        e.preventDefault();
+        ingestNativeFolder($('gs-native-path')?.value || '', { merge: false });
+      }
     };
     window.onGalaxyJsonSelected = (e) => {
       const inp = e && e.target;

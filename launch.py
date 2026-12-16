@@ -212,7 +212,9 @@ def _run(args: argparse.Namespace, open_browser: bool) -> None:
     from metrics import MetricComputer
     from neuro_bridge import NeuroBridge
     from self_modify import SelfModificationEngine
-    from server import app, set_components
+    from server import app, set_components, set_runtime_host
+
+    set_runtime_host(host, gpu_label=gpu_label)
 
     bio_model = IzhikevichNetwork(config)
     bio_model.warmup(200)

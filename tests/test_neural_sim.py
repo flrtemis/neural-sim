@@ -449,15 +449,20 @@ def test_dashboard_3d_static_integrity():
     html = (ROOT / "dashboard_3d.html").read_text(encoding="utf-8")
     gal_js = (ROOT / "static" / "js" / "file_galaxy.js").read_text(encoding="utf-8")
     gal_core = (ROOT / "static" / "js" / "file_galaxy_core.js").read_text(encoding="utf-8")
+    eng_js = (ROOT / "static" / "js" / "engine.js").read_text(encoding="utf-8")
     assert "cdn.jsdelivr.net" not in html
     assert 'preload="auto"' not in html
-    for mod in (gal_js, gal_core):
+    for mod in (gal_js, gal_core, eng_js):
         assert "http://" not in mod and "https://" not in mod
 
-    # No duplicate id="..." attributes on a single opening tag
+    # No duplicate id="..." attributes on a single opening tag or across the document
+    all_ids = []
     for tag in re.findall(r"<[a-zA-Z][^>]*>", html):
-        ids_in_tag = re.findall(r'\bid="[^"]*"', tag)
+        ids_in_tag = re.findall(r'\bid="([^"]*)"', tag)
         assert len(ids_in_tag) <= 1, f"Duplicate id attribute in tag: {tag[:120]}"
+        all_ids.extend(ids_in_tag)
+    duped_ids = sorted({i for i in all_ids if all_ids.count(i) > 1})
+    assert not duped_ids, f"Duplicate HTML IDs in dashboard_3d.html: {duped_ids}"
 
     # Every inline on* function call must be exported onto window (in dashboard_3d.html or file_galaxy.js)
     script_match = re.search(r'<script type="module">(.*?)</script>', html, re.S)
@@ -480,4 +485,85 @@ def test_dashboard_3d_static_integrity():
     queried |= set(re.findall(r"\$\(\s*['\"]([^'\"]+)['\"]\s*\)", gal_js))
     missing_ids = sorted(queried - html_ids)
     assert not missing_ids, f"Missing DOM IDs referenced by /3d JS: {missing_ids}"
+
+
+def test_galaxy_local_scan_security_and_streaming(tmp_path, monkeypatch):
+    import os
+    from fastapi.testclient import TestClient
+    import server
+
+    scan_dir = tmp_path / "vault"
+    (scan_dir / "src").mkdir(parents=True)
+    (scan_dir / "node_modules" / "pkg").mkdir(parents=True)
+    for i in range(18):
+        (scan_dir / "src" / f"mod_{i}.py").write_bytes(b"x" * 100)
+    (scan_dir / "src" / "hello.txt").write_text("0123456789ABCDEF", encoding="utf-8")
+    (scan_dir / "node_modules" / "pkg" / "index.js").write_bytes(b"y" * 50)
+    outside = tmp_path / "secret.txt"
+    outside.write_text("do-not-leak", encoding="utf-8")
+    try:
+        os.symlink(outside, scan_dir / "escape.txt")
+        has_symlink = True
+    except OSError:
+        has_symlink = False
+
+    monkeypatch.delenv("NEURAL_SIM_LOCAL_SCAN", raising=False)
+    monkeypatch.setattr(server, "_bind_host", "0.0.0.0")
+
+    with TestClient(server.app) as client:
+        # Disabled on 0.0.0.0 by default
+        caps_off = client.get("/api/galaxy/capabilities")
+        assert caps_off.status_code == 200 and caps_off.json()["local_scan"] is False
+        assert client.post("/api/galaxy/scan-stream", json={"path": str(scan_dir)}).status_code == 403
+
+        # Enabled on 127.0.0.1 loopback
+        monkeypatch.setattr(server, "_bind_host", "127.0.0.1")
+        caps_on = client.get("/api/galaxy/capabilities")
+        assert caps_on.status_code == 200 and caps_on.json()["local_scan"] is True
+
+        # Cross-origin, forged-origin, and reverse-proxied requests are rejected
+        for bad_hdrs in (
+            {"Origin": "https://evil.example"},
+            {"Origin": "http://localhost.evil.example"},
+            {"X-Forwarded-For": "203.0.113.5"},
+            {"Host": "7860-preview.e2b.app"},
+        ):
+            r_bad = client.post("/api/galaxy/scan-stream", json={"path": str(scan_dir)}, headers=bad_hdrs)
+            assert r_bad.status_code == 403, f"Expected 403 for headers {bad_hdrs}, got {r_bad.status_code}"
+
+        # Same-origin loopback stream with skip_system=True and reservoir cap max_stars=5
+        r_stream = client.post(
+            "/api/galaxy/scan-stream",
+            json={"path": str(scan_dir), "max_stars": 5, "chunk_size": 100, "skip_system": True, "seed": 7},
+            headers={"Origin": "http://127.0.0.1:7860"},
+        )
+        assert r_stream.status_code == 200
+        events = [json.loads(line) for line in r_stream.text.splitlines() if line.strip()]
+        assert events[0]["t"] == "meta" and events[0]["root_name"] == "vault"
+        assert events[-1]["t"] == "done"
+        done = events[-1]
+        assert done["seen"] == 19  # 18 .py + hello.txt (node_modules skipped, symlink ignored)
+        assert done["kept"] == 5
+        assert done["bytes"] == 18 * 100 + 16
+        root_id = events[0]["root_id"]
+
+        # Without skip_system, node_modules file is included
+        r_all = client.post(
+            "/api/galaxy/scan-stream",
+            json={"path": str(scan_dir), "max_stars": 100, "skip_system": False},
+        )
+        done_all = json.loads(r_all.text.splitlines()[-1])
+        assert done_all["seen"] == 20 and done_all["bytes"] == 18 * 100 + 16 + 50
+
+        # On-demand local preview (truncated + full + traversal/symlink rejection)
+        r_slice = client.get(f"/api/galaxy/local-file?root_id={root_id}&rel=src/hello.txt&max_bytes=10")
+        assert r_slice.status_code == 200 and r_slice.text == "0123456789"
+        assert r_slice.headers.get("x-content-type-options") == "nosniff"
+        r_full = client.get(f"/api/galaxy/local-file?root_id={root_id}&rel=src/hello.txt")
+        assert r_full.status_code == 200 and r_full.text == "0123456789ABCDEF"
+        assert "sandbox" in (r_full.headers.get("content-security-policy") or "")
+        assert client.get(f"/api/galaxy/local-file?root_id={root_id}&rel=../secret.txt").status_code == 403
+        assert client.get("/api/galaxy/local-file?root_id=unknown000&rel=src/hello.txt").status_code == 404
+        if has_symlink:
+            assert client.get(f"/api/galaxy/local-file?root_id={root_id}&rel=escape.txt").status_code == 403
 

@@ -21,16 +21,23 @@ import json
 import math
 import mimetypes
 import os
+import queue
+import random
+import shutil
+import subprocess
 import sys
+import threading
 import time
 import uuid
+from collections import OrderedDict
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
 
 import numpy as np
 import yaml
-from fastapi import FastAPI, File, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -86,6 +93,19 @@ _bio_lock = asyncio.Lock()
 _experiments: List[dict] = []
 _audio_drive: Optional[Dict[str, float]] = None
 _AUDIO_DRIVE_TTL = 1.5
+_bind_host: str = os.environ.get("HOST", "127.0.0.1")
+_runtime_gpu_label: str = "None (CPU)"
+_scanned_roots: "OrderedDict[str, Path]" = OrderedDict()
+_scanned_roots_lock = threading.Lock()
+_MAX_SCANNED_ROOTS = 64
+
+
+def set_runtime_host(host: str, gpu_label: Optional[str] = None) -> None:
+    """Record the bound listen host & optional Python compute GPU label."""
+    global _bind_host, _runtime_gpu_label
+    _bind_host = str(host or "127.0.0.1").strip()
+    if gpu_label is not None:
+        _runtime_gpu_label = str(gpu_label)
 
 
 def _clamp01(val: Any) -> float:
@@ -602,6 +622,498 @@ async def galaxy_5k_json():
 @app.get("/galaxy_25k.json")
 async def galaxy_25k_json():
     return _serve_galaxy("galaxy_25k.json", 25_000)
+
+
+# ---------------------------------------------------------------------------
+# Optional loopback-only native OS chunked folder scanner (File Galaxy v3)
+# ---------------------------------------------------------------------------
+
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost", "testclient", "testserver"})
+_NATIVE_SCAN_SYSTEM_SKIP = frozenset({
+    "node_modules", ".git", ".hg", ".svn", "__pycache__", ".venv", ".venv-build",
+    "venv", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".cache", ".npm",
+    ".next", ".nuxt", ".turbo", ".parcel-cache", "$recycle.bin",
+    "system volume information", "winsxs", "recovery", "perflogs",
+})
+
+
+class GalaxyScanRequest(BaseModel):
+    path: str = Field(..., min_length=1, max_length=2048)
+    max_stars: int = Field(default=750_000, ge=1, le=1_500_000)
+    chunk_size: int = Field(default=4_000, ge=100, le=20_000)
+    skip_system: bool = False
+    seed: Optional[int] = None
+
+
+def _local_scan_enabled() -> bool:
+    if os.environ.get("NEURAL_SIM_LOCAL_SCAN") == "1":
+        return True
+    return _bind_host in ("127.0.0.1", "::1", "localhost")
+
+
+def _extract_host_only(host_header: str) -> str:
+    raw = (host_header or "").strip().lower()
+    if raw.startswith("["):
+        end = raw.find("]")
+        return raw[1:end] if end > 0 else raw
+    if ":" in raw:
+        return raw.split(":", 1)[0]
+    return raw
+
+
+def _is_loopback_request(request: Request) -> bool:
+    # Block reverse-proxied requests (e.g. cloud preview tunnels or LAN proxies).
+    for hdr in ("x-forwarded-for", "x-forwarded-host", "forwarded"):
+        if request.headers.get(hdr):
+            return False
+    client_host = (request.client.host if request.client else "") or ""
+    if client_host.lower() not in _LOOPBACK_HOSTS:
+        return False
+    host_only = _extract_host_only(request.headers.get("host", ""))
+    if host_only and host_only not in _LOOPBACK_HOSTS:
+        return False
+    origin = (request.headers.get("origin") or "").strip()
+    if origin:
+        try:
+            parsed = urlparse(origin)
+            o_host = (parsed.hostname or "").lower()
+            if parsed.scheme not in ("http", "https") or o_host not in ("127.0.0.1", "::1", "localhost"):
+                return False
+        except ValueError:
+            return False
+    return True
+
+
+def _require_local_scan(request: Request) -> None:
+    if not _local_scan_enabled() or not _is_loopback_request(request):
+        raise HTTPException(
+            status_code=403,
+            detail="Native local folder scanning is restricted to local loopback sessions (127.0.0.1).",
+        )
+
+
+def _register_scanned_root(root: Path) -> str:
+    resolved = root.resolve()
+    with _scanned_roots_lock:
+        for rid, existing in _scanned_roots.items():
+            if existing == resolved:
+                _scanned_roots.move_to_end(rid)
+                return rid
+        rid = uuid.uuid4().hex[:16]
+        _scanned_roots[rid] = resolved
+        while len(_scanned_roots) > _MAX_SCANNED_ROOTS:
+            _scanned_roots.popitem(last=False)
+        return rid
+
+
+def _list_quick_paths() -> List[Dict[str, str]]:
+    out: List[Dict[str, str]] = []
+    seen: set = set()
+
+    def _add(label: str, path_obj: Path) -> None:
+        try:
+            s = str(path_obj)
+            if s.lower() in seen:
+                return
+            if path_obj.is_dir():
+                seen.add(s.lower())
+                out.append({"label": label, "path": s})
+        except OSError:
+            pass
+
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            mask = int(ctypes.windll.kernel32.GetLogicalDrives())
+            for i in range(26):
+                if mask & (1 << i):
+                    letter = chr(ord("A") + i)
+                    _add(f"{letter}:\\", Path(f"{letter}:\\"))
+        except Exception:
+            pass
+
+    try:
+        home = Path.home()
+        _add("Home", home)
+        for name in ("Desktop", "Documents", "Downloads"):
+            _add(name, home / name)
+    except Exception:
+        pass
+    _add("App Folder", EXE_DIR)
+    return out
+
+
+def _can_pick_folder_native() -> bool:
+    if sys.platform == "win32":
+        return bool(shutil.which("powershell.exe") or shutil.which("powershell"))
+    if sys.platform == "darwin":
+        return bool(shutil.which("osascript"))
+    return bool(shutil.which("zenity") or shutil.which("kdialog"))
+
+
+def _open_native_folder_dialog() -> Optional[str]:
+    if sys.platform == "win32":
+        ps = shutil.which("powershell.exe") or shutil.which("powershell")
+        if not ps:
+            return None
+        script = (
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+            "Add-Type -AssemblyName System.Windows.Forms; "
+            "$f = New-Object System.Windows.Forms.Form; $f.TopMost = $true; "
+            "$d = New-Object System.Windows.Forms.FolderBrowserDialog; "
+            "$d.Description = 'Choose a folder to stream into File Galaxy (metadata only, 100% local)'; "
+            "$d.ShowNewFolderButton = $false; "
+            "if ($d.ShowDialog($f) -eq [System.Windows.Forms.DialogResult]::OK) { "
+            "[Console]::Out.Write($d.SelectedPath) }; "
+            "$d.Dispose(); $f.Dispose()"
+        )
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        res = subprocess.run(
+            [ps, "-NoProfile", "-NonInteractive", "-STA", "-Command", script],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=180,
+            creationflags=creationflags,
+        )
+        chosen = (res.stdout or "").strip()
+        return chosen or None
+    if sys.platform == "darwin":
+        res = subprocess.run(
+            ["osascript", "-e", 'POSIX path of (choose folder with prompt "Choose a folder for File Galaxy")'],
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        chosen = (res.stdout or "").strip()
+        return chosen or None
+    zenity = shutil.which("zenity")
+    if zenity:
+        res = subprocess.run(
+            [zenity, "--file-selection", "--directory", "--title=Choose a folder for File Galaxy"],
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        chosen = (res.stdout or "").strip()
+        return chosen or None
+    kdialog = shutil.which("kdialog")
+    if kdialog:
+        res = subprocess.run(
+            [kdialog, "--getexistingdirectory", str(Path.home())],
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        chosen = (res.stdout or "").strip()
+        return chosen or None
+    return None
+
+
+def _scan_dir_worker(
+    root: Path,
+    root_id: str,
+    max_stars: int,
+    chunk_size: int,
+    skip_system: bool,
+    seed: Optional[int],
+    out_q: "queue.Queue[Optional[bytes]]",
+    stop_event: threading.Event,
+) -> None:
+    t0 = time.monotonic()
+    rng = random.Random(seed)
+    root_name = root.name or str(root).rstrip("\\/") or "Drive"
+
+    def _emit(obj: dict) -> bool:
+        line = (json.dumps(obj, ensure_ascii=True, separators=(",", ":")) + "\n").encode("utf-8")
+        while not stop_event.is_set():
+            try:
+                out_q.put(line, timeout=0.1)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    try:
+        if not _emit({
+            "t": "meta",
+            "root_id": root_id,
+            "root_name": root_name,
+            "max_stars": max_stars,
+        }):
+            return
+
+        stack: List[tuple[str, str]] = [(str(root), "")]
+        appends: List[list] = []
+        replacements: List[list] = []
+        total_seen = 0
+        total_bytes = 0
+        kept = 0
+        skipped_dirs = 0
+        last_flush = time.monotonic()
+        last_reported_seen = 0
+
+        while stack and not stop_event.is_set():
+            cur_abs, cur_rel = stack.pop()
+            try:
+                it = os.scandir(cur_abs)
+            except OSError:
+                skipped_dirs += 1
+                continue
+            try:
+                with it:
+                    subdirs: List[tuple[str, str]] = []
+                    for entry in it:
+                        if stop_event.is_set():
+                            break
+                        name = entry.name
+                        try:
+                            is_dir = entry.is_dir(follow_symlinks=False)
+                        except OSError:
+                            skipped_dirs += 1
+                            continue
+                        if is_dir:
+                            if skip_system and name.lower() in _NATIVE_SCAN_SYSTEM_SKIP:
+                                continue
+                            next_rel = f"{cur_rel}/{name}" if cur_rel else name
+                            subdirs.append((entry.path, next_rel))
+                            continue
+                        try:
+                            if not entry.is_file(follow_symlinks=False):
+                                continue
+                            st = entry.stat(follow_symlinks=False)
+                            size = int(st.st_size) if st.st_size > 0 else 0
+                            mtime_ms = int(st.st_mtime_ns // 1_000_000) if st.st_mtime_ns > 0 else 0
+                        except OSError:
+                            continue
+
+                        total_seen += 1
+                        total_bytes += size
+
+                        if kept < max_stars:
+                            rel_posix = f"{cur_rel}/{name}" if cur_rel else name
+                            try:
+                                rel_posix.encode("utf-8")
+                            except UnicodeEncodeError:
+                                continue
+                            appends.append([rel_posix, size, mtime_ms])
+                            kept += 1
+                        else:
+                            # Vitter's Algorithm R reservoir sampling
+                            slot = rng.randrange(total_seen)
+                            if slot < max_stars:
+                                rel_posix = f"{cur_rel}/{name}" if cur_rel else name
+                                try:
+                                    rel_posix.encode("utf-8")
+                                except UnicodeEncodeError:
+                                    continue
+                                replacements.append([slot, rel_posix, size, mtime_ms])
+
+                        pending = len(appends) + len(replacements)
+                        now = time.monotonic()
+                        if pending >= chunk_size or (now - last_flush >= 0.18 and (pending > 0 or total_seen != last_reported_seen)):
+                            if not _emit({
+                                "t": "c",
+                                "a": appends,
+                                "r": replacements,
+                                "seen": total_seen,
+                                "bytes": total_bytes,
+                                "skipped": skipped_dirs,
+                            }):
+                                return
+                            appends = []
+                            replacements = []
+                            last_flush = now
+                            last_reported_seen = total_seen
+                    if subdirs:
+                        # Reverse so earlier alphabetical folders pop first
+                        subdirs.reverse()
+                        stack.extend(subdirs)
+            except OSError:
+                skipped_dirs += 1
+
+        if not stop_event.is_set() and (appends or replacements):
+            if not _emit({
+                "t": "c",
+                "a": appends,
+                "r": replacements,
+                "seen": total_seen,
+                "bytes": total_bytes,
+                "skipped": skipped_dirs,
+            }):
+                return
+        if not stop_event.is_set():
+            _emit({
+                "t": "done",
+                "seen": total_seen,
+                "bytes": total_bytes,
+                "kept": kept,
+                "skipped": skipped_dirs,
+                "elapsed_ms": int((time.monotonic() - t0) * 1000),
+            })
+    except Exception as exc:
+        if not stop_event.is_set():
+            _emit({"t": "err", "message": str(exc)})
+    finally:
+        while True:
+            try:
+                out_q.put(None, timeout=0.1)
+                break
+            except queue.Full:
+                if stop_event.is_set():
+                    try:
+                        out_q.get_nowait()
+                    except queue.Empty:
+                        pass
+
+
+@app.get("/api/galaxy/capabilities")
+async def galaxy_capabilities(request: Request):
+    allowed = _local_scan_enabled() and _is_loopback_request(request)
+    if not allowed:
+        return _safe_json_response({
+            "local_scan": False,
+            "pick_folder": False,
+            "frozen": IS_FROZEN,
+            "max_stars_limit": 1_500_000,
+            "quick_paths": [],
+            "reason": "Native local drive streaming activates automatically when running NeuralSim locally on 127.0.0.1.",
+        })
+    return _safe_json_response({
+        "local_scan": True,
+        "pick_folder": _can_pick_folder_native(),
+        "platform": sys.platform,
+        "cpu_count": os.cpu_count() or 1,
+        "frozen": IS_FROZEN,
+        "python_engine": getattr(_trainer, "backend_name", "pytorch-hf") if _trainer else "none",
+        "python_gpu": _runtime_gpu_label,
+        "max_stars_limit": 1_500_000,
+        "quick_paths": _list_quick_paths(),
+    })
+
+
+@app.post("/api/galaxy/pick-folder")
+async def galaxy_pick_folder(request: Request):
+    _require_local_scan(request)
+    if not _can_pick_folder_native():
+        raise HTTPException(status_code=501, detail="Native folder dialog is not available on this OS; paste a folder path instead.")
+    try:
+        chosen = await asyncio.to_thread(_open_native_folder_dialog)
+    except subprocess.TimeoutExpired:
+        return _safe_json_response({"status": "cancelled", "path": None})
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Could not open folder picker: {exc}") from exc
+    if not chosen:
+        return _safe_json_response({"status": "cancelled", "path": None})
+    return _safe_json_response({"status": "ok", "path": chosen})
+
+
+@app.post("/api/galaxy/scan-stream")
+async def galaxy_scan_stream(req: GalaxyScanRequest, request: Request):
+    _require_local_scan(request)
+    try:
+        root = Path(req.path).expanduser().resolve()
+    except OSError as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid folder path: {exc}") from exc
+    if not root.exists() or not root.is_dir():
+        raise HTTPException(status_code=400, detail="Folder not found or not a directory.")
+
+    root_id = _register_scanned_root(root)
+    out_q: "queue.Queue[Optional[bytes]]" = queue.Queue(maxsize=12)
+    stop_event = threading.Event()
+    worker = threading.Thread(
+        target=_scan_dir_worker,
+        args=(root, root_id, req.max_stars, req.chunk_size, req.skip_system, req.seed, out_q, stop_event),
+        name=f"galaxy-scan-{root_id[:6]}",
+        daemon=True,
+    )
+    worker.start()
+
+    async def _stream():
+        try:
+            while True:
+                if await request.is_disconnected():
+                    stop_event.set()
+                    break
+                try:
+                    item = await asyncio.to_thread(out_q.get, True, 0.2)
+                except queue.Empty:
+                    continue
+                if item is None:
+                    break
+                yield item
+        finally:
+            stop_event.set()
+
+    return StreamingResponse(
+        _stream(),
+        media_type="application/x-ndjson",
+        headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
+    )
+
+
+@app.get("/api/galaxy/local-file")
+async def galaxy_local_file(
+    request: Request,
+    root_id: str = Query(..., min_length=4, max_length=64),
+    rel: str = Query(..., min_length=1, max_length=4096),
+    max_bytes: Optional[int] = Query(default=None, ge=1, le=65_536),
+):
+    _require_local_scan(request)
+    with _scanned_roots_lock:
+        root = _scanned_roots.get(root_id)
+    if root is None:
+        raise HTTPException(status_code=404, detail="Scanned root not found or expired.")
+    clean_rel = rel.replace("\\", "/")
+    if clean_rel.startswith("/") or ".." in clean_rel.split("/") or "\x00" in clean_rel:
+        raise HTTPException(status_code=403, detail="Invalid relative file path.")
+    try:
+        candidate = root / clean_rel
+        # Reject symlinks whose target escapes the scanned root.
+        target = candidate.resolve(strict=True)
+        if not target.is_relative_to(root):
+            raise HTTPException(status_code=403, detail="Path escapes scanned folder.")
+        if not target.is_file():
+            raise HTTPException(status_code=404, detail="File not found.")
+    except HTTPException:
+        raise
+    except OSError as exc:
+        raise HTTPException(status_code=404, detail=f"Cannot access file: {exc}") from exc
+
+    if max_bytes is not None:
+        try:
+            with open(target, "rb") as fh:
+                chunk = fh.read(int(max_bytes))
+        except OSError as exc:
+            raise HTTPException(status_code=404, detail=f"Cannot read file: {exc}") from exc
+        return Response(
+            content=chunk,
+            media_type="application/octet-stream",
+            headers={"X-Content-Type-Options": "nosniff", "Content-Disposition": "inline", "Cache-Control": "no-store"},
+        )
+
+    mime, _ = mimetypes.guess_type(str(target), strict=False)
+    if not mime:
+        mime = {
+            ".webp": "image/webp",
+            ".avif": "image/avif",
+            ".flac": "audio/flac",
+            ".opus": "audio/opus",
+            ".m4a": "audio/mp4",
+            ".ogg": "audio/ogg",
+            ".webm": "video/webm",
+            ".mov": "video/quicktime",
+        }.get(target.suffix.lower(), "application/octet-stream")
+    return FileResponse(
+        str(target),
+        media_type=mime,
+        headers={
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "sandbox",
+            "Cache-Control": "no-store",
+        },
+    )
 
 
 # ---------------------------------------------------------------------------

@@ -800,6 +800,59 @@ html,body{width:100%;height:100%;overflow:hidden;background:#1a1a1a;font-family:
 #gs-largest-list{max-height:220px;overflow-y:auto}
 #gs-dupes-list{margin-top:6px;max-height:190px;overflow-y:auto}
 
+/* ── File Galaxy v3 (streaming banner, engine card, native scanner) ── */
+#galaxy-subtitle{white-space:nowrap;max-width:92vw;overflow:hidden;text-overflow:ellipsis}
+#galaxy-stream-bar{position:fixed;bottom:102px;left:50%;transform:translateX(-50%);z-index:16;
+  display:none;flex-direction:column;gap:6px;min-width:min(440px,92vw);max-width:94vw;
+  padding:10px 14px;background:rgba(16,15,12,.88);backdrop-filter:blur(14px);
+  border:1px solid rgba(212,197,169,.38);border-radius:10px;
+  box-shadow:0 10px 30px rgba(0,0,0,.55);cursor:default}
+#galaxy-stream-bar.visible{display:flex}
+.gsb-top{display:flex;align-items:center;gap:10px}
+.gsb-dot{width:8px;height:8px;border-radius:50%;background:#4dff88;flex-shrink:0;
+  box-shadow:0 0 10px #4dff88;animation:gsbPulse 1.1s ease-in-out infinite}
+@keyframes gsbPulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.35;transform:scale(.75)}}
+.gsb-info{flex:1;min-width:0}
+#gsb-title{font-size:.7rem;color:#f5ebd6;letter-spacing:.12em;text-transform:uppercase;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#gsb-detail{font-size:.66rem;color:#a89b84;letter-spacing:.04em;margin-top:2px;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.gsb-track{height:3px;width:100%;border-radius:2px;background:rgba(212,197,169,.14);overflow:hidden;position:relative}
+#gsb-fill{height:100%;width:30%;background:linear-gradient(90deg,#c4a070,#4dff88);border-radius:2px;transition:width .18s linear}
+#gsb-fill.indeterminate{width:32%;position:absolute;animation:gsbSlide 1.3s ease-in-out infinite}
+@keyframes gsbSlide{0%{left:-32%}100%{left:100%}}
+.gsb-stop{padding:5px 11px;border-radius:4px;background:rgba(255,107,107,.16);
+  border:1px solid rgba(255,107,107,.5);color:#ffd0d0;font-family:inherit;
+  font-size:.64rem;letter-spacing:.08em;text-transform:uppercase;cursor:pointer;white-space:nowrap}
+.gsb-stop:hover{background:rgba(255,107,107,.32);color:#fff}
+
+.gs-engine-card{margin-top:10px;padding:9px 10px;border-radius:5px;
+  background:rgba(212,197,169,.05);border:1px solid rgba(212,197,169,.14);display:flex;flex-direction:column;gap:6px}
+.gs-eng-row{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.gs-eng-badge{display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border-radius:999px;
+  font-size:.6rem;letter-spacing:.1em;text-transform:uppercase;font-weight:600;
+  background:rgba(77,141,255,.16);border:1px solid rgba(77,141,255,.45);color:#b7d4ff}
+.gs-eng-badge.webgpu{background:rgba(77,255,136,.16);border-color:rgba(77,255,136,.5);color:#baffcf}
+#gs-eng-perf{font-size:.62rem;color:#a89b84;letter-spacing:.04em}
+#gs-eng-gpu{font-size:.62rem;color:#c8bca4;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.gs-eng-sub{font-size:.58rem;color:#8a7e6a;letter-spacing:.08em;text-transform:uppercase;margin-top:2px}
+#gs-native-panel{display:none;margin-top:10px;padding:9px 10px;border-radius:5px;
+  background:rgba(77,255,136,.04);border:1px solid rgba(77,255,136,.2);flex-direction:column;gap:6px}
+#gs-native-panel.visible{display:flex}
+.gs-native-title{font-size:.6rem;color:#9be5b0;letter-spacing:.12em;text-transform:uppercase}
+#gs-quick-paths{display:flex;flex-wrap:wrap;gap:4px}
+.gs-qpath{padding:3px 7px;border-radius:3px;background:rgba(212,197,169,.07);
+  border:1px solid rgba(212,197,169,.18);color:#d4c5a9;font-family:inherit;font-size:.6rem;cursor:pointer}
+.gs-qpath:hover{border-color:rgba(77,255,136,.5);color:#fff}
+#gs-native-path{width:100%;padding:6px 8px;background:rgba(10,10,12,.6);
+  border:1px solid rgba(212,197,169,.2);border-radius:3px;color:#e6dac2;
+  font-family:'Cascadia Code',monospace,inherit;font-size:.66rem;outline:none}
+#gs-native-path:focus{border-color:rgba(77,255,136,.55)}
+.gs-native-btns{display:flex;gap:5px}
+.gs-native-btns .gs-btn{flex:1;padding:6px 6px;font-size:.62rem;letter-spacing:.05em}
+.gs-check{display:flex;align-items:center;gap:6px;font-size:.62rem;color:#a89b84;cursor:pointer}
+.gs-check input{accent-color:#4dff88;cursor:pointer}
+
 /* Right-side Star Inspector Drawer */
 #galaxy-inspector{position:fixed;top:0;right:0;height:100%;width:min(370px,92vw);z-index:14;
   background:rgba(20,18,15,.88);backdrop-filter:blur(16px);
@@ -1080,16 +1133,28 @@ html,body{width:100%;height:100%;overflow:hidden;background:#1a1a1a;font-family:
   <button type="button" class="gs-btn" style="margin-top:8px" onclick="abortGalaxyMode()">Cancel (ESC)</button>
 </div>
 
+<div id="galaxy-stream-bar" role="status" aria-live="polite">
+  <div class="gsb-top">
+    <span class="gsb-dot"></span>
+    <div class="gsb-info">
+      <div id="gsb-title">Streaming folder…</div>
+      <div id="gsb-detail">0 files scanned · 0 B</div>
+    </div>
+    <button type="button" class="gsb-stop" onclick="stopGalaxyStream()">Stop &amp; Keep</button>
+  </div>
+  <div class="gsb-track"><div id="gsb-fill" class="indeterminate"></div></div>
+</div>
+
 <!-- Galaxy Sidebar (Left) -->
 <button id="galaxy-sidebar-toggle" onclick="toggleGalaxySidebar()">☰</button>
 <div id="galaxy-sidebar">
   <h3>File Galaxy</h3>
   <div class="gs-sub" id="gs-stats">—</div>
 
-  <div class="gs-section">Load &amp; Merge (Local Only · Up to 150k)</div>
+  <div class="gs-section">Load &amp; Stream (100% Local · No GB/TB Cap)</div>
   <div class="gs-grid">
-    <button type="button" class="gs-btn" onclick="document.getElementById('gs-folder-input').click()">📁 Scan Folder</button>
-    <button type="button" class="gs-btn" onclick="document.getElementById('gs-merge-input').click()">➕ Add Folder</button>
+    <button type="button" class="gs-btn" onclick="triggerGalaxyFolderPick(false)">📁 Scan Folder</button>
+    <button type="button" class="gs-btn" onclick="triggerGalaxyFolderPick(true)">➕ Add Folder</button>
     <button type="button" class="gs-btn" onclick="document.getElementById('gs-json-input').click()">✦ Open JSON</button>
     <button type="button" class="gs-btn" onclick="exportGalaxyJson()">💾 Export JSON</button>
   </div>
@@ -1097,7 +1162,41 @@ html,body{width:100%;height:100%;overflow:hidden;background:#1a1a1a;font-family:
   <input type="file" id="gs-folder-input" webkitdirectory multiple style="display:none" onchange="onGalaxyFolderSelected(event, false)">
   <input type="file" id="gs-merge-input" webkitdirectory multiple style="display:none" onchange="onGalaxyFolderSelected(event, true)">
   <input type="file" id="gs-json-input" accept=".json,application/json" style="display:none" onchange="onGalaxyJsonSelected(event)">
-  <div class="gs-hint">Reads only metadata inside your browser (and optional on-click preview). Nothing is uploaded. Tip: drag &amp; drop folders anywhere on screen (hold Shift to merge).</div>
+  <div class="gs-hint">Streams metadata in chunks (nothing is uploaded). You can orbit while it builds. Tip: drag &amp; drop folders anywhere (hold Shift to merge). Above the star budget, all files/bytes are still counted while reservoir sampling keeps an even spread.</div>
+
+  <div id="gs-native-panel">
+    <div class="gs-native-title">⚡ Fast Local Drive Stream (No Upload Popup)</div>
+    <div id="gs-quick-paths"></div>
+    <input type="text" id="gs-native-path" placeholder="Paste path, e.g. D:\ or C:\Users\You" onkeydown="onGalaxyNativePathKey(event)">
+    <div class="gs-native-btns">
+      <button type="button" class="gs-btn" id="gs-native-browse" onclick="pickGalaxyNativeFolder()">📂 Browse</button>
+      <button type="button" class="gs-btn" onclick="startGalaxyNativeScan(false)">⚡ Stream</button>
+      <button type="button" class="gs-btn" onclick="startGalaxyNativeScan(true)">➕ Merge</button>
+    </div>
+    <label class="gs-check"><input type="checkbox" id="gs-skip-system"> Skip node_modules, .git &amp; system folders</label>
+  </div>
+
+  <div class="gs-engine-card">
+    <div class="gs-eng-row">
+      <span class="gs-eng-badge" id="gs-eng-badge">WebGL2</span>
+      <span id="gs-eng-perf">— FPS</span>
+    </div>
+    <div id="gs-eng-gpu" title="Detected local hardware GPU">Detecting local GPU…</div>
+    <div class="gs-eng-sub">GPU Renderer</div>
+    <div class="gs-pills">
+      <button type="button" class="gs-pill active" data-gal-backend="auto" onclick="setGalaxyBackend('auto')">Auto</button>
+      <button type="button" class="gs-pill" data-gal-backend="webgpu" id="gs-btn-webgpu" onclick="setGalaxyBackend('webgpu')">WebGPU</button>
+      <button type="button" class="gs-pill" data-gal-backend="webgl2" onclick="setGalaxyBackend('webgl2')">WebGL2</button>
+    </div>
+    <div class="gs-eng-sub">Star Budget (Max Rendered · Unlimited Scan)</div>
+    <div class="gs-pills">
+      <button type="button" class="gs-pill" data-gal-budget="150000" onclick="setGalaxyStarBudget(150000)">150k</button>
+      <button type="button" class="gs-pill active" data-gal-budget="350000" onclick="setGalaxyStarBudget(350000)">350k</button>
+      <button type="button" class="gs-pill" data-gal-budget="750000" onclick="setGalaxyStarBudget(750000)">750k</button>
+      <button type="button" class="gs-pill" data-gal-budget="1500000" onclick="setGalaxyStarBudget(1500000)">1.5M</button>
+    </div>
+    <label class="gs-check"><input type="checkbox" id="gs-auto-lod" checked onchange="toggleGalaxyAutoLod(this.checked)"> Adaptive LOD (keeps smooth FPS past 180k on WebGPU)</label>
+  </div>
 
   <div class="gs-section">Color By</div>
   <div class="gs-pills">

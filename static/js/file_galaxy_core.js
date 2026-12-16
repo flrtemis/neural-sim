@@ -1,7 +1,14 @@
-// Pure, zero-dependency File Galaxy v2 math, layout, search, color, and dataset engine.
-// Imported by both the browser controller (file_galaxy.js) and Node unit tests.
+// Pure, zero-dependency File Galaxy v3 math, layout, search, color, streaming, and dataset engine.
+// Imported by the browser controller (file_galaxy.js) and Node unit tests.
 
-export const MAX_GALAXY_FILES = 150_000;
+export const STAR_BUDGET_PRESETS = [
+  { count: 150_000,   label: '150k', hint: 'Fast · light laptop GPU' },
+  { count: 350_000,   label: '350k', hint: 'Balanced · default WebGL2' },
+  { count: 750_000,   label: '750k', hint: 'High · default WebGPU' },
+  { count: 1_500_000, label: '1.5M', hint: 'Ultra · desktop GPU' },
+];
+export const MAX_GALAXY_FILES = 350_000;
+const HARD_MAX_STARS = 1_500_000;
 const MAX_CONSTELLATION_EDGES = 18_000;
 const MAX_CLUSTER_LABELS = 14;
 const HEX_COLOR_RE = /^#[0-9a-fA-F]{3,8}$/;
@@ -134,7 +141,8 @@ export function formatBytes(n) {
   if (v < 1024 ** 2) return `${(v / 1024).toFixed(1)} KB`;
   if (v < 1024 ** 3) return `${(v / 1024 ** 2).toFixed(1)} MB`;
   if (v < 1024 ** 4) return `${(v / 1024 ** 3).toFixed(2)} GB`;
-  return `${(v / 1024 ** 4).toFixed(2)} TB`;
+  if (v < 1024 ** 5) return `${(v / 1024 ** 4).toFixed(2)} TB`;
+  return `${(v / 1024 ** 5).toFixed(2)} PB`;
 }
 
 export function formatDate(ms) {
@@ -231,14 +239,15 @@ export function dirOf(posixPath) {
   return idx > 0 ? posixPath.slice(0, idx) : '';
 }
 
-export function normalizeDataset(raw, fallbackOrigin = 'Custom JSON', fileMapOut = null, rawFilesList = null) {
+export function normalizeDataset(raw, fallbackOrigin = 'Custom JSON', fileMapOut = null, rawFilesList = null, maxFiles = MAX_GALAXY_FILES) {
   if (!raw || typeof raw !== 'object' || !Array.isArray(raw.files)) {
     throw new Error('Expected a JSON object with a "files" array.');
   }
+  const cap = Math.max(1, Math.min(HARD_MAX_STARS, Math.floor(Number(maxFiles) || MAX_GALAXY_FILES)));
   const input = raw.files;
   const totalIn = input.length;
-  const stride = totalIn > MAX_GALAXY_FILES ? totalIn / MAX_GALAXY_FILES : 1;
-  const take = Math.min(totalIn, MAX_GALAXY_FILES);
+  const stride = totalIn > cap ? totalIn / cap : 1;
+  const take = Math.min(totalIn, cap);
 
   const files = new Array(take);
   const srcCounts = {};
@@ -268,7 +277,7 @@ export function normalizeDataset(raw, fallbackOrigin = 'Custom JSON', fileMapOut
     const cat = classifyCategory(ext, n);
     const hasCoords = Number.isFinite(Number(f.x)) && Number.isFinite(Number(f.y)) && Number.isFinite(Number(f.z));
 
-    files[i] = {
+    const entry = {
       n,
       p,
       dir,
@@ -282,6 +291,9 @@ export function normalizeDataset(raw, fallbackOrigin = 'Custom JSON', fileMapOut
       y: hasCoords ? Number(f.y) : hash32(`${src}:y:${dir}`) + (hash32(`jy:${p}`) - 0.5) * 0.35,
       z: hasCoords ? Number(f.z) : hash32(`${src}:z:${dir}`) + (hash32(`jz:${p}`) - 0.5) * 0.22,
     };
+    if (typeof f._rootId === 'string' && f._rootId) entry._rootId = f._rootId;
+    if (typeof f._relPath === 'string' && f._relPath) entry._relPath = f._relPath;
+    files[i] = entry;
 
     if (fileMapOut && rawFilesList && rawFilesList[rawIdx]) {
       fileMapOut.set(i, rawFilesList[rawIdx]);
@@ -298,6 +310,18 @@ export function normalizeDataset(raw, fallbackOrigin = 'Custom JSON', fileMapOut
       if (mtime < minMtime) minMtime = mtime;
       if (mtime > maxMtime) maxMtime = mtime;
     }
+  }
+
+  let totalBytesScanned = totalBytes;
+  const metaScanned = Number(raw.meta && raw.meta.total_bytes_scanned);
+  if (Number.isFinite(metaScanned) && metaScanned >= totalBytes) {
+    totalBytesScanned = metaScanned;
+  } else if (stride > 1) {
+    let allBytes = 0;
+    for (let j = 0; j < totalIn; j++) {
+      allBytes += Math.max(0, Number(input[j] && input[j].s) || 0);
+    }
+    totalBytesScanned = Math.max(totalBytes, allBytes);
   }
 
   const rawSources = (raw.meta && raw.meta.sources && typeof raw.meta.sources === 'object')
@@ -332,6 +356,7 @@ export function normalizeDataset(raw, fallbackOrigin = 'Custom JSON', fileMapOut
       total_indexed: Math.max(take, Number(raw.meta && raw.meta.total_indexed) || totalIn),
       sampled_files: take,
       total_bytes: totalBytes,
+      total_bytes_scanned: totalBytesScanned,
       max_size: maxSize,
       max_depth: maxDepth,
       min_mtime: minMtime === Infinity ? 0 : minMtime,
@@ -347,7 +372,7 @@ export function normalizeDataset(raw, fallbackOrigin = 'Custom JSON', fileMapOut
   };
 }
 
-export function mergeDatasets(base, incoming, baseFileMap = new Map(), incomingFileMap = new Map()) {
+export function mergeDatasets(base, incoming, baseFileMap = new Map(), incomingFileMap = new Map(), maxFiles = MAX_GALAXY_FILES) {
   if (!base || !base.files || base.files.length === 0) {
     return { dataset: incoming, fileMap: new Map(incomingFileMap) };
   }
@@ -388,33 +413,40 @@ export function mergeDatasets(base, incoming, baseFileMap = new Map(), incomingF
   const prefixBase = (base.meta.roots || []).length === 1;
   for (let i = 0; i < base.files.length; i++) {
     const f = base.files[i];
-    combined.push({
+    const next = {
       ...f,
       p: prefixBase ? `${baseOrigin}/${f.p}` : f.p,
-    });
+    };
+    if (f._rootId && !next._relPath) next._relPath = f.p;
+    combined.push(next);
     rawFilesList.push(baseFileMap.get(i) || null);
   }
   for (let i = 0; i < incoming.files.length; i++) {
     const f = incoming.files[i];
-    combined.push({
+    const next = {
       ...f,
       src: srcRename.get(f.src) || f.src,
       p: `${incOrigin}/${f.p}`,
-    });
+    };
+    if (f._rootId && !next._relPath) next._relPath = f.p;
+    combined.push(next);
     rawFilesList.push(incomingFileMap.get(i) || null);
   }
 
+  const baseScanned = Number(base.meta.total_bytes_scanned ?? base.meta.total_bytes) || 0;
+  const incScanned = Number(incoming.meta.total_bytes_scanned ?? incoming.meta.total_bytes) || 0;
   const newFileMap = new Map();
   const originLabel = roots.length <= 2 ? roots.join(' + ') : `${roots.length} merged sources`;
   const dataset = normalizeDataset({
     meta: {
       total_indexed: (base.meta.total_indexed || base.files.length) + (incoming.meta.total_indexed || incoming.files.length),
+      total_bytes_scanned: baseScanned + incScanned,
       origin: originLabel,
       roots,
       sources: mergedSources,
     },
     files: combined,
-  }, originLabel, newFileMap, rawFilesList);
+  }, originLabel, newFileMap, rawFilesList, maxFiles);
   return { dataset, fileMap: newFileMap };
 }
 
@@ -424,6 +456,7 @@ export function buildExportPayload(dataset) {
     meta: {
       total_indexed: dataset.meta.total_indexed,
       sampled_files: dataset.files.length,
+      total_bytes_scanned: dataset.meta.total_bytes_scanned ?? dataset.meta.total_bytes ?? 0,
       origin: dataset.meta.origin,
       exported_at: new Date().toISOString(),
       sources: Object.fromEntries(
@@ -456,7 +489,7 @@ export function buildFolderIndex(files) {
   return map;
 }
 
-function computeBoundsAndClusters(files, positions, meta) {
+export function computeBoundsAndClusters(files, positions, meta) {
   const n = files.length;
   if (n === 0) return { center: [0, 0, 0], radius: 50, clusters: [] };
   let cx = 0, cy = 0, cz = 0;
@@ -504,10 +537,19 @@ function computeBoundsAndClusters(files, positions, meta) {
   return { center: [cx, cy, cz], radius: Math.max(12, maxR || 50), clusters };
 }
 
-function buildSiblingEdges(files, positions, maxEdges = MAX_CONSTELLATION_EDGES) {
+export function buildSiblingEdges(files, positions, maxEdges = MAX_CONSTELLATION_EDGES) {
   const n = files.length;
-  if (n < 2) return new Float32Array(0);
-  const folders = buildFolderIndex(files);
+  if (n < 2 || maxEdges <= 0) return new Float32Array(0);
+  // On massive galaxies, evenly stride through files so we don't allocate a
+  // million-entry Map just to emit up to 18k constellation filaments.
+  const stride = n > 120_000 ? Math.max(1, Math.floor(n / 120_000)) : 1;
+  const folders = new Map();
+  for (let i = 0; i < n; i += stride) {
+    const dir = files[i].dir || '';
+    let list = folders.get(dir);
+    if (!list) { list = []; folders.set(dir, list); }
+    list.push(i);
+  }
   const segs = [];
   for (const list of folders.values()) {
     if (list.length < 2) continue;
@@ -650,13 +692,25 @@ function layoutSphere(files, meta) {
   const n = files.length;
   const positions = new Float32Array(n * 3);
   if (n === 0) return { positions, edges: new Float32Array(0), ...computeBoundsAndClusters(files, positions, meta) };
-  // Sort indices by source then folder so each source forms a crisp continent
-  const order = Array.from({ length: n }, (_, i) => i).sort((a, b) => {
-    const sa = files[a].src, sb = files[b].src;
-    if (sa !== sb) return sa < sb ? -1 : 1;
-    const da = files[a].dir, db = files[b].dir;
-    return da < db ? -1 : da > db ? 1 : 0;
-  });
+  // Bucket by source (O(n) instead of O(n log n) string comparisons) so each
+  // source forms a crisp continent even at 1M+ stars.
+  const buckets = new Map();
+  for (let i = 0; i < n; i++) {
+    const s = files[i].src;
+    let list = buckets.get(s);
+    if (!list) { list = []; buckets.set(s, list); }
+    list.push(i);
+  }
+  const srcKeys = [...buckets.keys()].sort();
+  const order = new Uint32Array(n);
+  let cursor = 0;
+  for (let k = 0; k < srcKeys.length; k++) {
+    const list = buckets.get(srcKeys[k]);
+    if (list.length <= 40_000) {
+      list.sort((a, b) => (files[a].dir < files[b].dir ? -1 : files[a].dir > files[b].dir ? 1 : 0));
+    }
+    for (let j = 0; j < list.length; j++) order[cursor++] = list[j];
+  }
   const golden = Math.PI * (3 - Math.sqrt(5));
   const maxLog = Math.max(1, Math.log10((meta && meta.max_size ? meta.max_size : 1024) + 1));
   const R = 48;
@@ -944,4 +998,394 @@ export function rawEntriesFromFileList(fileList) {
     };
   }
   return { rootName, raw: { meta: { total_indexed: list.length, origin: rootName }, files }, list };
+}
+
+// ── Streaming & Reservoir Sampling (v3) ─────────────────────────────────────
+
+export function mulberry32(seed = 0x9e3779b9) {
+  let a = (seed >>> 0) || 1;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+export function computeStreamingSpiralPos(x, y, z, out, offset) {
+  // Deterministic 4-arm barred spiral over expected hashed-coordinate range [-0.11, 1.11].
+  const nx = Math.max(0, Math.min(1, (x + 0.11) / 1.22));
+  const ny = Math.max(0, Math.min(1, (y + 0.175) / 1.35));
+  const nz = Math.max(0, Math.min(1, (z + 0.11) / 1.22));
+  const ARMS = 4;
+  const ARM_SEP = (Math.PI * 2) / ARMS;
+  const WIND = 0.16;
+  const DISK_R = 68;
+  const DISK_H = 5.5;
+  const cx = nx - 0.5;
+  const cz = nz - 0.5;
+  const dist = Math.sqrt(cx * cx + cz * cz) * 2;
+  const angle = Math.atan2(cz, cx);
+  const armIdx = Math.round((angle / ARM_SEP) % ARMS);
+  const armBase = armIdx * ARM_SEP;
+  const spiralAngle = armBase + dist * WIND * 20 + (angle - armBase) * 0.32;
+  const r = 3.5 + Math.pow(dist, 0.82) * DISK_R;
+  const yScale = (0.35 + Math.exp(-dist * 1.8) * 1.4) * DISK_H;
+  out[offset]     = Math.cos(spiralAngle) * r;
+  out[offset + 1] = (ny - 0.5) * yScale;
+  out[offset + 2] = Math.sin(spiralAngle) * r;
+}
+
+const _CAT_RGB_FAST = Object.fromEntries(
+  Object.entries(FILE_CATEGORIES).map(([k, v]) => [k, hexToRgb(v.color)]),
+);
+
+export function computeSingleFileColor(f, mode, sourceRgb, maxLogSize, minMtime, maxMtime, maxDepth, out, offset) {
+  let rgb;
+  if (mode === 'type') {
+    rgb = _CAT_RGB_FAST[f.cat] || _CAT_RGB_FAST.other;
+  } else if (mode === 'size') {
+    rgb = sampleRamp(SIZE_RAMP, Math.log10((f.s || 0) + 1) / Math.max(1, maxLogSize));
+  } else if (mode === 'age') {
+    const span = maxMtime > minMtime ? (maxMtime - minMtime) : 0;
+    const t = span > 0 && f.m > 0 ? (f.m - minMtime) / span : 0.5;
+    rgb = sampleRamp(AGE_RAMP, t);
+  } else if (mode === 'depth') {
+    rgb = sampleRamp(DEPTH_RAMP, (f.d || 0) / Math.max(1, maxDepth));
+  } else {
+    rgb = sourceRgb || _CAT_RGB_FAST.other;
+  }
+  out[offset]     = rgb[0];
+  out[offset + 1] = rgb[1];
+  out[offset + 2] = rgb[2];
+}
+
+export function compactTupleToRaw(tuple) {
+  // Compact NDJSON wire tuple from local native scanner: [rel_posix, size, mtime_ms]
+  const rel = String(tuple[0] || '').replace(/\\/g, '/').replace(/^\/+/, '');
+  const parts = rel.split('/');
+  const name = parts[parts.length - 1] || 'file';
+  const dot = name.lastIndexOf('.');
+  const ext = dot > 0 ? name.slice(dot).toLowerCase() : '';
+  const src = parts.length > 1 ? parts[0] : (ext ? ext.slice(1) : 'root');
+  return {
+    n: name,
+    p: rel,
+    ext,
+    src,
+    s: Math.max(0, Number(tuple[1]) || 0),
+    m: Math.max(0, Number(tuple[2]) || 0),
+  };
+}
+
+export function createStreamingAccumulator(opts = {}) {
+  const maxStars = Math.max(1, Math.min(HARD_MAX_STARS, Math.floor(Number(opts.maxStars) || MAX_GALAXY_FILES)));
+  const origin = String(opts.origin || 'Local folder');
+  const rootId = typeof opts.rootId === 'string' && opts.rootId ? opts.rootId : '';
+  const baseDataset = opts.baseDataset && Array.isArray(opts.baseDataset.files) && opts.baseDataset.files.length > 0
+    ? opts.baseDataset
+    : null;
+  const isMerge = Boolean(baseDataset);
+  const rng = typeof opts.rng === 'function' ? opts.rng : mulberry32(opts.seed ?? 0x517cc1b7);
+
+  const files = [];
+  const fileMap = new Map();
+  const sources = {};
+  const srcRgb = new Map();
+  const categories = {};
+  const srcRename = new Map();
+  const existingBaseSources = new Set();
+
+  let palOffset = 0;
+  let totalSeen = 0;
+  let totalBytesSampled = 0;
+  let totalBytesScanned = 0;
+  let maxSize = 0;
+  let maxDepth = 0;
+  let minMtime = Infinity;
+  let maxMtime = 0;
+  let baseCount = 0;
+  let baseScannedCount = 0;
+  let baseScannedBytes = 0;
+
+  let roots = [origin];
+  if (isMerge) {
+    const baseOrigin = baseDataset.meta.origin || 'Set A';
+    roots = [...new Set([...(baseDataset.meta.roots || [baseOrigin]), origin])];
+    for (const [k, v] of Object.entries(baseDataset.meta.sources || {})) {
+      existingBaseSources.add(k);
+      const col = sanitizeHex(v.color, FALLBACK_PALETTE[palOffset++ % FALLBACK_PALETTE.length]);
+      sources[k] = { label: String(v.label || k), color: col, sampled_files: 0, total_bytes: 0 };
+      srcRgb.set(k, hexToRgb(col));
+    }
+    const prefixBase = (baseDataset.meta.roots || []).length === 1;
+    const baseFiles = baseDataset.files;
+    const baseMap = opts.baseFileMap instanceof Map ? opts.baseFileMap : new Map();
+    const keepBase = Math.min(baseFiles.length, maxStars);
+    for (let i = 0; i < keepBase; i++) {
+      const f = baseFiles[i];
+      const clone = {
+        ...f,
+        p: prefixBase ? `${baseOrigin}/${f.p}` : f.p,
+      };
+      if (f._rootId && !clone._relPath) clone._relPath = f.p;
+      files.push(clone);
+      if (baseMap.has(i)) fileMap.set(i, baseMap.get(i));
+      addStats(clone);
+    }
+    baseCount = files.length;
+    baseScannedCount = Math.max(baseCount, Number(baseDataset.meta.total_indexed) || baseCount);
+    baseScannedBytes = Math.max(
+      totalBytesSampled,
+      Number(baseDataset.meta.total_bytes_scanned ?? baseDataset.meta.total_bytes) || totalBytesSampled,
+    );
+    totalSeen = baseScannedCount;
+    totalBytesScanned = baseScannedBytes;
+  }
+
+  function ensureSource(rawSrc, newSourcesOut) {
+    const keyIn = String(rawSrc || 'other');
+    let key = srcRename.get(keyIn);
+    if (!key) {
+      key = keyIn;
+      if (isMerge && existingBaseSources.has(key)) {
+        key = `${origin}/${keyIn}`;
+        let suffix = 2;
+        while (existingBaseSources.has(key) || sources[key]) {
+          key = `${origin}/${keyIn}_${suffix++}`;
+        }
+      }
+      srcRename.set(keyIn, key);
+    }
+    if (!sources[key]) {
+      const col = sanitizeHex(
+        (key === keyIn ? SOURCE_COLORS[key] : null) || FALLBACK_PALETTE[palOffset++ % FALLBACK_PALETTE.length],
+        '#d4c5a9',
+      );
+      sources[key] = {
+        label: key === keyIn ? keyIn : `${origin} · ${keyIn}`,
+        color: col,
+        sampled_files: 0,
+        total_bytes: 0,
+      };
+      srcRgb.set(key, hexToRgb(col));
+      if (newSourcesOut) newSourcesOut.push(key);
+    }
+    return key;
+  }
+
+  function addStats(entry) {
+    const srcMeta = sources[entry.src];
+    if (srcMeta) {
+      srcMeta.sampled_files++;
+      srcMeta.total_bytes += entry.s;
+    }
+    let catMeta = categories[entry.cat];
+    if (!catMeta) {
+      const info = FILE_CATEGORIES[entry.cat] || FILE_CATEGORIES.other;
+      catMeta = { label: info.label, color: info.color, count: 0, bytes: 0 };
+      categories[entry.cat] = catMeta;
+    }
+    catMeta.count++;
+    catMeta.bytes += entry.s;
+    totalBytesSampled += entry.s;
+    if (entry.s > maxSize) maxSize = entry.s;
+    if (entry.d > maxDepth) maxDepth = entry.d;
+    if (entry.m > 0) {
+      if (entry.m < minMtime) minMtime = entry.m;
+      if (entry.m > maxMtime) maxMtime = entry.m;
+    }
+  }
+
+  function removeStats(entry) {
+    const srcMeta = sources[entry.src];
+    if (srcMeta) {
+      srcMeta.sampled_files = Math.max(0, srcMeta.sampled_files - 1);
+      srcMeta.total_bytes = Math.max(0, srcMeta.total_bytes - entry.s);
+    }
+    const catMeta = categories[entry.cat];
+    if (catMeta) {
+      catMeta.count = Math.max(0, catMeta.count - 1);
+      catMeta.bytes = Math.max(0, catMeta.bytes - entry.s);
+    }
+    totalBytesSampled = Math.max(0, totalBytesSampled - entry.s);
+  }
+
+  function normalizeOne(raw, newSourcesOut) {
+    const rel = String(raw.p || raw.n || 'file').replace(/\\/g, '/').replace(/^\/+/, '');
+    const p = isMerge ? `${origin}/${rel}` : rel;
+    const n = String(raw.n || rel.split('/').pop() || 'file');
+    const dot = n.lastIndexOf('.');
+    const ext = typeof raw.ext === 'string'
+      ? raw.ext.toLowerCase()
+      : (dot > 0 ? n.slice(dot).toLowerCase() : '');
+    const src = ensureSource(raw.src, newSourcesOut);
+    const dir = dirOf(p);
+    const depth = dir ? dir.split('/').length : 0;
+    const size = Math.max(0, Number(raw.s) || 0);
+    const mtime = Number.isFinite(Number(raw.m)) && Number(raw.m) > 0 ? Number(raw.m) : 0;
+    const cat = classifyCategory(ext, n);
+    const hasCoords = Number.isFinite(Number(raw.x)) && Number.isFinite(Number(raw.y)) && Number.isFinite(Number(raw.z));
+    const entry = {
+      n,
+      p,
+      dir,
+      ext,
+      src,
+      cat,
+      s: size,
+      m: mtime,
+      d: depth,
+      x: hasCoords ? Number(raw.x) : hash32(`${src}:x:${dir}`) + (hash32(`jx:${p}`) - 0.5) * 0.22,
+      y: hasCoords ? Number(raw.y) : hash32(`${src}:y:${dir}`) + (hash32(`jy:${p}`) - 0.5) * 0.35,
+      z: hasCoords ? Number(raw.z) : hash32(`${src}:z:${dir}`) + (hash32(`jz:${p}`) - 0.5) * 0.22,
+    };
+    if (rootId) {
+      entry._rootId = rootId;
+      entry._relPath = rel;
+    }
+    return entry;
+  }
+
+  function pushBatch(rawItems, handles = null, replacements = null, serverStats = null) {
+    const appendedStart = files.length;
+    let appendedCount = 0;
+    const replacedSlots = [];
+    const newSources = [];
+    const items = rawItems || [];
+    const useServerStats = Boolean(serverStats && Number.isFinite(serverStats.seen));
+
+    for (let i = 0; i < items.length; i++) {
+      const raw = items[i];
+      if (!raw) continue;
+      const sz = Math.max(0, Number(raw.s) || 0);
+      if (!useServerStats) {
+        totalSeen++;
+        totalBytesScanned += sz;
+      }
+      const handle = handles ? handles[i] : null;
+      if (files.length < maxStars) {
+        const entry = normalizeOne(raw, newSources);
+        const idx = files.length;
+        files.push(entry);
+        if (handle) fileMap.set(idx, handle);
+        addStats(entry);
+        appendedCount++;
+      } else if (!useServerStats) {
+        // Vitter's Algorithm R reservoir sampling for uniform global spread
+        const slot = Math.floor(rng() * totalSeen);
+        if (slot < maxStars) {
+          const entry = normalizeOne(raw, newSources);
+          removeStats(files[slot]);
+          files[slot] = entry;
+          if (handle) fileMap.set(slot, handle);
+          else fileMap.delete(slot);
+          addStats(entry);
+          replacedSlots.push(slot);
+        }
+      } else {
+        // Merging a server-sampled stream when base + incoming exceeds maxStars
+        const mergedSeen = baseScannedCount + Number(serverStats.seen);
+        const slot = Math.floor(rng() * Math.max(1, mergedSeen));
+        if (slot < maxStars) {
+          const entry = normalizeOne(raw, newSources);
+          removeStats(files[slot]);
+          files[slot] = entry;
+          fileMap.delete(slot);
+          addStats(entry);
+          replacedSlots.push(slot);
+        }
+      }
+    }
+
+    if (replacements && replacements.length > 0) {
+      for (let i = 0; i < replacements.length; i++) {
+        const rep = replacements[i];
+        const rawSlot = Math.floor(Number(rep.slot));
+        if (!Number.isFinite(rawSlot) || rawSlot < 0) continue;
+        // Offset slot by baseCount when merging into an existing galaxy
+        const slot = isMerge
+          ? ((baseCount + rawSlot) < files.length ? (baseCount + rawSlot) : Math.floor(rng() * Math.max(1, files.length)))
+          : rawSlot;
+        if (slot < 0 || slot >= files.length) continue;
+        const entry = normalizeOne(rep.raw, newSources);
+        removeStats(files[slot]);
+        files[slot] = entry;
+        fileMap.delete(slot);
+        addStats(entry);
+        replacedSlots.push(slot);
+      }
+    }
+
+    if (useServerStats) {
+      totalSeen = Math.max(files.length, baseScannedCount + Math.floor(Number(serverStats.seen) || 0));
+      if (Number.isFinite(serverStats.bytes)) {
+        totalBytesScanned = Math.max(totalBytesSampled, baseScannedBytes + Math.max(0, Number(serverStats.bytes)));
+      }
+    }
+
+    return {
+      appendedStart,
+      appendedCount,
+      replacedSlots,
+      totalSeen,
+      totalBytesScanned,
+      sampledCount: files.length,
+      newSources,
+    };
+  }
+
+  function snapshotMeta() {
+    const cleanSources = {};
+    for (const [k, v] of Object.entries(sources)) {
+      if (v.sampled_files > 0) cleanSources[k] = { ...v };
+    }
+    const cleanCats = {};
+    for (const [k, v] of Object.entries(categories)) {
+      if (v.count > 0) cleanCats[k] = { ...v };
+    }
+    const originLabel = roots.length <= 2 ? roots.join(' + ') : `${roots.length} merged sources`;
+    return {
+      total_indexed: Math.max(files.length, totalSeen),
+      sampled_files: files.length,
+      total_bytes: totalBytesSampled,
+      total_bytes_scanned: Math.max(totalBytesSampled, totalBytesScanned),
+      max_size: maxSize,
+      max_depth: maxDepth,
+      min_mtime: minMtime === Infinity ? 0 : minMtime,
+      max_mtime: maxMtime,
+      origin: originLabel,
+      roots: [...roots],
+      sources: cleanSources,
+      categories: cleanCats,
+    };
+  }
+
+  function finalize() {
+    return {
+      dataset: { meta: snapshotMeta(), files },
+      fileMap,
+    };
+  }
+
+  return {
+    files,
+    fileMap,
+    maxStars,
+    getSourceRgb: (src) => srcRgb.get(src) || _CAT_RGB_FAST.other,
+    getStats: () => ({
+      sampledCount: files.length,
+      totalSeen,
+      totalBytesSampled,
+      totalBytesScanned,
+      maxSize,
+      maxDepth,
+      minMtime: minMtime === Infinity ? 0 : minMtime,
+      maxMtime,
+      sampled: totalSeen > files.length,
+    }),
+    pushBatch,
+    snapshotMeta,
+    finalize,
+  };
 }

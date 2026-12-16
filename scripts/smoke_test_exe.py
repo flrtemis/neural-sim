@@ -167,6 +167,7 @@ def main() -> int:
             "/static/js/audio_input.js",
             "/static/js/brain3d.js",
             "/static/js/charts.js",
+            "/static/js/engine.js",
             "/static/js/file_galaxy.js",
             "/static/js/file_galaxy_core.js",
             "/static/vendor/three.module.min.js",
@@ -190,6 +191,33 @@ def main() -> int:
         code, hdrs, _ = _http_get(f"{base}/static/css/observatory.css")
         assert code == 200 and "css" in hdrs.get("content-type", "")
         print(f"  Verified {len(js_routes)} JS modules + CSS + HTML routes (all 200, valid MIME types)")
+
+        # 3b. Native loopback File Galaxy v3 streaming scanner & local preview
+        code, _, body = _http_get(f"{base}/api/galaxy/capabilities")
+        caps = json.loads(body.decode("utf-8"))
+        assert code == 200 and caps.get("local_scan") is True, f"capabilities: {caps}"
+        scan_sample = tmp_dir / "galaxy_sample"
+        scan_sample.mkdir()
+        (scan_sample / "note.txt").write_text("hello-galaxy", encoding="utf-8")
+        scan_req = urllib.request.Request(
+            f"{base}/api/galaxy/scan-stream",
+            data=json.dumps({"path": str(scan_sample), "max_stars": 100}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(scan_req, timeout=15) as resp:
+            ndjson_lines = [json.loads(ln) for ln in resp.read().decode("utf-8").splitlines() if ln.strip()]
+        assert ndjson_lines[0]["t"] == "meta" and ndjson_lines[-1]["t"] == "done"
+        assert ndjson_lines[-1]["seen"] == 1 and ndjson_lines[-1]["bytes"] == 12
+        rid = ndjson_lines[0]["root_id"]
+        code, _, preview = _http_get(f"{base}/api/galaxy/local-file?root_id={rid}&rel=note.txt&max_bytes=5")
+        assert code == 200 and preview == b"hello"
+        try:
+            _http_get(f"{base}/api/galaxy/local-file?root_id={rid}&rel=../config.yaml")
+            raise AssertionError("Traversal unexpectedly succeeded")
+        except urllib.error.HTTPError as he:
+            assert he.code == 403
+        print("  /api/galaxy/{capabilities,scan-stream,local-file} verified")
 
         # 4. REST API + external config override verification
         code, _, body = _http_get(f"{base}/api/status")
