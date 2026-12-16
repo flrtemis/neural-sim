@@ -363,12 +363,13 @@ def main() -> int:
 
         print("ALL HEADLESS BROWSER E2E CHECKS PASSED.")
         return 0
-    except Exception:
+    except Exception as exc:
         import traceback
         traceback.print_exc()
         if log_path.exists():
             print("\n--- server log tail ---")
             print(log_path.read_text(encoding="utf-8", errors="replace")[-3000:])
+        print(f"SMOKE_FAILURE: {type(exc).__name__}: {exc}")
         return 1
     finally:
         if proc is not None and proc.poll() is None:

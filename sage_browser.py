@@ -101,11 +101,41 @@ def _ws_connect(url: str, **kwargs: Any):
         "max_size": MAX_WS_PAYLOAD,
         "ping_interval": 20,
         "ping_timeout": 20,
+        "compression": None,
         **kwargs,
     }
     if _WS_SUPPORTS_PROXY:
         opts.setdefault("proxy", None)
     return websockets.connect(url, **opts)
+
+
+def _probe_devtools_version(ws_url: str, timeout: float = 5.0, proc: Any = None) -> Tuple[Optional[str], Optional[str]]:
+    """Poll http://<host>:<port>/json/version until CDP HTTP responds with 200.
+
+    Returns (webSocketDebuggerUrl_or_None, last_error_or_None).
+    """
+    parsed = urllib.parse.urlparse(ws_url)
+    host = parsed.hostname or "127.0.0.1"
+    port = parsed.port
+    if not port:
+        return None, None
+    ver_url = f"http://{host}:{port}/json/version"
+    deadline = time.monotonic() + timeout
+    last_err: Optional[str] = None
+    while time.monotonic() < deadline:
+        if proc is not None and proc.poll() is not None:
+            return None, f"process exited (code {proc.returncode})"
+        try:
+            with _NO_PROXY_OPENER.open(ver_url, timeout=1.5) as resp:
+                if resp.status == 200:
+                    data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                    dbg = data.get("webSocketDebuggerUrl")
+                    return (str(dbg) if dbg else ws_url), None
+                last_err = f"HTTP {resp.status}"
+        except Exception as exc:
+            last_err = f"{type(exc).__name__}: {exc}"
+        time.sleep(0.15)
+    return None, last_err
 
 
 # ---------------------------------------------------------------------------
@@ -904,7 +934,35 @@ class SageBrowserManager:
                 else:
                     proc, ws_url = await asyncio.to_thread(self._spawn_process_blocking, args, profile)
                 self._proc = proc
-                self._cdp_ws = await _ws_connect(ws_url, open_timeout=15)
+
+                ver_err: Optional[str] = None
+                if self._process_launcher is None:
+                    ready_url, ver_err = await asyncio.to_thread(_probe_devtools_version, ws_url, 6.0, proc)
+                    if ready_url:
+                        ws_url = ready_url
+
+                last_ws_exc: Optional[Exception] = None
+                for attempt in range(8):
+                    try:
+                        self._cdp_ws = await _ws_connect(ws_url, open_timeout=10)
+                        last_ws_exc = None
+                        break
+                    except Exception as exc:
+                        last_ws_exc = exc
+                        if proc is not None and proc.poll() is not None:
+                            break
+                        if attempt < 7:
+                            await asyncio.sleep(0.25 * (attempt + 1) if attempt < 4 else 1.0)
+                if last_ws_exc is not None:
+                    rc = proc.poll() if proc is not None else None
+                    cause = f" (cause: {last_ws_exc.__cause__!r})" if last_ws_exc.__cause__ else ""
+                    ver_note = f" /json/version={ver_err!r}" if ver_err else ""
+                    tail = " | ".join(self._stderr_tail[-8:])
+                    raise RuntimeError(
+                        f"CDP handshake failed for {ws_url}: {type(last_ws_exc).__name__}: {last_ws_exc}{cause}; "
+                        f"proc_rc={rc}{ver_note}; stderr={tail}"
+                    ) from last_ws_exc
+
                 self._reader_task = asyncio.create_task(self._cdp_reader_loop(), name="sage-browser-cdp")
 
                 # Discover or create primary page target and attach with flatten=True.
@@ -955,7 +1013,9 @@ class SageBrowserManager:
                 self._last_error = str(exc)
                 await self._cleanup_locked()
                 self._broadcast_state()
-                raise
+                if isinstance(exc, RuntimeError):
+                    raise
+                raise RuntimeError(f"Failed to start Sage's browser: {type(exc).__name__}: {exc}") from exc
 
     async def stop(self) -> Dict[str, Any]:
         async with self._lifecycle_lock:

@@ -398,3 +398,25 @@ def test_external_upstream_offline_status_is_graceful(tmp_path: Path):
         assert st["enabled"] is True
         assert st["available"] is False
         assert st["mode"] == "external"
+
+
+def test_cdp_handshake_failure_returns_503_and_cleans_up(tmp_path: Path):
+    proc = _FakeProc()
+    proc._rc = 1  # Already exited -> retry loop exits immediately
+
+    mgr = sb.SageBrowserManager(
+        data_dir_provider=lambda: tmp_path,
+        process_launcher=lambda _args, _prof: (proc, "ws://127.0.0.1:19998/devtools/browser/dead"),
+    )
+    app = FastAPI()
+    app.include_router(sb.create_browser_router(
+        mgr,
+        is_enabled=lambda: True,
+        is_request_allowed=lambda _r: True,
+        is_ws_allowed=lambda _w: True,
+    ))
+    with TestClient(app) as client:
+        r = client.post("/api/browser/start", json={})
+        assert r.status_code == 503
+        assert "CDP handshake failed" in r.json()["detail"]
+        assert client.get("/api/browser/status").json()["running"] is False
