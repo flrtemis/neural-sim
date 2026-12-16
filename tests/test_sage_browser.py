@@ -420,3 +420,141 @@ def test_cdp_handshake_failure_returns_503_and_cleans_up(tmp_path: Path):
         assert r.status_code == 503
         assert "CDP handshake failed" in r.json()["detail"]
         assert client.get("/api/browser/status").json()["running"] is False
+
+
+def test_launch_args_stay_minimal(tmp_path: Path, monkeypatch):
+    monkeypatch.delenv("SAGE_BROWSER_MUTE", raising=False)
+    monkeypatch.delenv("SAGE_BROWSER_SOFTWARE_GL", raising=False)
+    monkeypatch.delenv("SAGE_BROWSER_NO_SANDBOX", raising=False)
+    mgr = sb.SageBrowserManager(data_dir_provider=lambda: tmp_path)
+    args = mgr._build_launch_args("msedge.exe", tmp_path / "prof")
+    assert args == [
+        "msedge.exe",
+        "--headless=new",
+        "--remote-debugging-port=0",
+        f"--user-data-dir={tmp_path / 'prof'}",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "about:blank",
+    ]
+    assert not any(a.startswith("--disable-features") for a in args)
+
+
+def test_reader_and_media_channels_and_privacy(tmp_path: Path):
+    import http.server
+    import socketserver
+    import struct
+    import threading
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = (
+                b"<html><head><title>Sage Test Doc</title><style>body{color:red}</style></head>"
+                b"<body><h1>Hello Sage</h1><p>Read <a href='/next'>Next Page</a>.</p>"
+                b"<script>window.bad=1;</script></body></html>"
+            )
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args):
+            pass
+
+    httpd = socketserver.TCPServer(("127.0.0.1", 0), _Handler)
+    port = httpd.server_address[1]
+    th = threading.Thread(target=httpd.serve_forever, daemon=True)
+    th.start()
+
+    try:
+        mgr = sb.SageBrowserManager(data_dir_provider=lambda: tmp_path)
+        app = FastAPI()
+        app.include_router(sb.create_browser_router(
+            mgr,
+            is_enabled=lambda: True,
+            is_request_allowed=lambda _r: True,
+            is_ws_allowed=lambda _w: True,
+        ))
+        with TestClient(app) as client:
+            # Offline reader home
+            home = client.post("/api/browser/reader", json={"url": "sage://home"}).json()
+            assert home["engine"] == "reader"
+            assert "SAGE MONITOR" in home["text"]
+            assert len(home["links"]) >= 2
+
+            # Loopback HTML fetch + numbered link extraction + script/style stripping
+            pg = client.post("/api/browser/reader", json={"url": f"http://127.0.0.1:{port}/", "prefer_lynx": False}).json()
+            assert pg["title"] == "Sage Test Doc"
+            assert "# Hello Sage" in pg["text"]
+            assert "window.bad" not in pg["text"]
+            assert "color:red" not in pg["text"]
+            assert pg["links"] == [{"id": 1, "label": "Next Page", "url": f"http://127.0.0.1:{port}/next"}]
+
+            # Blocked schemes & recursive fetch
+            assert client.post("/api/browser/reader", json={"url": "file:///etc/passwd"}).status_code == 400
+            assert client.post("/api/browser/reader", json={"url": "javascript:alert(1)"}).status_code == 400
+            assert client.post("/api/browser/reader", json={"url": "http://127.0.0.1:7860/api/browser/status"}).status_code == 400
+
+            # Media channel: local WAV + Range 206 + snapshot + text + invalid token/ext
+            wav_file = tmp_path / "sample.wav"
+            pcm = b"\x00\x00" * 400
+            wav_bytes = (
+                b"RIFF" + struct.pack("<I", 36 + len(pcm)) + b"WAVEfmt "
+                + struct.pack("<IHHIIHH", 16, 1, 1, 8000, 16000, 2, 16)
+                + b"data" + struct.pack("<I", len(pcm)) + pcm
+            )
+            wav_file.write_bytes(wav_bytes)
+            bad_file = tmp_path / "secret.txt"
+            bad_file.write_text("nope", encoding="utf-8")
+
+            assert client.post("/api/browser/media/load", json={"url": str(bad_file)}).status_code == 400
+            assert client.post("/api/browser/media/load", json={"url": "javascript:1"}).status_code == 400
+            assert client.get("/api/browser/media/stream?token=doesnotexist123").status_code == 404
+
+            res = client.post("/api/browser/media/load", json={"url": str(wav_file)}).json()
+            item = res["item"]
+            assert item["engine"] == "file"
+            assert item["is_audio_only"] is True
+
+            full = client.get(item["stream_url"])
+            assert full.status_code == 200
+            assert full.content == wav_bytes
+
+            part = client.get(item["stream_url"], headers={"Range": "bytes=0-11"})
+            assert part.status_code == 206
+            assert part.content == b"RIFF" + wav_bytes[4:8] + b"WAVE"
+            assert part.headers["content-range"] == f"bytes 0-11/{len(wav_bytes)}"
+
+            # Snapshot round-trip
+            assert client.post("/api/browser/media/snapshot", content=b"notjpeg").status_code == 400
+            fake_jpg = b"\xff\xd8\xff\xe0testjpeg"
+            assert client.post("/api/browser/media/snapshot", content=fake_jpg).status_code == 200
+            got_jpg = client.get("/api/browser/media/snapshot")
+            assert got_jpg.status_code == 200
+            assert got_jpg.content == fake_jpg
+
+            mt = client.get("/api/browser/media/text").json()
+            assert "sample" in mt["title"]
+
+            stopped = client.post("/api/browser/media/stop").json()
+            assert stopped["active"] is None
+            assert client.get("/api/browser/media/snapshot").status_code == 404
+
+        # Privacy when disabled (non-loopback)
+        app_off = FastAPI()
+        app_off.include_router(sb.create_browser_router(
+            mgr,
+            is_enabled=lambda: False,
+            is_request_allowed=lambda _r: False,
+            is_ws_allowed=lambda _w: False,
+        ))
+        with TestClient(app_off) as c_off:
+            ms = c_off.get("/api/browser/media/status").json()
+            assert ms["enabled"] is False
+            assert ms["active"] is None
+            assert all(v is False for v in ms["tools"].values())
+            assert c_off.post("/api/browser/reader", json={"url": "sage://home"}).status_code == 403
+            assert c_off.post("/api/browser/media/load", json={"url": str(wav_file)}).status_code == 403
+    finally:
+        httpd.shutdown()

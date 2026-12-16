@@ -888,8 +888,8 @@ body.sage-browser-open #dataset-upload-btn{opacity:0!important;pointer-events:no
 
 #sage-browser-bar{
   position:fixed;top:14px;left:50%;transform:translate(-50%,-16px);
-  width:min(1020px,95vw);z-index:30;
-  display:flex;align-items:center;gap:8px;padding:7px 10px;
+  width:min(1180px,96vw);z-index:30;
+  display:flex;align-items:center;gap:8px;padding:7px 10px;flex-wrap:wrap;
   background:rgba(18,20,26,.92);backdrop-filter:blur(16px);
   border:1px solid rgba(212,197,169,.24);border-radius:14px;
   box-shadow:0 14px 40px rgba(0,0,0,.52);
@@ -897,6 +897,42 @@ body.sage-browser-open #dataset-upload-btn{opacity:0!important;pointer-events:no
   font-family:'Segoe UI',system-ui,-apple-system,sans-serif;
 }
 #sage-browser-bar.visible{opacity:1;pointer-events:auto;transform:translate(-50%,0)}
+.sb-channels{
+  display:flex;align-items:center;gap:2px;padding:2px;border-radius:9px;
+  background:rgba(8,10,15,.78);border:1px solid rgba(255,255,255,.1);flex-shrink:0;
+}
+.sb-ch-btn{
+  height:26px;padding:0 10px;border-radius:7px;border:1px solid transparent;
+  background:transparent;color:rgba(220,224,234,.66);font-size:.66rem;font-weight:600;
+  letter-spacing:.08em;text-transform:uppercase;cursor:pointer;
+  transition:background .14s,color .14s,border-color .14s;
+}
+.sb-ch-btn:hover{color:#fff;background:rgba(255,255,255,.06)}
+.sb-ch-btn.active[data-ch="media"]{background:rgba(232,174,84,.2);border-color:rgba(232,174,84,.58);color:#ffe4b5}
+.sb-ch-btn.active[data-ch="reader"]{background:rgba(92,208,232,.18);border-color:rgba(92,208,232,.55);color:#ccf6ff}
+.sb-ch-btn.active[data-ch="web"]{background:rgba(122,162,247,.22);border-color:rgba(122,162,247,.58);color:#e4ecff}
+
+#sage-browser-media-bar{
+  position:fixed;left:50%;bottom:44px;transform:translate(-50%,12px);z-index:28;
+  width:min(820px,94vw);display:flex;align-items:center;gap:8px;padding:6px 12px;
+  background:rgba(16,18,24,.92);backdrop-filter:blur(14px);
+  border:1px solid rgba(232,174,84,.3);border-radius:12px;
+  box-shadow:0 12px 34px rgba(0,0,0,.52);
+  opacity:0;pointer-events:none;transition:opacity .18s ease,transform .2s ease;
+  font-family:'Segoe UI',system-ui,sans-serif;
+}
+#sage-browser-media-bar.visible{opacity:1;pointer-events:auto;transform:translate(-50%,0)}
+.sb-m-time{
+  font-size:.68rem;color:rgba(232,226,210,.82);min-width:34px;text-align:center;
+  font-family:'Cascadia Code','Consolas',monospace;flex-shrink:0;
+}
+.sb-scrub{flex:1;min-width:80px;accent-color:#e8ae54;cursor:pointer;height:4px}
+.sb-vol{width:68px;accent-color:#d4c5a9;cursor:pointer;height:4px;flex-shrink:0}
+.sb-wake-actions{display:flex;flex-wrap:wrap;justify-content:center;gap:8px;margin-top:4px}
+.sb-wake-btn.secondary{
+  border-color:rgba(212,197,169,.42);background:rgba(212,197,169,.1);color:#f2ede1;
+}
+.sb-wake-btn.secondary:hover:not(:disabled){background:rgba(212,197,169,.22)}
 .sb-nav,.sb-actions{display:flex;align-items:center;gap:4px;flex-shrink:0}
 .sb-icon-btn{
   width:30px;height:30px;border-radius:8px;border:1px solid transparent;

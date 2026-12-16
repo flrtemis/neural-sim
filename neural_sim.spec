@@ -59,6 +59,7 @@ hiddenimports = [
     "neuro_bridge",
     "persistence",
     "sage_browser",
+    "sage_monitor_channels",
     "self_modify",
     "server",
 ]

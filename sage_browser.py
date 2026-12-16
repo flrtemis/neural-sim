@@ -50,6 +50,7 @@ from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 
 from galaxy_local import LOOPBACK_HOSTS, extract_host_only
+from sage_monitor_channels import SageMediaManager, register_channel_routes, tools_summary
 
 # ---------------------------------------------------------------------------
 # Constants & configuration
@@ -763,7 +764,15 @@ class SageBrowserManager:
             "profile_dir": str(self.profile_dir) if enabled else "",
             "last_error": self._last_error if enabled else None,
             "reason": out_reason,
+            "tools": tools_summary(include_paths=False) if enabled else {"ytdlp": False, "mpv": False, "ffmpeg": False, "lynx": False},
         }
+
+    def broadcast_json(self, obj: Dict[str, Any]) -> None:
+        if not self._clients:
+            return
+        payload = json.dumps(obj, allow_nan=False)
+        for c in list(self._clients):
+            c.push_state(payload)
 
     def _broadcast_state(self) -> None:
         if not self._clients:
@@ -783,24 +792,17 @@ class SageBrowserManager:
             c.push_frame(jpeg_bytes)
 
     def _build_launch_args(self, binary_path: str, profile: Path) -> List[str]:
+        # Keep the flag set intentionally minimal: extra --disable-* flags caused
+        # Edge to exit with 0x80000003 (STATUS_BREAKPOINT) on Windows right after
+        # binding DevTools, whereas this minimal set connects cleanly in ~0.2s.
+        # Viewport dimensions are applied via CDP Emulation.setDeviceMetricsOverride.
         args = [
             binary_path,
             "--headless=new",
             "--remote-debugging-port=0",
             f"--user-data-dir={profile}",
-            f"--window-size={self.width},{self.height}",
             "--no-first-run",
             "--no-default-browser-check",
-            "--disable-default-apps",
-            "--disable-sync",
-            "--disable-background-networking",
-            "--disable-component-update",
-            "--disable-breakpad",
-            "--disable-features=Translate,AcceptCHFrame,MediaRouter,DialMediaRouteProvider,GlobalMediaControls,AutoDeElevate",
-            "--disable-extensions",
-            "--disable-background-timer-throttling",
-            "--disable-renderer-backgrounding",
-            "--autoplay-policy=document-user-interaction-required",
         ]
         if os.environ.get("SAGE_BROWSER_MUTE") == "1":
             args.append("--mute-audio")
@@ -942,14 +944,14 @@ class SageBrowserManager:
 
                 ver_err: Optional[str] = None
                 if self._process_launcher is None:
-                    ready_url, ver_err = await asyncio.to_thread(_probe_devtools_version, ws_url, 3.0, proc)
+                    ready_url, ver_err = await asyncio.to_thread(_probe_devtools_version, ws_url, 8.0, proc)
                     if ready_url:
                         ws_url = ready_url
 
                 last_ws_exc: Optional[Exception] = None
                 for attempt in range(4):
                     try:
-                        self._cdp_ws = await _ws_connect(ws_url, open_timeout=4)
+                        self._cdp_ws = await _ws_connect(ws_url, open_timeout=8)
                         last_ws_exc = None
                         break
                     except Exception as exc:
@@ -1913,6 +1915,17 @@ def create_browser_router(
             with suppress(asyncio.CancelledError):
                 await sender_task
             await manager.unsubscribe(client)
+
+    media_manager = SageMediaManager()
+    register_channel_routes(
+        router,
+        media=media_manager,
+        normalize_fn=normalize_url,
+        is_enabled=is_enabled,
+        is_request_allowed=is_request_allowed,
+        require_access=_require_access,
+        broadcast_fn=manager.broadcast_json,
+    )
 
     return router
 

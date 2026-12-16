@@ -425,31 +425,53 @@
   <div id="gi-sib-list"></div>
 </div>
 
-<!-- ══════════ SAGE WALL BROWSER CHROME ══════════ -->
-<div id="sage-browser-bar" role="toolbar" aria-label="Sage Browser Controls">
+<!-- ══════════ SAGE WALL MONITOR CHROME ══════════ -->
+<div id="sage-browser-bar" role="toolbar" aria-label="Sage Monitor Controls">
   <div class="sb-nav">
     <button type="button" id="sb-back" class="sb-icon-btn" title="Back (Alt+←)" aria-label="Back">←</button>
     <button type="button" id="sb-fwd" class="sb-icon-btn" title="Forward (Alt+→)" aria-label="Forward">→</button>
     <button type="button" id="sb-reload" class="sb-icon-btn" title="Reload (Ctrl+R)" aria-label="Reload">↻</button>
-    <button type="button" id="sb-home" class="sb-icon-btn" title="Sage Home" aria-label="Home">⌂</button>
+    <button type="button" id="sb-home" class="sb-icon-btn" title="Home" aria-label="Home">⌂</button>
+  </div>
+  <div class="sb-channels" role="tablist" aria-label="Monitor input channel">
+    <button type="button" id="sb-ch-media" class="sb-ch-btn" data-ch="media" role="tab" aria-selected="true" title="Media input: YouTube (yt-dlp), direct URLs, local video/audio, or live Test Signal with 3D spatial sound">Media</button>
+    <button type="button" id="sb-ch-reader" class="sb-ch-btn" data-ch="reader" role="tab" aria-selected="false" title="Reader input: lynx or built-in lightweight text browser (&lt;1 MB RAM)">Reader</button>
+    <button type="button" id="sb-ch-web" class="sb-ch-btn" data-ch="web" role="tab" aria-selected="false" title="Web input: full isolated Edge/Chromium browser (lazy-started)">Web</button>
   </div>
   <form id="sb-url-form" autocomplete="off">
     <span id="sb-dot" class="sb-dot" aria-hidden="true"></span>
-    <input id="sb-url" type="text" spellcheck="false" placeholder="Search or enter URL (Ctrl+L)…" aria-label="Address bar">
+    <input id="sb-url" type="text" spellcheck="false" placeholder="Paste YouTube URL, file path, or website (Ctrl+L)…" aria-label="Address bar">
     <span id="sb-status" class="sb-status">Standby</span>
   </form>
   <div class="sb-actions">
-    <button type="button" id="sb-text-btn" class="sb-pill-btn" title="Inspect structured text &amp; links visible to Sage">Sage View</button>
+    <button type="button" id="sb-text-btn" class="sb-pill-btn" title="Inspect structured text, links, or transcript visible to Sage">Sage View</button>
     <button type="button" id="sb-expand-btn" class="sb-icon-btn" title="Expand crisp 1:1 view" aria-label="Toggle 1:1 view">⤢</button>
-    <button type="button" id="sb-power-btn" class="sb-icon-btn" title="Wake browser" aria-label="Toggle browser power">⏻</button>
+    <button type="button" id="sb-power-btn" class="sb-icon-btn" title="Wake browser" aria-label="Toggle power or open in Web">⏻</button>
     <button type="button" id="sb-close-btn" class="sb-pill-btn sb-close" title="Step back from monitor (ESC)">Step Back</button>
   </div>
+  <input type="file" id="sb-media-file" accept="video/*,audio/*,.mp4,.webm,.mkv,.mov,.ogg,.mp3,.wav,.m4a,.flac,.aac,.opus" hidden>
+</div>
+
+<div id="sage-browser-media-bar" role="group" aria-label="Media Playback Controls">
+  <button type="button" id="sb-m-play" class="sb-icon-btn" title="Play / Pause (Space)" aria-label="Play or pause">▶</button>
+  <span id="sb-m-time" class="sb-m-time">0:00</span>
+  <input type="range" id="sb-m-scrub" class="sb-scrub" min="0" max="100" step="0.25" value="0" aria-label="Seek timeline">
+  <span id="sb-m-dur" class="sb-m-time">0:00</span>
+  <button type="button" id="sb-m-mute" class="sb-icon-btn" title="Mute / Unmute (M)" aria-label="Mute">🔊</button>
+  <input type="range" id="sb-m-vol" class="sb-vol" min="0" max="1" step="0.02" value="0.72" aria-label="Volume">
+  <button type="button" id="sb-m-spatial" class="sb-pill-btn active" title="Toggle 3D positional audio anchored to the wall monitor">3D</button>
+  <button type="button" id="sb-m-snap" class="sb-icon-btn" title="Capture still frame for Sage" aria-label="Capture frame">📷</button>
+  <button type="button" id="sb-m-file" class="sb-icon-btn" title="Open local video or audio file" aria-label="Open local file">📂</button>
+  <button type="button" id="sb-m-stop" class="sb-icon-btn" title="Stop media" aria-label="Stop">■</button>
 </div>
 
 <div id="sage-browser-wake" aria-live="polite">
-  <div id="sb-wake-title">Sage’s Browser is in Standby</div>
-  <div id="sb-wake-sub">Isolated profile · 0 idle RAM</div>
-  <button type="button" id="sb-wake-btn" class="sb-wake-btn">⏻ Wake Browser</button>
+  <div id="sb-wake-title">Sage’s Wall Monitor</div>
+  <div id="sb-wake-sub">Multi-input · 0 idle RAM</div>
+  <div id="sb-wake-actions" class="sb-wake-actions">
+    <button type="button" id="sb-wake-btn" class="sb-wake-btn">⏻ Wake Browser</button>
+    <button type="button" id="sb-wake-alt-btn" class="sb-wake-btn secondary" style="display:none"></button>
+  </div>
 </div>
 
 <div id="sage-browser-stage">

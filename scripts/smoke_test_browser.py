@@ -231,6 +231,33 @@ def _run_suite(base: str, scan_dir: Path, *, webgpu_probe: bool = False) -> None
                     timeout=10_000,
                 )
                 print("  /3d Sage browser toolbar opened")
+
+                # Verify READER channel (offline/loopback HTML -> text + links, 0 browser RAM)
+                rd = json.loads(_sb_call("POST", "/api/browser/reader", {"url": f"{base}/audio-dream-lab"}, timeout=10.0).decode("utf-8"))
+                assert rd.get("engine") in ("lynx", "reader"), f"Unexpected reader engine: {rd}"
+                assert len(rd.get("text", "")) > 20, f"Empty reader text: {rd}"
+                print(f"  /api/browser/reader verified (engine={rd['engine']}, chars={len(rd['text'])})")
+
+                # Verify MEDIA channel (local WAV -> same-origin HTTP 206 Range streaming)
+                import struct as _struct
+                wav_path = scan_dir / "tone.wav"
+                pcm = b"\x00\x00" * 1600
+                wav_bytes = (
+                    b"RIFF" + _struct.pack("<I", 36 + len(pcm)) + b"WAVEfmt "
+                    + _struct.pack("<IHHIIHH", 16, 1, 1, 16000, 32000, 2, 16)
+                    + b"data" + _struct.pack("<I", len(pcm)) + pcm
+                )
+                wav_path.write_bytes(wav_bytes)
+                loaded = json.loads(_sb_call("POST", "/api/browser/media/load", {"url": str(wav_path), "broadcast": False}, timeout=10.0).decode("utf-8"))
+                stream_url = loaded["item"]["stream_url"]
+                s_req = urllib.request.Request(f"{base}{stream_url}", headers={"Range": "bytes=0-11"})
+                with opener.open(s_req, timeout=5.0) as s_resp:
+                    assert s_resp.status == 206, f"Expected 206 Partial Content, got {s_resp.status}"
+                    head = s_resp.read()
+                    assert head[:4] == b"RIFF" and head[8:12] == b"WAVE", f"Bad WAV header slice: {head!r}"
+                _sb_call("POST", "/api/browser/media/stop", {}, timeout=5.0)
+                print(f"  /api/browser/media verified (engine={loaded['item']['engine']}, 206 Range ok)")
+
                 if sb_status["available"]:
                     started = json.loads(_sb_call("POST", "/api/browser/start", {}, timeout=60.0).decode("utf-8"))
                     print(f"  /api/browser/start: running={started['running']} loading={started['loading']} url={started['url']}")
