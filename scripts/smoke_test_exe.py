@@ -110,7 +110,10 @@ def main() -> int:
 
         port = _free_port()
         base = f"http://127.0.0.1:{port}"
-        kwargs: dict = {}
+        data_dir = tmp_dir / "data"
+        env = dict(os.environ)
+        env["NEURAL_SIM_DATA_DIR"] = str(data_dir)
+        kwargs: dict = {"env": env}
         if os.name == "nt":
             kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
 
@@ -167,6 +170,7 @@ def main() -> int:
             "/static/js/audio_input.js",
             "/static/js/brain3d.js",
             "/static/js/charts.js",
+            "/static/js/dashboard_3d.js",
             "/static/js/engine.js",
             "/static/js/file_galaxy.js",
             "/static/js/file_galaxy_core.js",
@@ -190,7 +194,11 @@ def main() -> int:
 
         code, hdrs, _ = _http_get(f"{base}/static/css/observatory.css")
         assert code == 200 and "css" in hdrs.get("content-type", "")
-        print(f"  Verified {len(js_routes)} JS modules + CSS + HTML routes (all 200, valid MIME types)")
+        code, hdrs, _ = _http_get(f"{base}/static/css/dashboard_3d.css")
+        assert code == 200 and "css" in hdrs.get("content-type", "")
+        code, _, ico = _http_get(f"{base}/static/icons/neuralsim.ico")
+        assert code == 200 and ico[:4] == b"\x00\x00\x01\x00", "Invalid ICO header"
+        print(f"  Verified {len(js_routes)} JS modules + 2 CSS + ICO + HTML routes (all 200, valid MIME types)")
 
         # 3b. Native loopback File Galaxy v3 streaming scanner & local preview
         code, _, body = _http_get(f"{base}/api/galaxy/capabilities")
@@ -306,6 +314,42 @@ def main() -> int:
         assert code == 200
         _http_post_json(f"{base}/api/train/stop", {})
         print("  /api/train/quick-demo verified")
+
+        # 7. Cross-origin CSRF block, experiment persistence & graceful loopback shutdown
+        evil_req = urllib.request.Request(
+            f"{base}/api/train",
+            data=json.dumps({"text": "hello"}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Origin": "https://evil.example"},
+            method="POST",
+        )
+        try:
+            urllib.request.urlopen(evil_req, timeout=5)
+            raise AssertionError("Cross-origin POST /api/train unexpectedly succeeded")
+        except urllib.error.HTTPError as he:
+            assert he.code == 403, f"Expected 403 for cross-origin POST, got {he.code}"
+
+        code, exp_res = _http_post_json(
+            f"{base}/api/experiments",
+            {"name": "smoke-run", "series": {"loss": [4.0, 2.5]}, "meta": {"preset": "nano"}},
+        )
+        assert code == 200 and exp_res.get("persisted") is True
+        exp_file = data_dir / "experiments.json"
+        assert exp_file.is_file() and "smoke-run" in exp_file.read_text(encoding="utf-8")
+
+        if os.name == "nt":
+            repo_root = Path(__file__).resolve().parent.parent
+            if str(repo_root) not in sys.path:
+                sys.path.insert(0, str(repo_root))
+            import galaxy_local
+            assert galaxy_local.probe_win32_folder_dialog() is True, "Win32 COM IFileOpenDialog probe failed"
+            print("  Win32 COM IFileOpenDialog probe verified")
+
+        code, sd = _http_post_json(f"{base}/api/shutdown", {})
+        assert code == 200 and sd.get("status") == "shutting_down"
+        rc = proc.wait(timeout=15)
+        assert rc == 0, f"Expected clean exit 0 from /api/shutdown, got {rc}"
+        proc = None
+        print("  CSRF 403, disk persistence & graceful /api/shutdown verified")
 
         print("ALL STANDALONE EXECUTABLE SMOKE CHECKS PASSED.")
         return 0

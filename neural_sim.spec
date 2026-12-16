@@ -53,9 +53,11 @@ hiddenimports = [
     "bio_model",
     "corpora",
     "dataset_analyzer",
+    "galaxy_local",
     "metrics",
     "micro_transformer",
     "neuro_bridge",
+    "persistence",
     "self_modify",
     "server",
 ]
@@ -117,25 +119,60 @@ a = Analysis(
     optimize=0,
 )
 
+import os
+
+ICON_PATH = ROOT / "static" / "icons" / "neuralsim.ico"
+VERSION_FILE = ROOT / "scripts" / "windows_version_info.txt"
+ONEDIR = os.environ.get("NEURAL_SIM_ONEDIR", "").strip() == "1"
+
 pyz = PYZ(a.pure)
 
-exe = EXE(
-    pyz,
-    a.scripts,
-    a.binaries,
-    a.datas,
-    [],
-    name="NeuralSim",
-    debug=False,
-    bootloader_ignore_signals=False,
-    strip=False,
-    upx=False,  # Avoid UPX packing (reduces antivirus false positives & startup overhead)
-    upx_exclude=[],
-    runtime_tmpdir=None,
-    console=True,
-    disable_windowed_traceback=False,
-    argv_emulation=False,
-    target_arch=None,
-    codesign_identity=None,
-    entitlements_file=None,
-)
+if ONEDIR:
+    exe = EXE(
+        pyz,
+        a.scripts,
+        [],
+        exclude_binaries=True,
+        name="NeuralSim",
+        debug=False,
+        bootloader_ignore_signals=False,
+        strip=False,
+        upx=False,
+        console=True,
+        icon=str(ICON_PATH) if ICON_PATH.is_file() else None,
+        version=str(VERSION_FILE) if VERSION_FILE.is_file() else None,
+        disable_windowed_traceback=False,
+        argv_emulation=False,
+        target_arch=None,
+    )
+    coll = COLLECT(
+        exe,
+        a.binaries,
+        a.datas,
+        strip=False,
+        upx=False,
+        name="NeuralSim",
+    )
+else:
+    exe = EXE(
+        pyz,
+        a.scripts,
+        a.binaries,
+        a.datas,
+        [],
+        name="NeuralSim",
+        debug=False,
+        bootloader_ignore_signals=False,
+        strip=False,
+        upx=False,  # Avoid UPX packing (reduces antivirus false positives & startup overhead)
+        upx_exclude=[],
+        runtime_tmpdir=None,
+        console=True,
+        icon=str(ICON_PATH) if ICON_PATH.is_file() else None,
+        version=str(VERSION_FILE) if VERSION_FILE.is_file() else None,
+        disable_windowed_traceback=False,
+        argv_emulation=False,
+        target_arch=None,
+        codesign_identity=None,
+        entitlements_file=None,
+    )

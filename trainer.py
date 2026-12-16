@@ -222,7 +222,10 @@ class Trainer:
         self._pause_event.set()
 
         # Metric callback: called with (ai_metrics_dict, step)
+        self.backend_name = "pytorch-hf"
         self.on_metrics = None
+        self.bio_gains_provider = None
+        self._dropout = float(self.train_cfg.get("dropout", 0.05))
 
         # ---- EWC ----
         self._fisher: Dict = {}
@@ -723,33 +726,36 @@ class Trainer:
 
         max_steps = num_steps or self.train_cfg["max_steps"]
         chunk_idx = 0
+        loop = asyncio.get_running_loop()
 
         self.model.train()
+        try:
+            for step in range(max_steps):
+                if self._stop_event.is_set():
+                    break
+                await self._pause_event.wait()
+                if self._stop_event.is_set():
+                    break
 
-        for step in range(max_steps):
-            if self._stop_event.is_set():
-                break
-            await self._pause_event.wait()
+                # Select chunk: adaptive (highest-loss) or cyclic
+                if len(self._replay_buf) > 8 and np.random.random() < self._replay_ratio:
+                    high_loss_chunks = self._replay_buf.sample_highest_loss(k=1)
+                    chunk = high_loss_chunks[0] if high_loss_chunks else chunks[chunk_idx % len(chunks)]
+                else:
+                    chunk = chunks[chunk_idx % len(chunks)]
+                    chunk_idx += 1
 
-            # Select chunk: adaptive (highest-loss) or cyclic
-            if len(self._replay_buf) > 8 and np.random.random() < self._replay_ratio:
-                high_loss_chunks = self._replay_buf.sample_highest_loss(k=1)
-                chunk = high_loss_chunks[0] if high_loss_chunks else chunks[chunk_idx % len(chunks)]
-            else:
-                chunk = chunks[chunk_idx % len(chunks)]
-                chunk_idx += 1
+                async with self._inference_lock:
+                    ai_metrics = await loop.run_in_executor(
+                        None, self._train_step, chunk, step, chunks
+                    )
 
-            async with self._inference_lock:
-                ai_metrics = await asyncio.get_event_loop().run_in_executor(
-                    None, self._train_step, chunk, step, chunks
-                )
+                if self.on_metrics and ai_metrics:
+                    await self.on_metrics(ai_metrics, step)
 
-            if self.on_metrics and ai_metrics:
-                await self.on_metrics(ai_metrics, step)
-
-            await asyncio.sleep(0.01)
-
-        self.state.running = False
+                await asyncio.sleep(0.01)
+        finally:
+            self.state.running = False
 
     # -----------------------------------------------------------------------
     # Single training step (SAM + replay + distillation + PCGrad)
@@ -1022,9 +1028,10 @@ class Trainer:
         elif name == "ewc_lambda":
             self._ewc_lambda = value
         elif name == "dropout":
+            self._dropout = float(np.clip(value, 0.0, 0.8))
             for module in self.model.modules():
                 if isinstance(module, nn.Dropout):
-                    module.p = value
+                    module.p = self._dropout
         elif name == "temperature":
             self.temperature = value
         elif name in ("momentum", "beta1"):
@@ -1057,6 +1064,19 @@ class Trainer:
             self._meta_lr = value
         elif name == "lora_rank_adapt":
             self._current_lora_rank = int(value)
+        else:
+            return False
+        return True
+
+    def snapshot_ewc(self, text: Optional[str] = None, n_samples: int = 4) -> dict:
+        """Compatibility alias matching NumpyTrainer.snapshot_ewc."""
+        if not text:
+            return {"status": "no_data", "fisher_params": 0}
+        self.compute_fisher(text, n_samples=n_samples)
+        return {
+            "status": "ok",
+            "fisher_params": sum(int(t.numel()) for t in self._fisher.values()),
+        }
 
     # -----------------------------------------------------------------------
     # Control
@@ -1086,7 +1106,7 @@ class Trainer:
             "weight_decay": self._base_adamw.param_groups[0].get("weight_decay", 0),
             "beta1": betas[0],
             "beta2": betas[1],
-            "dropout": self.train_cfg.get("dropout", 0.05),
+            "dropout": self._dropout,
             "gradient_clip_norm": self._grad_clip_norm,
             "ewc_lambda": self._ewc_lambda,
             "temperature": self.temperature,
@@ -1096,7 +1116,9 @@ class Trainer:
             "llrd_factor": self._llrd_factor,
             "grad_noise_sigma": self._grad_noise_sigma,
             "meta_lr": self._meta_lr,
+            "unsupported_params": [],
             "perplexity": self._perplexity,
+            "forgetting_score": self._forgetting_score,
             "sam_sharpness": self._sam_sharpness,
             "distill_loss": self._distill_loss,
             "meta_loss": self._meta_loss,

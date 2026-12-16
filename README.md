@@ -15,7 +15,7 @@
 
 ### 2. Real Trainable Causal Transformer (`micro_transformer.py`)
 - **Pure-NumPy decoder-only LM** with exact analytical backpropagation (verified by float64 central finite-difference gradient check): lossless 256-byte UTF-8 tokenizer, pre-norm **RMSNorm**, **RoPE**, causal multi-head self-attention, **SwiGLU MLP**, untied LM head, and **LoRA rank-$r$ adapters** on Q/K/V/O.
-- **Presets**: `nano` (2L×64D×4H), `micro` (4L×96D×4H, default), `mini` (6L×128D×8H). Toggle **LoRA-only** vs full fine-tuning at any time.
+- **Presets**: `nano` (131,392 params · 2L×64D×4H; 4,096 LoRA-only), `micro` (516,960 params · 4L×96D×4H, default; 24,576 LoRA-only), `mini` (1,246,848 params · 6L×128D×8H; 49,152 LoRA-only). Toggle **LoRA-only** vs full fine-tuning at any time. *(Note: the standalone `NeuralSim.exe` trains this small scratch-initialized model on CPU for live inspection; for fine-tuning larger pretrained models on a GPU, run from source with `requirements-gpu.txt` and `--backend torch --model <path>`.)*
 - **Research training stack**: AdamW with **LLRD** (layer-wise LR decay), **SGDR** cosine annealing with warm restarts, **SAM** (Sharpness-Aware Minimization), **prioritized experience replay** + **PCGrad** gradient surgery (preserving SAM-perturbed gradients), **EWC** diagonal Fisher anchoring, and **EMA teacher online distillation** with flowing KL gradients.
 - **Mechanistic interpretability**:
   - Live `[S × S]` causal attention heatmaps + **live per-head ablation** (watch perplexity/loss respond immediately).
@@ -34,8 +34,8 @@
 - Pure-NumPy **RBF Gaussian Process** surrogate with exact `math.erf` Expected Improvement (no SciPy required), **multi-objective Pareto front** (loss ↓, forgetting ↓, efficiency ↑), **8-genome evolutionary population** with corrected fitness $f = -\text{loss}\cdot(1+\text{forgetting})$, 3-step diagnostic planner, delayed confidence scoring, interdependence rules, and **automatic + manual rollback**.
 
 ### 5. Interactive Observatory UI (`static/`) & Ecosystem Labs
-- **`/`** — 6-tab **Neural-Sim v2 Observatory** with vendored Three.js 0.170.0 dual-brain WebGL stage (plus Canvas2D fallback), **AI Brain ↔ 3D Transformer Lattice morph**, **live MRI cross-section slice**, **TMS shockwaves**, **click-to-stimulate raycasting**, **70+ searchable live metrics**, **Cognitive Dataset Analyzer** with 1-click *Train on File*, **Experiment Recorder & Comparator**, and optional Web Audio EEG sonification.
-- **`/3d`** — Preserved walkable 3D ARTEMIS Command Center (`dashboard_3d.html`), supporting `?brainPoints=1024..65536` (default `8192`).
+- **`/`** — 7-tab **Neural-Sim v2 Observatory** with vendored Three.js 0.170.0 dual-brain WebGL stage (plus Canvas2D fallback), **AI Brain ↔ 3D Transformer Lattice morph**, **live MRI cross-section slice**, **TMS shockwaves**, **click-to-stimulate raycasting**, **70+ searchable live metrics**, **Cognitive Dataset Analyzer** with 1-click *Train on File*, **Experiment Recorder & Comparator** (persisted to disk in `~/.neural-sim`, or `NEURAL_SIM_DATA_DIR`), **Audio Dream Lab** tab with local audio upload, and optional Web Audio EEG sonification.
+- **`/3d`** — Walkable 3D ARTEMIS Command Center (`dashboard_3d.html`, `static/css/dashboard_3d.css`, `static/js/dashboard_3d.js`) with **File Galaxy v3** (hybrid WebGPU/WebGL2 `engine.js`, chunked streaming, and loopback-only native drive scanning in `NeuralSim.exe`), supporting `?brainPoints=1024..65536` (default `8192`).
 - **`/audio-dream-lab`** — Preserved local-only Web Audio visualizer (`audio_dream_lab.html`) with validated `audio-dream-lab-session-v1`/`v2` JSON import/export (`session_validation.js`).
 - **`/docs`** — FastAPI OpenAPI documentation.
 

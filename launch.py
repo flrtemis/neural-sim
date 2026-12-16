@@ -65,16 +65,95 @@ def _resolve_config_path(raw: str) -> Tuple[Optional[Path], bool]:
     return None, False
 
 
-def _open_browser_when_ready(host: str, port: int, timeout: float = 30.0) -> None:
+def _probe_port_free(host: str, port: int) -> bool:
+    """Return True if a TCP socket can bind to (host, port)."""
+    bind_host = "0.0.0.0" if host in ("", "0.0.0.0") else host
+    family = socket.AF_INET6 if ":" in bind_host else socket.AF_INET
+    try:
+        with socket.socket(family, socket.SOCK_STREAM) as s:
+            if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            s.bind((bind_host, int(port)))
+            return True
+    except OSError:
+        return False
+
+
+def _probe_existing_neural_sim(host: str, port: int, timeout: float = 0.4) -> Optional[dict]:
+    """Return /api/health JSON if an existing Neural-Sim instance owns host:port."""
+    import json
+    import urllib.error
+    import urllib.request
+
+    display = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
+    url = f"http://{display}:{port}/api/health"
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            if resp.status != 200:
+                return None
+            data = json.loads(resp.read().decode("utf-8"))
+            if isinstance(data, dict) and data.get("status") == "ok" and "ws_clients" in data and "version" in data:
+                return data
+    except (urllib.error.URLError, OSError, ValueError):
+        return None
+    return None
+
+
+def resolve_listen_port(
+    host: str,
+    requested_port: int,
+    *,
+    explicit: bool = False,
+    open_browser: bool = False,
+    max_scan: int = 20,
+) -> Tuple[int, Optional[str]]:
+    """Choose a usable TCP port before launching Uvicorn.
+
+    Returns ``(port, existing_url)``. If ``existing_url`` is non-None, another
+    Neural-Sim instance is already running there and the caller should open it
+    instead of launching a duplicate server.
+    """
+    if _probe_port_free(host, requested_port):
+        return requested_port, None
+
+    if not explicit:
+        existing = _probe_existing_neural_sim(host, requested_port)
+        display = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
+        if existing is not None and open_browser:
+            return requested_port, f"http://{display}:{requested_port}"
+        for cand in range(requested_port + 1, requested_port + 1 + max_scan):
+            if _probe_port_free(host, cand):
+                return cand, None
+        raise RuntimeError(
+            f"Ports {requested_port}–{requested_port + max_scan} are all in use. "
+            "Close an existing app or pass --port <number>."
+        )
+
+    raise RuntimeError(
+        f"Port {requested_port} is already in use on {host}. "
+        "Close the app using it, or launch Neural-Sim with --port <other_port> (e.g. --port 7861)."
+    )
+
+
+def _open_browser_when_ready(host: str, port: int, instance_id: str = "", timeout: float = 30.0) -> None:
+    """Open the user's browser only once OUR specific Neural-Sim instance answers /api/health."""
     url = f"http://{host}:{port}"
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
+        info = _probe_existing_neural_sim(host, port, timeout=0.35)
+        if info is not None and (not instance_id or info.get("instance_id") == instance_id):
+            webbrowser.open(url)
+            return
+        time.sleep(0.15)
+
+
+def _set_console_title(title: str) -> None:
+    if sys.platform == "win32":
         try:
-            with socket.create_connection((host, port), timeout=0.25):
-                webbrowser.open(url)
-                return
-        except OSError:
-            time.sleep(0.15)
+            import ctypes
+            ctypes.windll.kernel32.SetConsoleTitleW(title)
+        except Exception:
+            pass
 
 
 def require_module(name: str, purpose: str, install_hint: str):
@@ -115,10 +194,17 @@ def main() -> None:
     parser.add_argument("--host", type=str, default=None, help="Bind address (default: 127.0.0.1 in standalone exe, else config)")
     parser.add_argument("--port", type=int, default=None)
     parser.add_argument("--config", type=str, default="config.yaml")
+    parser.add_argument("--data-dir", type=str, default=None, help="Directory for saved experiments & checkpoints (default: ~/.neural-sim)")
+    parser.add_argument("--cors-origin", action="append", default=[], help="Allow an explicit external browser origin (repeatable)")
     parser.add_argument("--no-model", action="store_true", help="Start with Bio Cortex only (no AI trainer)")
     parser.add_argument("--browser", dest="open_browser", action="store_true", default=None, help="Open the Observatory in your default browser on start")
     parser.add_argument("--no-browser", dest="open_browser", action="store_false", help="Do not automatically open a browser window")
     args = parser.parse_args()
+
+    # Keep corporate HTTP proxies from hijacking loopback /api/health probes.
+    no_proxy = os.environ.get("NO_PROXY", "")
+    if "127.0.0.1" not in no_proxy:
+        os.environ["NO_PROXY"] = f"{no_proxy},127.0.0.1,localhost".strip(",")
 
     if args.open_browser is None:
         env_no_browser = os.getenv("NEURAL_SIM_NO_BROWSER", "").strip().lower() in ("1", "true", "yes")
@@ -130,6 +216,14 @@ def main() -> None:
         _run(args, open_browser)
     except KeyboardInterrupt:
         pass
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else 1
+        if code != 0 and IS_FROZEN and open_browser and sys.stdin is not None and sys.stdin.isatty():
+            try:
+                input("\nNeural-Sim stopped unexpectedly. Press Enter to exit...")
+            except EOFError:
+                pass
+        raise
     except Exception:
         traceback.print_exc()
         if IS_FROZEN and open_browser and sys.stdin is not None and sys.stdin.isatty():
@@ -174,7 +268,23 @@ def _run(args: argparse.Namespace, open_browser: bool) -> None:
         host = "127.0.0.1"
     else:
         host = config["server"].get("host", "0.0.0.0")
-    port = int(args.port or os.getenv("PORT") or config["server"].get("port", 7860))
+    if args.data_dir:
+        config["server"]["data_dir"] = args.data_dir
+    if args.cors_origin:
+        existing_cors = list(config["server"].get("cors_origins") or [])
+        config["server"]["cors_origins"] = existing_cors + list(args.cors_origin)
+
+    port_explicit = bool(args.port is not None or os.getenv("PORT"))
+    requested_port = int(args.port or os.getenv("PORT") or config["server"].get("port", 7860))
+    port, existing_url = resolve_listen_port(
+        host, requested_port, explicit=port_explicit, open_browser=open_browser
+    )
+    if existing_url is not None:
+        print(f"Neural-Sim is already running at {existing_url} — opening in your browser.")
+        webbrowser.open(existing_url)
+        return
+    if port != requested_port:
+        print(f"Note: Port {requested_port} is in use by another app — using port {port} instead.")
     normalize_model_paths(config)
 
     backend = str(config["runtime"].get("backend", "auto")).lower()
@@ -212,9 +322,9 @@ def _run(args: argparse.Namespace, open_browser: bool) -> None:
     from metrics import MetricComputer
     from neuro_bridge import NeuroBridge
     from self_modify import SelfModificationEngine
-    from server import app, set_components, set_runtime_host
+    from server import app, get_data_dir, get_instance_id, set_components, set_runtime_host, set_shutdown_callback
 
-    set_runtime_host(host, gpu_label=gpu_label)
+    set_runtime_host(host, gpu_label=gpu_label, cors_origins=config["server"].get("cors_origins"))
 
     bio_model = IzhikevichNetwork(config)
     bio_model.warmup(200)
@@ -252,33 +362,42 @@ def _run(args: argparse.Namespace, open_browser: bool) -> None:
         trainer = NumpyTrainer(config, preset=preset)
         tot, trn = trainer.model.param_count()
         c = trainer.model.cfg
-        print(f"  AI      : Pure-NumPy Transformer [{preset}] {c.n_layers}L×{c.d_model}D×{c.n_heads}H ({tot:,} params, LoRA r={c.lora_rank})")
+        print(
+            f"  AI      : CPU Micro-Model Lab [{preset}] {c.n_layers}L×{c.d_model}D×{c.n_heads}H "
+            f"({tot:,} params, scratch weights, LoRA r={c.lora_rank})"
+        )
+        print("            (3D File Galaxy uses your GPU; for GPU LLM fine-tuning, run from source with --backend torch)")
         self_modify = SelfModificationEngine(trainer.model, trainer.tokenizer, trainer, config)
 
     set_components(trainer, bio_model, self_modify, metric_computer, config, bridge=bridge)
 
     display_host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
+    _set_console_title(f"Neural-Sim v{VERSION} — http://{display_host}:{port} (close to stop)")
     print(f"  URL     : http://{display_host}:{port}")
     if host != display_host:
         print(f"  Bind    : {host}:{port}")
     print(f"  3D Lab  : http://{display_host}:{port}/3d")
     print(f"  Audio   : http://{display_host}:{port}/audio-dream-lab")
+    print(f"  Data    : {get_data_dir()}")
     if IS_FROZEN and host == "127.0.0.1":
-        print("  Tip     : Pass --host 0.0.0.0 to accept LAN/WSL connections")
-    print("  Stop    : Press Ctrl+C (or close this window)")
+        print("  Tip     : Pass --host 0.0.0.0 to accept LAN/WSL connections (or --cors-origin <url>)")
+    print("  Stop    : Press Ctrl+C, click Quit in the web bar, or close this window")
     print("=" * 64)
 
     if open_browser:
         threading.Thread(
             target=_open_browser_when_ready,
-            args=(display_host, port),
+            args=(display_host, port, get_instance_id()),
             daemon=True,
         ).start()
 
     run_kwargs: dict = {"host": host, "port": port, "log_level": "info"}
     if sys.stderr is None or sys.stdout is None:
         run_kwargs["log_config"] = None
-    uvicorn.run(app, **run_kwargs)
+    uv_config = uvicorn.Config(app, **run_kwargs)
+    uv_server = uvicorn.Server(uv_config)
+    set_shutdown_callback(lambda: setattr(uv_server, "should_exit", True))
+    uv_server.run()
 
 
 if __name__ == "__main__":

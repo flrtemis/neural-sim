@@ -447,12 +447,20 @@ def test_dashboard_3d_static_integrity():
     import re
 
     html = (ROOT / "dashboard_3d.html").read_text(encoding="utf-8")
+    css = (ROOT / "static" / "css" / "dashboard_3d.css").read_text(encoding="utf-8")
+    script = (ROOT / "static" / "js" / "dashboard_3d.js").read_text(encoding="utf-8")
     gal_js = (ROOT / "static" / "js" / "file_galaxy.js").read_text(encoding="utf-8")
     gal_core = (ROOT / "static" / "js" / "file_galaxy_core.js").read_text(encoding="utf-8")
     eng_js = (ROOT / "static" / "js" / "engine.js").read_text(encoding="utf-8")
     assert "cdn.jsdelivr.net" not in html
     assert 'preload="auto"' not in html
-    for mod in (gal_js, gal_core, eng_js):
+    assert '/static/css/dashboard_3d.css' in html
+    assert '/static/js/dashboard_3d.js' in html
+    assert '/static/icons/neuralsim.ico' in html
+    assert (ROOT / "static" / "icons" / "neuralsim.ico").read_bytes()[:4] == b"\x00\x00\x01\x00"
+    assert "http://" not in css.replace("http://www.w3.org/2000/svg", "")
+    assert "https://" not in css
+    for mod in (script, gal_js, gal_core, eng_js):
         assert "http://" not in mod and "https://" not in mod
 
     # No duplicate id="..." attributes on a single opening tag or across the document
@@ -464,10 +472,7 @@ def test_dashboard_3d_static_integrity():
     duped_ids = sorted({i for i in all_ids if all_ids.count(i) > 1})
     assert not duped_ids, f"Duplicate HTML IDs in dashboard_3d.html: {duped_ids}"
 
-    # Every inline on* function call must be exported onto window (in dashboard_3d.html or file_galaxy.js)
-    script_match = re.search(r'<script type="module">(.*?)</script>', html, re.S)
-    assert script_match is not None
-    script = script_match.group(1)
+    # Every inline on* function call must be exported onto window (in dashboard_3d.js or file_galaxy.js)
     combined_js = script + "\n" + gal_js
     exported = set(re.findall(r"window\.([A-Za-z_$][A-Za-z0-9_$]*)\s*=", combined_js))
     builtins = {"document", "window", "event", "this", "console", "history", "location"}
@@ -479,7 +484,7 @@ def test_dashboard_3d_static_integrity():
                 missing.add(fn)
     assert not missing, f"Inline handlers missing window export: {sorted(missing)}"
 
-    # Every static DOM ID queried in dashboard_3d.html or file_galaxy.js must exist in dashboard_3d.html
+    # Every static DOM ID queried in dashboard_3d.js or file_galaxy.js must exist in dashboard_3d.html
     html_ids = set(re.findall(r'\bid="([^"]+)"', html))
     queried = set(re.findall(r"getElementById\(\s*['\"]([^'\"]+)['\"]\s*\)", script))
     queried |= set(re.findall(r"\$\(\s*['\"]([^'\"]+)['\"]\s*\)", gal_js))
@@ -566,4 +571,240 @@ def test_galaxy_local_scan_security_and_streaming(tmp_path, monkeypatch):
         assert client.get("/api/galaxy/local-file?root_id=unknown000&rel=src/hello.txt").status_code == 404
         if has_symlink:
             assert client.get(f"/api/galaxy/local-file?root_id={root_id}&rel=escape.txt").status_code == 403
+
+
+def test_cors_origin_csrf_and_size_limits(tmp_path, monkeypatch):
+    import base64
+    import io
+    import zipfile
+    from fastapi.testclient import TestClient
+    from starlette.websockets import WebSocketDisconnect
+    import server
+
+    monkeypatch.setenv("NEURAL_SIM_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.delenv("NEURAL_SIM_CORS_ORIGINS", raising=False)
+    server.set_cors_origins([])
+
+    with TestClient(server.app) as client:
+        # Cross-origin POST & preflight are rejected, and GET omits ACAO header
+        r_post = client.post("/api/param", json={"name": "learning_rate", "value": 0.001}, headers={"Origin": "https://evil.example"})
+        assert r_post.status_code == 403
+        r_opt = client.options("/api/param", headers={"Origin": "https://evil.example"})
+        assert r_opt.status_code == 403
+        r_get = client.get("/api/health", headers={"Origin": "https://evil.example"})
+        assert r_get.status_code == 200 and "access-control-allow-origin" not in r_get.headers
+
+        # Cross-origin WebSocket is rejected (HTTP 403 / WS 1008 before accept)
+        ws_accepted = False
+        try:
+            with client.websocket_connect("/ws", headers={"Origin": "https://evil.example"}):
+                ws_accepted = True
+        except WebSocketDisconnect as exc:
+            assert exc.code in (1000, 1006, 1008)
+        assert not ws_accepted, "Cross-origin WebSocket unexpectedly accepted"
+
+        # Same-origin reverse-proxied preview host is allowed
+        r_prev = client.post(
+            "/api/param",
+            json={"name": "learning_rate", "value": 0.002},
+            headers={"Host": "7860-preview.e2b.app", "Origin": "https://7860-preview.e2b.app"},
+        )
+        assert r_prev.status_code == 200 and r_prev.headers.get("access-control-allow-origin") == "https://7860-preview.e2b.app"
+
+        # Loopback-to-loopback is allowed
+        r_loc = client.post(
+            "/api/param",
+            json={"name": "learning_rate", "value": 0.003},
+            headers={"Host": "127.0.0.1:7860", "Origin": "http://localhost:9999"},
+        )
+        assert r_loc.status_code == 200 and r_loc.json().get("applied") is True
+
+        # Unsupported param (meta_lr) reports applied=False honestly
+        r_meta = client.post(
+            "/api/param",
+            json={"name": "meta_lr", "value": 0.01},
+            headers={"Host": "127.0.0.1:7860", "Origin": "http://127.0.0.1:7860"},
+        )
+        assert r_meta.status_code == 200 and r_meta.json().get("applied") is False
+
+        # Explicit opt-in CORS origin is allowed
+        monkeypatch.setenv("NEURAL_SIM_CORS_ORIGINS", "https://ftrtemis-neural-sim.hf.space")
+        r_hf = client.post(
+            "/api/param",
+            json={"name": "learning_rate", "value": 0.003},
+            headers={"Host": "127.0.0.1:7860", "Origin": "https://ftrtemis-neural-sim.hf.space"},
+        )
+        assert r_hf.status_code == 200
+
+        # Zip-bomb .npz upload (> 64 MiB uncompressed) is rejected cleanly before np.load
+        zbuf = io.BytesIO()
+        with zipfile.ZipFile(zbuf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("bomb.npy", b"\x00" * (70 * 1024 * 1024))
+        b64 = base64.b64encode(zbuf.getvalue()).decode("ascii")
+        r_bomb = client.post("/api/checkpoint/import", json={"weights_npz_b64": b64})
+        assert r_bomb.status_code == 400 and "size limit" in r_bomb.text.lower()
+
+        # Oversized Content-Length on checkpoint import gets 413 immediately
+        r_big = client.post(
+            "/api/checkpoint/import",
+            content=b"{}",
+            headers={"Content-Type": "application/json", "Content-Length": str(100 * 1024 * 1024)},
+        )
+        assert r_big.status_code == 413
+
+
+def test_persistence_experiments_and_checkpoint(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+    import server
+
+    dd = tmp_path / "persisted"
+    monkeypatch.setenv("NEURAL_SIM_DATA_DIR", str(dd))
+
+    with TestClient(server.app) as client:
+        r_save = client.post(
+            "/api/experiments",
+            json={"name": "alpha-run", "series": {"loss": [5.0, 3.0]}, "meta": {"preset": "nano"}},
+        )
+        assert r_save.status_code == 200
+        exp_id = r_save.json()["experiment"]["id"]
+        assert (dd / "experiments.json").is_file()
+
+        # Clear in-memory list and reload from disk to prove persistence across restarts
+        server._experiments.clear()
+        server.reload_persistence()
+        r_list = client.get("/api/experiments").json()
+        assert any(e["id"] == exp_id and e["name"] == "alpha-run" for e in r_list["experiments"])
+
+        # Save local checkpoint & restore it after changing step/weights
+        r_ck = client.post("/api/checkpoint/save-local")
+        assert r_ck.status_code == 200
+        assert (dd / "last_checkpoint.npz").is_file()
+        assert client.get("/api/checkpoint/saved").json()["saved"] is not None
+        r_rest = client.post("/api/checkpoint/restore")
+        assert r_rest.status_code == 200
+
+        assert client.delete(f"/api/experiments/{exp_id}").status_code == 200
+        server._experiments.clear()
+        server.reload_persistence()
+        assert all(e["id"] != exp_id for e in server._experiments)
+
+
+def test_dropout_gradients_ece_val_loss_prune_and_meta_lr():
+    import asyncio
+    from micro_transformer import MicroTransformerLM, TransformerConfig, _softmax
+
+    # 1. Exact analytical backward with inverted residual dropout (p=0.3, fixed seed)
+    cfg = TransformerConfig(name="tiny", n_layers=1, d_model=12, n_heads=2, d_ff=20, lora_rank=2, dtype="float64")
+    model = MicroTransformerLM(cfg, seed=11)
+    rng = np.random.RandomState(5)
+    for k in model.params:
+        if "lora_B" in k:
+            model.params[k] = rng.randn(*model.params[k].shape) * 0.2
+    x = np.array([[65, 66, 67, 68]], dtype=np.int64)
+    y = np.array([[66, 67, 68, 69]], dtype=np.int64)
+
+    model.loss_and_grad(x, y, dropout_p=0.3, dropout_rng=np.random.RandomState(99))
+    analytic = {k: v.copy() for k, v in model.grads.items()}
+
+    def eval_l() -> float:
+        logits = model.forward(x, dropout_p=0.3, dropout_rng=np.random.RandomState(99))
+        p = _softmax(logits, axis=-1)
+        return float(-np.log(np.clip(p[0, np.arange(4), y[0]], 1e-12, 1.0)).mean())
+
+    eps = 1e-6
+    for k in ("layers.0.attn.o_proj.weight", "layers.0.mlp.w_down", "layers.0.attn.q_proj.lora_A", "layers.0.norm2.weight"):
+        arr = model.params[k]
+        idx = tuple(rng.randint(0, s) for s in arr.shape)
+        orig = arr[idx]
+        arr[idx] = orig + eps
+        lp = eval_l()
+        arr[idx] = orig - eps
+        lm = eval_l()
+        arr[idx] = orig
+        num = (lp - lm) / (2 * eps)
+        an = analytic[k][idx]
+        assert abs(num - an) < 1e-7 or abs(num - an) / (abs(num) + abs(an)) < 1e-4, f"{k}{idx}: {num} vs {an}"
+
+    # 2. Honest update_param return value (meta_lr unsupported), real dropout/prune, held-out val split
+    yml = yaml.safe_load((ROOT / "config.yaml").read_text(encoding="utf-8"))
+    yml["training"]["step_delay_ms"] = 0
+    tr = NumpyTrainer(yml, preset="nano")
+    assert tr.update_param("dropout", 0.2) is True
+    assert tr.update_param("meta_lr", 0.01) is False
+    assert "meta_lr" in tr.get_state()["unsupported_params"]
+
+    for k in tr.model.params:
+        if "lora_B" in k:
+            tr.model.params[k].fill(0.01)
+    pr = tr.prune_lora(0.05)
+    assert pr["pruned"] > 0 and pr["total"] == 4096 and pr["sparsity"] > 0.0
+
+    # Long text triggers held-out validation split (>= 6 chunks)
+    long_text = (CORPORA["neuro_ai"]["text"] + "\n") * 3
+    asyncio.run(tr.train_on_text(long_text, num_steps=3))
+    st = tr.get_state()
+    assert st["val_split_active"] is True and st["val_loss"] is not None and st["val_loss"] > 0.0
+
+
+def test_launch_port_selection(monkeypatch):
+    import socket
+    import launch
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    sock.listen(1)
+    busy_port = int(sock.getsockname()[1])
+    try:
+        # Busy port by non-Neural-Sim app -> auto-picks next free port when not explicit
+        picked, existing = launch.resolve_listen_port("127.0.0.1", busy_port, explicit=False, open_browser=False)
+        assert existing is None and picked != busy_port
+
+        # Explicit --port on busy port -> raises actionable RuntimeError
+        try:
+            launch.resolve_listen_port("127.0.0.1", busy_port, explicit=True, open_browser=True)
+            raise AssertionError("Expected RuntimeError for explicit busy port")
+        except RuntimeError as exc:
+            assert str(busy_port) in str(exc)
+
+        # Existing Neural-Sim instance -> returns existing_url when open_browser=True
+        monkeypatch.setattr(launch, "_probe_existing_neural_sim", lambda h, p, timeout=0.4: {"status": "ok", "version": "2.0.0", "ws_clients": 1})
+        picked2, existing2 = launch.resolve_listen_port("127.0.0.1", busy_port, explicit=False, open_browser=True)
+        assert picked2 == busy_port and existing2 == f"http://127.0.0.1:{busy_port}"
+    finally:
+        sock.close()
+
+
+def test_torch_backend_contract():
+    """Verify trainer.Trainer & model_loader satisfy server.py/launch.py interface contracts (AST, no torch install)."""
+    import ast
+
+    tr_src = (ROOT / "trainer.py").read_text(encoding="utf-8")
+    tr_ast = ast.parse(tr_src, filename="trainer.py")
+    trainer_cls = next((n for n in tr_ast.body if isinstance(n, ast.ClassDef) and n.name == "Trainer"), None)
+    assert trainer_cls is not None
+    methods = {n.name: n for n in trainer_cls.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+
+    required_methods = {
+        "__init__", "train_on_text", "infer", "update_param", "pause", "resume",
+        "stop", "get_state", "compute_fisher", "snapshot_ewc",
+    }
+    assert required_methods.issubset(methods.keys()), f"Missing Trainer methods: {required_methods - set(methods)}"
+    assert isinstance(methods["train_on_text"], ast.AsyncFunctionDef)
+    assert isinstance(methods["infer"], ast.AsyncFunctionDef)
+    # train_on_text must reset state.running in a finally block
+    assert any(isinstance(n, ast.Try) and n.finalbody for n in ast.walk(methods["train_on_text"]))
+
+    init_attrs = {
+        n.targets[0].attr
+        for n in ast.walk(methods["__init__"])
+        if isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Attribute)
+        and isinstance(n.targets[0].value, ast.Name) and n.targets[0].value.id == "self"
+    }
+    for attr in ("model", "tokenizer", "state", "on_metrics", "bio_gains_provider", "backend_name", "_dropout"):
+        assert attr in init_attrs, f"Trainer.__init__ missing self.{attr}"
+
+    # Verify model_loader exports used by launch.py
+    ml_ast = ast.parse((ROOT / "model_loader.py").read_text(encoding="utf-8"), filename="model_loader.py")
+    ml_fns = {n.name for n in ml_ast.body if isinstance(n, ast.FunctionDef)}
+    assert {"load_model", "get_embedding_layer"}.issubset(ml_fns)
 

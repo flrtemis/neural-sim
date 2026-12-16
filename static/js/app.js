@@ -33,6 +33,7 @@ const state = {
   activeTab: "observatory",
   connected: false,
   training: { running: false, paused: false, step: 0, preset: "micro" },
+  runtime: { can_shutdown: false, saved_checkpoint: null, data_dir: "", is_frozen: false, python_gpu: "None (CPU)" },
   bioState: { preset_name: "awake", lesioned_lobes: [], clamps: {}, receptor_gains: { ampa: 1, nmda: 1, gaba: 1 }, presets: {} },
   bridge: { mode: "coupled", strength: 0.65 },
   ai: {},
@@ -525,6 +526,44 @@ function syncHyperparamRack() {
 }
 
 // ── Rendering Pipeline ─────────────────────────────────────────────
+function syncRuntimeChrome() {
+  const rt = state.runtime || {};
+  const tr = state.training || {};
+  const arch = tr.architecture || {};
+  const isTorch = tr.backend === "pytorch-hf";
+  const sub = $("brand-sub");
+  if (sub) {
+    if (isTorch) {
+      sub.textContent = `PyTorch GPU Backend · ${rt.python_gpu || "CUDA"}`;
+    } else {
+      const tp = arch.total_params || 516960;
+      const k = tp >= 1_000_000 ? `${(tp / 1_000_000).toFixed(2)}M` : `${Math.round(tp / 1000)}K`;
+      sub.textContent = `CPU Micro-Model Lab (${k} scratch) · Bio-Digital Observatory`;
+    }
+  }
+  const note = $("lab-runtime-note");
+  if (note && isTorch) {
+    note.innerHTML = `<strong>PyTorch GPU Backend active:</strong> Fine-tuning an external Hugging Face model on <code>${esc(rt.python_gpu || "local device")}</code>.`;
+  }
+  const qBtn = $("btn-shutdown");
+  if (qBtn) qBtn.hidden = !rt.can_shutdown;
+  const rBtn = $("btn-ckpt-restore");
+  if (rBtn) {
+    const sc = rt.saved_checkpoint;
+    if (sc && !isTorch) {
+      rBtn.hidden = false;
+      rBtn.textContent = `↺ Restore ${sc.preset || ""} #${sc.step ?? 0}`;
+      rBtn.title = `Restore saved checkpoint (${sc.preset}, step ${sc.step}, loss ${Number(sc.loss || 0).toFixed(3)})`;
+    } else {
+      rBtn.hidden = true;
+    }
+  }
+  const dirNote = $("exp-data-dir-note");
+  if (dirNote && rt.data_dir) {
+    dirNote.textContent = `Saved experiments & auto-saved checkpoints persist in: ${rt.data_dir}`;
+  }
+}
+
 function renderTopbarAndHUD() {
   const ai = state.ai, bio = state.bio, br = state.bridge, tr = state.training;
   $("kpi-step").textContent = tr.step ?? 0;
@@ -632,6 +671,7 @@ function renderTransformerTab() {
   $("st-ewc").textContent = tr.ewc_anchored ? "Active" : "None";
   $("chk-lora-only").checked = Boolean(tr.lora_only);
   if (tr.preset) $("sel-model-preset").value = tr.preset;
+  syncRuntimeChrome();
   renderAttentionAndLens();
   if (landscapeViewer) landscapeViewer.draw();
 }
@@ -1012,6 +1052,7 @@ function connectWS() {
     try { msg = JSON.parse(evt.data); } catch { return; }
     if (msg.type === "hello") {
       if (msg.training) state.training = msg.training;
+      if (msg.runtime) state.runtime = { ...state.runtime, ...msg.runtime };
       if (msg.bio_state) { state.bioState = msg.bio_state; renderBioPresets(); syncPharmControls(); syncLesionButtons(); }
       if (msg.self_modify) state.opt = msg.self_modify;
       if (Array.isArray(msg.history)) state.smHistory = msg.history;
@@ -1022,6 +1063,7 @@ function connectWS() {
         $("val-bridge-strength").textContent = `${Math.round((msg.bridge.strength ?? 0.65) * 100)}%`;
       }
       ingestTelemetry(msg.ai, msg.bio, msg.bridge, true);
+      syncRuntimeChrome();
       syncHyperparamRack();
       renderActiveTab(true);
     } else if (msg.type === "metrics") {
@@ -1039,6 +1081,10 @@ function connectWS() {
       if (msg.action === "resumed") { state.training.paused = false; logEvent("TRAIN", "Training resumed", "ai"); }
       if (msg.action === "stopped" || msg.action === "completed") {
         state.training.running = false; state.training.paused = false;
+        if (msg.saved_checkpoint) {
+          state.runtime.saved_checkpoint = msg.saved_checkpoint;
+          syncRuntimeChrome();
+        }
         logEvent("TRAIN", `Training ${msg.action}`, "bridge");
       }
       renderTopbarAndHUD();
@@ -1282,6 +1328,39 @@ function bindUI() {
       state.training = r.state; state.ai = {}; state.lossSeries = []; state.inspectData = null;
       renderTransformerTab();
       toast("Transformer weights reset", "ok");
+    } catch (e) { toast(e.message, "err"); }
+  });
+  $("btn-lab-prune")?.addEventListener("click", async () => {
+    try {
+      const r = await api("/api/model/prune", { method: "POST", body: JSON.stringify({}) });
+      state.training = r.state || state.training;
+      renderTransformerTab();
+      logEvent("PRUNE", `Zeroed ${(r.pruned || 0).toLocaleString()} / ${(r.total || 0).toLocaleString()} LoRA weights (${Math.round((r.sparsity || 0) * 100)}% sparse, |w| < ${r.threshold})`, "ai");
+      toast(`Pruned ${Math.round((r.sparsity || 0) * 100)}% of LoRA weights`, "ok");
+    } catch (e) { toast(e.message, "err"); }
+  });
+  $("btn-ckpt-save-local")?.addEventListener("click", async () => {
+    try {
+      const r = await api("/api/checkpoint/save-local", { method: "POST" });
+      state.runtime.saved_checkpoint = r.saved;
+      syncRuntimeChrome();
+      toast(`Saved checkpoint locally (${r.saved.preset}, step ${r.saved.step})`, "ok");
+    } catch (e) { toast(e.message, "err"); }
+  });
+  $("btn-ckpt-restore")?.addEventListener("click", async () => {
+    try {
+      const r = await api("/api/checkpoint/restore", { method: "POST" });
+      state.training = r.state;
+      renderTransformerTab();
+      syncRuntimeChrome();
+      toast(`Restored saved checkpoint (${r.state.preset}, step ${r.state.step})`, "ok");
+    } catch (e) { toast(e.message, "err"); }
+  });
+  $("btn-shutdown")?.addEventListener("click", async () => {
+    if (!window.confirm("Save your latest checkpoint and stop the local Neural-Sim server?")) return;
+    try {
+      await api("/api/shutdown", { method: "POST" });
+      toast("Neural-Sim saved & shutting down — you can close this browser tab.", "ok");
     } catch (e) { toast(e.message, "err"); }
   });
   $("btn-ckpt-export").addEventListener("click", async () => {

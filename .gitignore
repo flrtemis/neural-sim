@@ -15,5 +15,7 @@ build/
 *.egg-info/
 node_modules/
 checkpoints/*.npz
+.neural_sim_data/
+neural_sim_data/
 .DS_Store
 Thumbs.db

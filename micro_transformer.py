@@ -46,6 +46,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import numpy as np
 
 from metrics import AIMetrics, ai_to_dict, linear_cka, safe_float
+from persistence import MAX_CHECKPOINT_B64_BYTES, validate_npz_bytes
 
 
 # ---------------------------------------------------------------------------
@@ -292,6 +293,8 @@ class MicroTransformerLM:
         return_cache: bool = False,
         collect_diag: bool = False,
         params_override: Optional[Dict[str, np.ndarray]] = None,
+        dropout_p: float = 0.0,
+        dropout_rng: Optional[np.random.RandomState] = None,
     ) -> np.ndarray:
         """Run forward pass. input_ids: [B, T] int array -> logits: [B, T, V]."""
         params = params_override if params_override is not None else self.params
@@ -300,6 +303,9 @@ class MicroTransformerLM:
         if T > c.max_seq_len:
             input_ids = input_ids[:, -c.max_seq_len:]
             T = c.max_seq_len
+
+        use_drop = bool(dropout_p > 0.0 and dropout_p < 1.0 and dropout_rng is not None)
+        drop_scale = self.dtype(1.0 / (1.0 - dropout_p)) if use_drop else self.dtype(1.0)
 
         cos = self._rope_cos[:T]
         sin = self._rope_sin[:T]
@@ -344,6 +350,11 @@ class MicroTransformerLM:
             attn_cat = attn_masked.transpose(0, 2, 1, 3).reshape(B, T, c.d_model)
             o_out, ho = self._linear_lora_fwd(attn_cat, f"{p}.attn.o_proj", params)
 
+            mask_o = None
+            if use_drop:
+                mask_o = (dropout_rng.rand(*o_out.shape) >= dropout_p).astype(self.dtype) * drop_scale
+                o_out = o_out * mask_o
+
             x_mid = x_in + o_out
 
             # Pre-norm 2 + SwiGLU MLP
@@ -355,12 +366,17 @@ class MicroTransformerLM:
             mlp_h = silu_g * u
             mlp_out = mlp_h @ params[f"{p}.mlp.w_down"]
 
+            mask_m = None
+            if use_drop:
+                mask_m = (dropout_rng.rand(*mlp_out.shape) >= dropout_p).astype(self.dtype) * drop_scale
+                mlp_out = mlp_out * mask_m
+
             x = x_mid + mlp_out
 
             if return_cache:
                 layer_caches.append((
                     xn1, ir1, u1, hq, hk, hv, qr, kr, vh, probs, attn_cat, ho,
-                    xn2, ir2, u2, g, u, sig, silu_g, mlp_h,
+                    xn2, ir2, u2, g, u, sig, silu_g, mlp_h, mask_o, mask_m,
                 ))
 
             if collect_diag:
@@ -455,14 +471,15 @@ class MicroTransformerLM:
             p = f"layers.{i}"
             (
                 xn1, ir1, u1, hq, hk, hv, qr, kr, vh, probs, attn_cat, ho,
-                xn2, ir2, u2, g, u, sig, silu_g, mlp_h,
+                xn2, ir2, u2, g, u, sig, silu_g, mlp_h, mask_o, mask_m,
             ) = cache["layer_caches"][i]
 
             g_out_norm = float(np.linalg.norm(dx))
             layer_grad_norms[i] = g_out_norm
 
-            # MLP backward
-            dy2 = dx.reshape(-1, c.d_model)
+            # MLP backward (inverted dropout mask applied to residual branch only)
+            dy_mlp = (dx * mask_m) if mask_m is not None else dx
+            dy2 = dy_mlp.reshape(-1, c.d_model)
             mh2 = mlp_h.reshape(-1, c.d_ff)
             xn2_2 = xn2.reshape(-1, c.d_model)
             if self.is_trainable(f"{p}.mlp.w_down"):
@@ -486,8 +503,9 @@ class MicroTransformerLM:
 
             dx_mid = dx + dx_n2
 
-            # Attention output projection
-            d_attn_cat = self._linear_lora_bwd(dx_mid, attn_cat, ho, f"{p}.attn.o_proj")
+            # Attention output projection (inverted dropout mask on residual branch)
+            do_attn = (dx_mid * mask_o) if mask_o is not None else dx_mid
+            d_attn_cat = self._linear_lora_bwd(do_attn, attn_cat, ho, f"{p}.attn.o_proj")
             d_attn_masked = d_attn_cat.reshape(B, T, c.n_heads, c.head_dim).transpose(0, 2, 1, 3)
             hmask = self.ablation_mask[i][None, :, None, None]
             d_attn_out = d_attn_masked * hmask
@@ -539,10 +557,18 @@ class MicroTransformerLM:
         distill_alpha: float = 0.0,
         collect_diag: bool = False,
         collect_head_imp: bool = False,
+        dropout_p: float = 0.0,
+        dropout_rng: Optional[np.random.RandomState] = None,
     ) -> Tuple[float, float, np.ndarray, float, float, Tuple]:
         """Compute cross-entropy (+ optional EMA KL distillation) and run backward."""
         self.zero_grad()
-        logits = self.forward(input_ids, return_cache=True, collect_diag=collect_diag)
+        logits = self.forward(
+            input_ids,
+            return_cache=True,
+            collect_diag=collect_diag,
+            dropout_p=dropout_p,
+            dropout_rng=dropout_rng,
+        )
         B, T, V = logits.shape
         probs = _softmax(logits, axis=-1)
         b_idx = np.arange(B)[:, None]
@@ -802,7 +828,13 @@ class MicroTransformerLM:
         }
 
     def load_checkpoint_b64(self, payload: dict) -> None:
-        raw = base64.b64decode(payload["weights_npz_b64"])
+        b64 = payload.get("weights_npz_b64")
+        if not isinstance(b64, str) or not b64:
+            raise ValueError("Missing weights_npz_b64.")
+        if len(b64) > MAX_CHECKPOINT_B64_BYTES:
+            raise ValueError(f"Checkpoint payload exceeds {MAX_CHECKPOINT_B64_BYTES // (1024 * 1024)} MiB limit.")
+        raw = base64.b64decode(b64, validate=True)
+        validate_npz_bytes(raw)
         with np.load(io.BytesIO(raw), allow_pickle=False) as npz:
             missing = [k for k in self.params if k not in npz.files]
             if missing:
@@ -939,6 +971,8 @@ class NumpyTrainer:
         self._pcgrad_conflicts = 0
         self._token_imp_mean = 1.0
         self._last_chunk: Optional[np.ndarray] = None
+        self._val_chunks: List[np.ndarray] = []
+        self._val_loss: Optional[float] = None
         self._cached_svd: Dict[str, Any] = {
             "eff_rank": float(cfg.lora_rank),
             "eff_rank_norm": 1.0,
@@ -1077,12 +1111,18 @@ class NumpyTrainer:
             )
 
         # ---- 1. Forward + backward at current weights ----
+        # Share a single deterministic dropout mask across the base & SAM passes
+        # so SAM measures true weight-space sharpness rather than mask noise.
+        drop_p = float(self._dropout) if self._dropout > 0.0 else 0.0
+        drop_seed = int(self._rng.randint(0, 2**31 - 1)) if drop_p > 0.0 else 0
         ce_loss, kl_loss, logits, acc, ppl_var, (g_norms, flow_dirs, head_imp) = self.model.loss_and_grad(
             x, y,
             teacher_logits=teacher_logits,
             distill_alpha=self._distill_alpha,
             collect_diag=True,
             collect_head_imp=True,
+            dropout_p=drop_p,
+            dropout_rng=np.random.RandomState(drop_seed) if drop_p > 0.0 else None,
         )
         diag = self.model.last_diag
         self._distill_loss = kl_loss
@@ -1097,7 +1137,12 @@ class NumpyTrainer:
             for k in trainable_keys:
                 self.model.params[k] += scale * g_task[k]
             try:
-                sharp_loss, *_ = self.model.loss_and_grad(x, y, collect_diag=False)
+                sharp_loss, *_ = self.model.loss_and_grad(
+                    x, y,
+                    collect_diag=False,
+                    dropout_p=drop_p,
+                    dropout_rng=np.random.RandomState(drop_seed) if drop_p > 0.0 else None,
+                )
                 g_primary = {k: self.model.grads[k].copy() for k in trainable_keys}
                 self._sam_sharpness = abs(sharp_loss - ce_loss)
             finally:
@@ -1189,11 +1234,21 @@ class NumpyTrainer:
             curr_l = float(-np.log(apt).mean())
             self._forgetting_score = float(np.clip((curr_l - base_l) / max(base_l, 0.2), 0.0, 2.0))
 
+        # ---- 9b. Evaluate held-out validation chunk(s) when split is active ----
+        if self._val_chunks and (step == 1 or step % 10 == 0):
+            vc = self._val_chunks[(step // 10) % len(self._val_chunks)]
+            vx, vy = vc[None, :-1], vc[None, 1:]
+            v_logits = self.model.forward(vx, return_cache=False, collect_diag=False, dropout_p=0.0)
+            vp = _softmax(v_logits.astype(np.float64), axis=-1)
+            vpt = np.clip(vp[0, np.arange(vy.shape[1]), vy[0]], 1e-12, 1.0)
+            self._val_loss = float(-np.log(vpt).mean())
+
         self.state.total_loss = ce_loss
         self._perplexity = math.exp(min(ce_loss, 20.0))
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
         # ---- 10. Compile all 48+ real AI metrics ----
+        self._last_correct = (np.argmax(logits, axis=-1) == y).ravel().astype(np.float64)
         metrics = self._compile_metrics(
             step=step, ce_loss=ce_loss, acc=acc, ppl_var=ppl_var, logits=logits,
             raw_norm=raw_norm, clip_triggered=clip_triggered, g_norms=g_norms,
@@ -1279,8 +1334,22 @@ class NumpyTrainer:
         max_ent = math.log(c.vocab_size)
         m.prediction_entropy = safe_float(ent_tok.mean(), ndigits=4)
         m.confidence = safe_float(max(0.0, 1.0 - float(ent_tok.mean()) / max_ent), ndigits=4)
-        max_p = float(probs.max(axis=-1).mean())
-        m.prediction_calibration = safe_float(max(0.0, 1.0 - abs(max_p - acc)), ndigits=4)
+        # Real 10-bin Expected Calibration Error (ECE) across all tokens in the batch
+        confs = probs.max(axis=-1).ravel()
+        corr = getattr(self, "_last_correct", None)
+        if corr is not None and corr.size == confs.size:
+            ece = 0.0
+            n_tok = float(confs.size)
+            for b in range(10):
+                lo, hi = b * 0.1, (b + 1) * 0.1
+                mask = (confs >= lo) & (confs <= hi if b == 9 else confs < hi)
+                cnt = int(mask.sum())
+                if cnt > 0:
+                    ece += (cnt / n_tok) * abs(float(corr[mask].mean()) - float(confs[mask].mean()))
+            m.prediction_calibration = safe_float(max(0.0, 1.0 - ece), ndigits=4)
+        else:
+            max_p = float(confs.mean()) if confs.size else 0.0
+            m.prediction_calibration = safe_float(max(0.0, 1.0 - abs(max_p - acc)), ndigits=4)
 
         m.momentum_velocity = safe_float(mom_vel, ndigits=6)
         m.effective_lr = safe_float(self._effective_lr, ndigits=7)
@@ -1406,7 +1475,10 @@ class NumpyTrainer:
         m.knowledge_retention = safe_float(max(0.0, 1.0 - m.forgetting_score), ndigits=4)
         _, n_tr = self.model.param_count()
         m.parameter_efficiency = safe_float(max(0.5, m.effective_rank) / (n_tr / 1e5 + 1e-6), ndigits=4)
-        m.generalization_gap_estimate = safe_float(min(2.0, m.loss_sharpness + self._sam_sharpness * 4.0), ndigits=4)
+        if self._val_loss is not None:
+            m.generalization_gap_estimate = safe_float(float(np.clip(self._val_loss - ce_loss, -2.0, 10.0)), ndigits=4)
+        else:
+            m.generalization_gap_estimate = safe_float(min(2.0, m.loss_sharpness + self._sam_sharpness * 4.0), ndigits=4)
         m.sam_sharpness = safe_float(self._sam_sharpness, ndigits=5)
         m.meta_gradient_alignment = safe_float(m.gradient_direction_coherence * (1.0 - min(1.0, self._pcgrad_conflicts / 8.0)), ndigits=4)
         m.replay_benefit = safe_float(
@@ -1429,9 +1501,18 @@ class NumpyTrainer:
     # -----------------------------------------------------------------------
 
     async def train_on_text(self, text: str, num_steps: Optional[int] = None) -> None:
-        chunks = self._chunk_text(text)
-        if not chunks:
+        all_chunks = self._chunk_text(text)
+        if not all_chunks:
             return
+        # Hold out ~10% (at least 1 chunk) for real validation loss when the corpus has >= 6 chunks.
+        if len(all_chunks) >= 6:
+            n_val = max(1, min(8, len(all_chunks) // 10))
+            chunks = all_chunks[:-n_val]
+            self._val_chunks = all_chunks[-n_val:]
+        else:
+            chunks = all_chunks
+            self._val_chunks = []
+        self._val_loss = None
         self.state.running = True
         self.state.paused = False
         self._stop_event.clear()
@@ -1535,10 +1616,36 @@ class NumpyTrainer:
                 None, lambda: self.model.compute_loss_landscape(x, y, grid_size=grid_size, radius=radius)
             )
 
-    def update_param(self, name: str, value: float) -> None:
+    UNSUPPORTED_PARAMS = ("meta_lr",)
+
+    def prune_lora(self, threshold: Optional[float] = None) -> dict:
+        """Apply real magnitude pruning (zeroing |w| < threshold) across all LoRA adapters."""
+        thresh = float(self._pruning_threshold if threshold is None else threshold)
+        thresh = float(np.clip(thresh, 0.0, 1.0))
+        pruned = 0
+        total = 0
+        for k, p in self.model.params.items():
+            if "lora_" in k:
+                mask = np.abs(p) < thresh
+                pruned += int(mask.sum())
+                total += int(p.size)
+                p[mask] = 0.0
+                if k in self._ema_params:
+                    self._ema_params[k][mask] = 0.0
+        self._pruning_threshold = thresh
+        return {
+            "status": "ok",
+            "threshold": round(thresh, 5),
+            "pruned": pruned,
+            "total": total,
+            "sparsity": round(pruned / max(1, total), 4),
+        }
+
+    def update_param(self, name: str, value: float) -> bool:
+        """Apply a hyperparameter update. Returns False if unsupported or non-finite."""
         v = float(value)
         if not math.isfinite(v):
-            return
+            return False
         if name == "learning_rate":
             self._base_lr = float(np.clip(v, 1e-6, 0.1))
         elif name == "weight_decay":
@@ -1565,10 +1672,16 @@ class NumpyTrainer:
             self._llrd_factor = float(np.clip(v, 0.4, 1.0))
         elif name == "grad_noise_sigma":
             self._grad_noise_sigma = float(np.clip(v, 0.0, 0.2))
-        elif name == "meta_lr":
-            self._meta_lr = float(np.clip(v, 1e-6, 0.1))
+        elif name == "pruning_threshold":
+            self._pruning_threshold = float(np.clip(v, 0.0, 1.0))
         elif name == "step_delay_ms":
             self._step_delay_s = float(np.clip(v, 0.0, 1000.0)) / 1000.0
+        elif name == "meta_lr":
+            # MAML outer meta-learning is only implemented in the PyTorch backend (trainer.py).
+            return False
+        else:
+            return False
+        return True
 
     def pause(self) -> None:
         self.state.paused = True
@@ -1620,8 +1733,11 @@ class NumpyTrainer:
             "replay_ratio": safe_float(self._replay_ratio, ndigits=4),
             "llrd_factor": safe_float(self._llrd_factor, ndigits=4),
             "grad_noise_sigma": safe_float(self._grad_noise_sigma, ndigits=5),
-            "meta_lr": safe_float(self._meta_lr, ndigits=6),
+            "pruning_threshold": safe_float(self._pruning_threshold, ndigits=4),
+            "unsupported_params": list(self.UNSUPPORTED_PARAMS),
             "perplexity": safe_float(self._perplexity, ndigits=3),
+            "val_loss": safe_float(self._val_loss, ndigits=5) if self._val_loss is not None else None,
+            "val_split_active": bool(self._val_chunks),
             "forgetting_score": safe_float(self._forgetting_score, ndigits=4),
             "sam_sharpness": safe_float(self._sam_sharpness, ndigits=5),
             "distill_loss": safe_float(self._distill_loss, ndigits=4),

@@ -1,0 +1,297 @@
+#!/usr/bin/env python3
+"""
+Real headless browser end-to-end smoke test for Neural-Sim v2.
+
+Runs Microsoft Edge (preinstalled on Windows / GitHub Actions windows-latest)
+or Chromium via Playwright against a live Neural-Sim server (or an isolated
+copy of NeuralSim.exe), verifying:
+  - /               : Observatory boots, WebSocket connects, tabs switch, runtime badge renders
+  - /audio-dream-lab: Audio Dream Lab boots with zero errors
+  - /3d             : 3D Command Center + File Galaxy v3 loads, opens File Galaxy,
+                      renders stars, switches layout & color mode, exercises native
+                      loopback streaming scan via the real UI, checks engine HUD,
+                      and exits cleanly without trapping the user.
+  - Second /3d pass : Launches with --enable-unsafe-webgpu to exercise Dawn WGSL
+                      compilation or confirm clean automatic fallback to WebGL2.
+
+Note: Headless CI runners lack a discrete physical GPU and use SwiftShader/WARP
+software rendering; physical GPU driver & 350k+ star FPS testing still requires
+a real PC with a GPU.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _wait_health(base: str, proc: subprocess.Popen, timeout: float = 90.0) -> dict:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            raise RuntimeError(f"Server exited early with code {proc.returncode}")
+        try:
+            with urllib.request.urlopen(f"{base}/api/health", timeout=2.0) as resp:
+                if resp.status == 200:
+                    return json.loads(resp.read().decode("utf-8"))
+        except (urllib.error.URLError, OSError, ValueError):
+            time.sleep(0.35)
+    raise RuntimeError("Server did not become healthy in time")
+
+
+def _is_ignorable_console_error(text: str) -> bool:
+    low = (text or "").lower()
+    # Optional unbundled background audio or favicon requests return 404 cleanly.
+    if "the workshop" in low or "/assets/" in low or "favicon.ico" in low:
+        return True
+    # Chromium prints a generic "Failed to load resource: 404" for optional /assets/.
+    if "failed to load resource" in low and "404" in low:
+        return True
+    return False
+
+
+def _launch_browser(p, *, extra_args: list[str] | None = None):
+    args = [
+        "--use-gl=angle",
+        "--use-angle=swiftshader",
+        "--enable-unsafe-swiftshader",
+        "--ignore-gpu-blocklist",
+        "--disable-gpu-sandbox",
+        "--no-first-run",
+        "--autoplay-policy=no-user-gesture-required",
+    ]
+    if extra_args:
+        args.extend(extra_args)
+    if sys.platform == "win32":
+        try:
+            return p.chromium.launch(channel="msedge", headless=True, args=args), "msedge"
+        except Exception:
+            pass
+    return p.chromium.launch(headless=True, args=args), "chromium"
+
+
+def _run_suite(base: str, scan_dir: Path, *, webgpu_probe: bool = False) -> None:
+    from playwright.sync_api import sync_playwright
+
+    page_errors: list[str] = []
+    console_errors: list[str] = []
+    bad_responses: list[str] = []
+
+    def _attach(page):
+        page.on("pageerror", lambda exc: page_errors.append(str(exc)))
+        page.on(
+            "console",
+            lambda msg: console_errors.append(msg.text)
+            if msg.type == "error" and not _is_ignorable_console_error(msg.text)
+            else None,
+        )
+
+        def _on_resp(resp):
+            url = resp.url
+            if resp.status >= 400:
+                if "/assets/" in url or url.endswith("/favicon.ico"):
+                    return
+                bad_responses.append(f"{resp.status} {url}")
+
+        page.on("response", _on_resp)
+
+    with sync_playwright() as p:
+        extra = ["--enable-unsafe-webgpu"] if webgpu_probe else None
+        browser, kind = _launch_browser(p, extra_args=extra)
+        label = f"{kind}{'+webgpu-flag' if webgpu_probe else '+webgl2'}"
+        print(f"  Browser launched: {label}")
+        try:
+            ctx = browser.new_context(viewport={"width": 1280, "height": 720})
+            page = ctx.new_page()
+            page.set_default_timeout(20_000)
+            _attach(page)
+
+            if not webgpu_probe:
+                # 1. Main Observatory /
+                page.goto(f"{base}/", wait_until="domcontentloaded")
+                page.wait_for_function(
+                    "() => document.getElementById('ws-text')?.textContent?.includes('Live')",
+                    timeout=15_000,
+                )
+                sub = page.locator("#brand-sub").inner_text()
+                assert "Micro-Model" in sub or "PyTorch" in sub, f"Unexpected brand-sub: {sub!r}"
+                # Switch to Transformer Lab and verify runtime note + exact preset label
+                page.locator("button.tab-btn[data-tab='transformer']").click()
+                note = page.locator("#lab-runtime-note").inner_text()
+                assert "Micro-Model" in note or "PyTorch" in note
+                page.locator("button.tab-btn[data-tab='datasets']").click()
+                dir_note = page.locator("#exp-data-dir-note").inner_text()
+                assert dir_note.strip()
+                # Quit button should be visible on loopback 127.0.0.1
+                assert page.locator("#btn-shutdown").is_visible(), "Expected #btn-shutdown visible on loopback"
+                print(f"  / Observatory verified ({sub})")
+
+                # 2. Audio Dream Lab
+                page.goto(f"{base}/audio-dream-lab", wait_until="domcontentloaded")
+                page.wait_for_timeout(400)
+                assert page.locator("#fileInput").count() == 1
+                print("  /audio-dream-lab verified")
+
+            # 3. 3D Command Center + File Galaxy v3
+            page.goto(f"{base}/3d?brainPoints=1024", wait_until="domcontentloaded")
+            page.wait_for_function("() => typeof window.enterGalaxyMode === 'function'", timeout=25_000)
+            # Wait briefly for engine.init() to settle
+            page.wait_for_timeout(1200)
+            canvas_box = page.evaluate(
+                "() => { const c = document.querySelector('canvas'); return c ? { w: c.width, h: c.height } : null; }"
+            )
+            assert canvas_box and canvas_box["w"] > 0 and canvas_box["h"] > 0, f"Invalid WebGL canvas: {canvas_box}"
+
+            # Enter File Galaxy
+            page.evaluate("() => window.enterGalaxyMode()")
+            page.wait_for_function(
+                "() => document.getElementById('galaxy-hud')?.classList.contains('visible')",
+                timeout=20_000,
+            )
+            page.wait_for_timeout(600)
+            backend = page.locator("#gs-eng-badge").inner_text().strip()
+            gpu_name = page.locator("#gs-eng-gpu").inner_text().strip()
+            print(f"  /3d File Galaxy [{label}]: backend={backend!r}, gpu={gpu_name!r}")
+
+            if not webgpu_probe:
+                # Open sidebar, switch layout & color mode, exercise native loopback scan
+                page.evaluate("() => window.toggleGalaxySidebar()")
+                page.wait_for_timeout(250)
+                page.evaluate("() => window.setGalaxyLayout('sphere')")
+                page.wait_for_timeout(350)
+                page.evaluate("() => window.setGalaxyColorMode('size')")
+                page.wait_for_timeout(250)
+
+                # Native scan panel should be visible on loopback
+                native_vis = page.evaluate(
+                    "() => getComputedStyle(document.getElementById('gs-native-panel')).display !== 'none'"
+                )
+                assert native_vis, "Expected #gs-native-panel visible on 127.0.0.1 loopback"
+                page.fill("#gs-native-path", str(scan_dir))
+                page.evaluate("() => window.startGalaxyNativeScan(false)")
+                page.wait_for_function(
+                    "() => (document.getElementById('galaxy-subtitle')?.textContent || '').includes('browser_sample')",
+                    timeout=15_000,
+                )
+                page.wait_for_timeout(400)
+
+                # Exit File Galaxy cleanly
+                page.evaluate("() => window.exitGalaxyMode()")
+                page.wait_for_function(
+                    "() => !document.getElementById('galaxy-hud')?.classList.contains('visible')",
+                    timeout=10_000,
+                )
+                print("  /3d File Galaxy layout/color/native-scan/exit verified")
+            ctx.close()
+        finally:
+            browser.close()
+
+    if page_errors or console_errors or bad_responses:
+        details = []
+        if page_errors:
+            details.append(f"pageerrors: {page_errors}")
+        if console_errors:
+            details.append(f"console.errors: {console_errors}")
+        if bad_responses:
+            details.append(f"bad HTTP responses: {bad_responses}")
+        raise AssertionError(f"Browser E2E [{label}] failed:\n  " + "\n  ".join(details))
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Headless browser E2E smoke test for Neural-Sim v2")
+    parser.add_argument("--exe", type=str, default="", help="Path to NeuralSim.exe (or shim) to launch isolated")
+    parser.add_argument("--url", type=str, default="", help="Existing server base URL (e.g. http://127.0.0.1:7860)")
+    parser.add_argument("--require-browser", action="store_true", help="Fail if Playwright/browser is unavailable")
+    args = parser.parse_args()
+
+    try:
+        import playwright.sync_api  # noqa: F401
+    except ImportError:
+        msg = "playwright is not installed — skipping browser E2E smoke test."
+        if args.require_browser:
+            print(f"ERROR: {msg}", file=sys.stderr)
+            return 2
+        print(f"SKIP: {msg}")
+        return 0
+
+    tmp_dir = Path(tempfile.mkdtemp(prefix="neural-sim-browser-"))
+    scan_dir = tmp_dir / "browser_sample"
+    scan_dir.mkdir()
+    for i in range(8):
+        (scan_dir / f"item_{i}.txt").write_text(f"sample {i}", encoding="utf-8")
+
+    proc: subprocess.Popen | None = None
+    log_path = tmp_dir / "server.log"
+    try:
+        if args.url:
+            base = args.url.rstrip("/")
+        elif args.exe:
+            src_exe = Path(args.exe).resolve()
+            exe = tmp_dir / src_exe.name
+            shutil.copy2(src_exe, exe)
+            port = _free_port()
+            base = f"http://127.0.0.1:{port}"
+            env = dict(os.environ)
+            env["NEURAL_SIM_DATA_DIR"] = str(tmp_dir / "data")
+            kwargs: dict = {"env": env}
+            if os.name == "nt":
+                kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+            with open(log_path, "wb") as lf:
+                proc = subprocess.Popen(
+                    [str(exe), "--no-browser", "--host", "127.0.0.1", "--port", str(port)],
+                    cwd=str(tmp_dir),
+                    stdout=lf,
+                    stderr=subprocess.STDOUT,
+                    **kwargs,
+                )
+            _wait_health(base, proc)
+        else:
+            parser.error("Provide --exe or --url")
+            return 2
+
+        _run_suite(base, scan_dir, webgpu_probe=False)
+        try:
+            _run_suite(base, scan_dir, webgpu_probe=True)
+        except Exception as exc:
+            # Software WebGPU inside headless CI is flagged experimental; fail on real errors,
+            # but print clearly so logs distinguish WebGL2 vs WebGPU-flag behavior.
+            print(f"ERROR during --enable-unsafe-webgpu pass: {exc}", file=sys.stderr)
+            raise
+
+        print("ALL HEADLESS BROWSER E2E CHECKS PASSED.")
+        return 0
+    except Exception:
+        import traceback
+        traceback.print_exc()
+        if log_path.exists():
+            print("\n--- server log tail ---")
+            print(log_path.read_text(encoding="utf-8", errors="replace")[-3000:])
+        return 1
+    finally:
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

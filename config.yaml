@@ -5,13 +5,16 @@ server:
   port: 7860
   ambient_bio_hz: 8.0        # Idle biological tick rate while >= 1 WebSocket client is connected
   max_upload_bytes: 10485760 # 10 MiB limit for dataset uploads
+  cors_origins: []           # Optional explicit cross-origin allowlist (e.g. a remote static UI URL)
+  data_dir: ""               # Optional directory for saved experiments & last checkpoint (default: ~/.neural-sim)
+  auto_save_checkpoint: true # Automatically save last trained checkpoint on stop/finish/shutdown
 
 runtime:
   # "auto" selects the real pure-NumPy causal Transformer engine on CPU or when
   # torch/model weights are not provided, and uses the PyTorch HuggingFace stack
   # when --model is passed with torch installed.
   backend: "auto"
-  default_preset: "micro"    # nano (110K) | micro (480K) | mini (1.2M)
+  default_preset: "micro"    # nano (131K) | micro (517K) | mini (1.25M)
 
 model:
   path: ""                   # Optional local HuggingFace model directory or hub ID (GPU/torch mode)
@@ -43,8 +46,8 @@ training:
   replay_ratio: 0.25
   llrd_factor: 0.92
   grad_noise_sigma: 0.002
-  meta_lr: 0.0005
-  pruning_threshold: 0.05
+  meta_lr: 0.0005            # PyTorch backend (--backend torch) MAML outer LR only; ignored by NumPy backend
+  pruning_threshold: 0.05    # Threshold for LoRA sparsity metric & POST /api/model/prune
   lora_only: false
   step_delay_ms: 15          # Yield slightly so browsers smoothly animate live metrics
 

@@ -22,23 +22,20 @@ import math
 import mimetypes
 import os
 import queue
-import random
-import shutil
+import signal
 import subprocess
 import sys
 import threading
 import time
 import uuid
-from collections import OrderedDict
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 from urllib.parse import urlparse
 
 import numpy as np
 import yaml
 from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -64,9 +61,32 @@ if str(ROOT_DIR) not in sys.path:
 from bio_model import IzhikevichNetwork
 from corpora import CORPORA, SAMPLE_DATASETS, list_corpora, list_sample_datasets
 from dataset_analyzer import DatasetAnalyzer
+from galaxy_local import (
+    GalaxyScanRequest,
+    can_pick_folder_native,
+    extract_host_only,
+    is_local_scan_enabled,
+    is_loopback_request,
+    list_quick_paths,
+    open_native_folder_dialog,
+    register_scanned_root,
+    resolve_local_file,
+    scan_dir_worker,
+)
 from metrics import MetricComputer, bio_to_dict, sanitize_json
 from micro_transformer import NumpyTrainer
 from neuro_bridge import NeuroBridge
+from persistence import (
+    MAX_CHECKPOINT_B64_BYTES,
+    MAX_EXPERIMENTS,
+    MAX_EXPERIMENTS_BYTES,
+    get_saved_checkpoint_info,
+    load_experiments,
+    load_last_checkpoint,
+    resolve_data_dir,
+    save_experiments,
+    save_last_checkpoint,
+)
 from self_modify import SelfModificationEngine
 
 
@@ -95,17 +115,129 @@ _audio_drive: Optional[Dict[str, float]] = None
 _AUDIO_DRIVE_TTL = 1.5
 _bind_host: str = os.environ.get("HOST", "127.0.0.1")
 _runtime_gpu_label: str = "None (CPU)"
-_scanned_roots: "OrderedDict[str, Path]" = OrderedDict()
-_scanned_roots_lock = threading.Lock()
-_MAX_SCANNED_ROOTS = 64
+_instance_id: str = uuid.uuid4().hex[:16]
+_data_dir: Optional[Path] = None
+_data_dir_lock = threading.Lock()
+_extra_cors_origins: List[str] = []
+_shutdown_callback: Optional[Callable[[], None]] = None
 
 
-def set_runtime_host(host: str, gpu_label: Optional[str] = None) -> None:
-    """Record the bound listen host & optional Python compute GPU label."""
+def get_instance_id() -> str:
+    return _instance_id
+
+
+def set_shutdown_callback(fn: Optional[Callable[[], None]]) -> None:
+    global _shutdown_callback
+    _shutdown_callback = fn
+
+
+def set_cors_origins(origins: List[str]) -> None:
+    global _extra_cors_origins
+    cleaned: List[str] = []
+    for o in origins or []:
+        s = str(o or "").strip().rstrip("/").lower()
+        if s.startswith(("http://", "https://")) and s not in cleaned:
+            cleaned.append(s)
+    _extra_cors_origins = cleaned
+
+
+def set_runtime_host(host: str, gpu_label: Optional[str] = None, cors_origins: Optional[List[str]] = None) -> None:
+    """Record the bound listen host, optional GPU label, and explicit CORS allowlist."""
     global _bind_host, _runtime_gpu_label
     _bind_host = str(host or "127.0.0.1").strip()
     if gpu_label is not None:
         _runtime_gpu_label = str(gpu_label)
+    if cors_origins is not None:
+        set_cors_origins(cors_origins)
+
+
+def get_data_dir(force_refresh: bool = False) -> Path:
+    global _data_dir
+    cfg_dir = str((_config.get("server") or {}).get("data_dir", "") or "")
+    env_dir = (os.environ.get("NEURAL_SIM_DATA_DIR") or "").strip()
+    with _data_dir_lock:
+        if force_refresh or _data_dir is None or (env_dir and _data_dir != Path(env_dir).expanduser().resolve()):
+            _data_dir = resolve_data_dir(config_data_dir=cfg_dir, exe_dir=EXE_DIR, is_frozen=IS_FROZEN)
+        return _data_dir
+
+
+def reload_persistence() -> Path:
+    """Reload persisted experiments from the resolved local data directory."""
+    global _experiments
+    dd = get_data_dir(force_refresh=True)
+    _experiments = load_experiments(dd)
+    return dd
+
+
+def _auto_save_enabled() -> bool:
+    return bool((_config.get("server") or {}).get("auto_save_checkpoint", True))
+
+
+def _save_current_checkpoint_to_disk() -> Optional[dict]:
+    if not isinstance(_trainer, NumpyTrainer) or _trainer.state.step <= 0:
+        return None
+    try:
+        payload = _trainer.model.export_checkpoint_b64()
+        payload["step"] = _trainer.state.step
+        payload["loss"] = _trainer.state.total_loss
+        return save_last_checkpoint(get_data_dir(), payload)
+    except Exception:
+        return None
+
+
+def _allowed_cors_origins() -> set[str]:
+    out = set(_extra_cors_origins)
+    for item in (_config.get("server") or {}).get("cors_origins") or []:
+        s = str(item or "").strip().rstrip("/").lower()
+        if s.startswith(("http://", "https://")):
+            out.add(s)
+    env_raw = os.environ.get("NEURAL_SIM_CORS_ORIGINS", "")
+    for item in env_raw.split(","):
+        s = item.strip().rstrip("/").lower()
+        if s.startswith(("http://", "https://")):
+            out.add(s)
+    return out
+
+
+def _is_origin_allowed(origin: str, host_header: str) -> bool:
+    """Allow same-origin, loopback-to-loopback, or explicitly allowlisted origins only."""
+    raw = (origin or "").strip()
+    if not raw:
+        return True  # Non-browser HTTP client (curl, TestClient, etc.)
+    norm = raw.rstrip("/").lower()
+    if norm in _allowed_cors_origins():
+        return True
+    try:
+        parsed = urlparse(norm)
+    except ValueError:
+        return False
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return False
+    o_host = parsed.hostname.lower()
+    o_port = parsed.port or (443 if parsed.scheme == "https" else 80)
+
+    h_raw = (host_header or "").strip().lower()
+    h_host = extract_host_only(h_raw)
+    h_port: Optional[int] = None
+    if h_raw.startswith("[") and "]:" in h_raw:
+        try:
+            h_port = int(h_raw.rsplit("]:", 1)[1])
+        except ValueError:
+            h_port = None
+    elif not h_raw.startswith("[") and ":" in h_raw:
+        try:
+            h_port = int(h_raw.rsplit(":", 1)[1])
+        except ValueError:
+            h_port = None
+
+    # Same-origin (covers reverse-proxied preview hosts like https://7860-xxx.e2b.app)
+    if h_host and o_host == h_host and (h_port is None or h_port == o_port):
+        return True
+    # Loopback-to-loopback (e.g. localhost:7860 <-> 127.0.0.1:7860 or another local app port)
+    local_names = ("127.0.0.1", "::1", "localhost")
+    if o_host in local_names and (not h_host or h_host in local_names or h_host in ("testclient", "testserver")):
+        return True
+    return False
 
 
 def _clamp01(val: Any) -> float:
@@ -284,6 +416,10 @@ class LoraModeRequest(BaseModel):
     lora_only: bool
 
 
+class PruneRequest(BaseModel):
+    threshold: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+
+
 class EwcSnapshotRequest(BaseModel):
     text: Optional[str] = None
     n_samples: int = Field(default=4, ge=1, le=16)
@@ -407,6 +543,7 @@ async def _ambient_bio_loop() -> None:
 async def lifespan(_app: FastAPI):
     global _ambient_task
     ensure_default_components()
+    reload_persistence()
     _ambient_task = asyncio.create_task(_ambient_bio_loop())
     print("[server] Neural-Sim v2 Observatory ready")
     try:
@@ -417,17 +554,48 @@ async def lifespan(_app: FastAPI):
             _ambient_task.cancel()
         if _trainer is not None:
             _trainer.stop()
+        if _auto_save_enabled():
+            _save_current_checkpoint_to_disk()
 
 
 app = FastAPI(title="Neural-Sim v2 Observatory", version="2.0.0", lifespan=lifespan)
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=False,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+
+@app.middleware("http")
+async def _origin_and_cors_middleware(request: Request, call_next):
+    origin = (request.headers.get("origin") or "").strip()
+    host_header = request.headers.get("host", "")
+    allowed = _is_origin_allowed(origin, host_header)
+
+    if request.method == "OPTIONS" and origin:
+        if not allowed:
+            return JSONResponse({"detail": "Cross-origin preflight blocked."}, status_code=403)
+        return Response(
+            status_code=204,
+            headers={
+                "Access-Control-Allow-Origin": origin,
+                "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, PATCH, OPTIONS",
+                "Access-Control-Allow-Headers": "Content-Type, Authorization",
+                "Vary": "Origin",
+            },
+        )
+
+    if origin and not allowed and request.method in ("POST", "PUT", "DELETE", "PATCH"):
+        return JSONResponse(
+            {
+                "detail": (
+                    "Cross-origin request blocked. Pass --cors-origin <url> or set "
+                    "NEURAL_SIM_CORS_ORIGINS to allow an external frontend."
+                )
+            },
+            status_code=403,
+        )
+
+    response = await call_next(request)
+    if origin and allowed:
+        response.headers["Access-Control-Allow-Origin"] = origin
+        response.headers["Vary"] = "Origin"
+    return response
 
 if STATIC_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
@@ -626,62 +794,15 @@ async def galaxy_25k_json():
 
 # ---------------------------------------------------------------------------
 # Optional loopback-only native OS chunked folder scanner (File Galaxy v3)
+# Implementation lives in galaxy_local.py; wrappers here bind to _bind_host.
 # ---------------------------------------------------------------------------
 
-_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost", "testclient", "testserver"})
-_NATIVE_SCAN_SYSTEM_SKIP = frozenset({
-    "node_modules", ".git", ".hg", ".svn", "__pycache__", ".venv", ".venv-build",
-    "venv", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".cache", ".npm",
-    ".next", ".nuxt", ".turbo", ".parcel-cache", "$recycle.bin",
-    "system volume information", "winsxs", "recovery", "perflogs",
-})
-
-
-class GalaxyScanRequest(BaseModel):
-    path: str = Field(..., min_length=1, max_length=2048)
-    max_stars: int = Field(default=750_000, ge=1, le=1_500_000)
-    chunk_size: int = Field(default=4_000, ge=100, le=20_000)
-    skip_system: bool = False
-    seed: Optional[int] = None
-
-
 def _local_scan_enabled() -> bool:
-    if os.environ.get("NEURAL_SIM_LOCAL_SCAN") == "1":
-        return True
-    return _bind_host in ("127.0.0.1", "::1", "localhost")
-
-
-def _extract_host_only(host_header: str) -> str:
-    raw = (host_header or "").strip().lower()
-    if raw.startswith("["):
-        end = raw.find("]")
-        return raw[1:end] if end > 0 else raw
-    if ":" in raw:
-        return raw.split(":", 1)[0]
-    return raw
+    return is_local_scan_enabled(_bind_host)
 
 
 def _is_loopback_request(request: Request) -> bool:
-    # Block reverse-proxied requests (e.g. cloud preview tunnels or LAN proxies).
-    for hdr in ("x-forwarded-for", "x-forwarded-host", "forwarded"):
-        if request.headers.get(hdr):
-            return False
-    client_host = (request.client.host if request.client else "") or ""
-    if client_host.lower() not in _LOOPBACK_HOSTS:
-        return False
-    host_only = _extract_host_only(request.headers.get("host", ""))
-    if host_only and host_only not in _LOOPBACK_HOSTS:
-        return False
-    origin = (request.headers.get("origin") or "").strip()
-    if origin:
-        try:
-            parsed = urlparse(origin)
-            o_host = (parsed.hostname or "").lower()
-            if parsed.scheme not in ("http", "https") or o_host not in ("127.0.0.1", "::1", "localhost"):
-                return False
-        except ValueError:
-            return False
-    return True
+    return is_loopback_request(request)
 
 
 def _require_local_scan(request: Request) -> None:
@@ -690,282 +811,6 @@ def _require_local_scan(request: Request) -> None:
             status_code=403,
             detail="Native local folder scanning is restricted to local loopback sessions (127.0.0.1).",
         )
-
-
-def _register_scanned_root(root: Path) -> str:
-    resolved = root.resolve()
-    with _scanned_roots_lock:
-        for rid, existing in _scanned_roots.items():
-            if existing == resolved:
-                _scanned_roots.move_to_end(rid)
-                return rid
-        rid = uuid.uuid4().hex[:16]
-        _scanned_roots[rid] = resolved
-        while len(_scanned_roots) > _MAX_SCANNED_ROOTS:
-            _scanned_roots.popitem(last=False)
-        return rid
-
-
-def _list_quick_paths() -> List[Dict[str, str]]:
-    out: List[Dict[str, str]] = []
-    seen: set = set()
-
-    def _add(label: str, path_obj: Path) -> None:
-        try:
-            s = str(path_obj)
-            if s.lower() in seen:
-                return
-            if path_obj.is_dir():
-                seen.add(s.lower())
-                out.append({"label": label, "path": s})
-        except OSError:
-            pass
-
-    if sys.platform == "win32":
-        try:
-            import ctypes
-            mask = int(ctypes.windll.kernel32.GetLogicalDrives())
-            for i in range(26):
-                if mask & (1 << i):
-                    letter = chr(ord("A") + i)
-                    _add(f"{letter}:\\", Path(f"{letter}:\\"))
-        except Exception:
-            pass
-
-    try:
-        home = Path.home()
-        _add("Home", home)
-        for name in ("Desktop", "Documents", "Downloads"):
-            _add(name, home / name)
-    except Exception:
-        pass
-    _add("App Folder", EXE_DIR)
-    return out
-
-
-def _can_pick_folder_native() -> bool:
-    if sys.platform == "win32":
-        return bool(shutil.which("powershell.exe") or shutil.which("powershell"))
-    if sys.platform == "darwin":
-        return bool(shutil.which("osascript"))
-    return bool(shutil.which("zenity") or shutil.which("kdialog"))
-
-
-def _open_native_folder_dialog() -> Optional[str]:
-    if sys.platform == "win32":
-        ps = shutil.which("powershell.exe") or shutil.which("powershell")
-        if not ps:
-            return None
-        script = (
-            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
-            "Add-Type -AssemblyName System.Windows.Forms; "
-            "$f = New-Object System.Windows.Forms.Form; $f.TopMost = $true; "
-            "$d = New-Object System.Windows.Forms.FolderBrowserDialog; "
-            "$d.Description = 'Choose a folder to stream into File Galaxy (metadata only, 100% local)'; "
-            "$d.ShowNewFolderButton = $false; "
-            "if ($d.ShowDialog($f) -eq [System.Windows.Forms.DialogResult]::OK) { "
-            "[Console]::Out.Write($d.SelectedPath) }; "
-            "$d.Dispose(); $f.Dispose()"
-        )
-        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        res = subprocess.run(
-            [ps, "-NoProfile", "-NonInteractive", "-STA", "-Command", script],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=180,
-            creationflags=creationflags,
-        )
-        chosen = (res.stdout or "").strip()
-        return chosen or None
-    if sys.platform == "darwin":
-        res = subprocess.run(
-            ["osascript", "-e", 'POSIX path of (choose folder with prompt "Choose a folder for File Galaxy")'],
-            capture_output=True,
-            text=True,
-            timeout=180,
-        )
-        chosen = (res.stdout or "").strip()
-        return chosen or None
-    zenity = shutil.which("zenity")
-    if zenity:
-        res = subprocess.run(
-            [zenity, "--file-selection", "--directory", "--title=Choose a folder for File Galaxy"],
-            capture_output=True,
-            text=True,
-            timeout=180,
-        )
-        chosen = (res.stdout or "").strip()
-        return chosen or None
-    kdialog = shutil.which("kdialog")
-    if kdialog:
-        res = subprocess.run(
-            [kdialog, "--getexistingdirectory", str(Path.home())],
-            capture_output=True,
-            text=True,
-            timeout=180,
-        )
-        chosen = (res.stdout or "").strip()
-        return chosen or None
-    return None
-
-
-def _scan_dir_worker(
-    root: Path,
-    root_id: str,
-    max_stars: int,
-    chunk_size: int,
-    skip_system: bool,
-    seed: Optional[int],
-    out_q: "queue.Queue[Optional[bytes]]",
-    stop_event: threading.Event,
-) -> None:
-    t0 = time.monotonic()
-    rng = random.Random(seed)
-    root_name = root.name or str(root).rstrip("\\/") or "Drive"
-
-    def _emit(obj: dict) -> bool:
-        line = (json.dumps(obj, ensure_ascii=True, separators=(",", ":")) + "\n").encode("utf-8")
-        while not stop_event.is_set():
-            try:
-                out_q.put(line, timeout=0.1)
-                return True
-            except queue.Full:
-                continue
-        return False
-
-    try:
-        if not _emit({
-            "t": "meta",
-            "root_id": root_id,
-            "root_name": root_name,
-            "max_stars": max_stars,
-        }):
-            return
-
-        stack: List[tuple[str, str]] = [(str(root), "")]
-        appends: List[list] = []
-        replacements: List[list] = []
-        total_seen = 0
-        total_bytes = 0
-        kept = 0
-        skipped_dirs = 0
-        last_flush = time.monotonic()
-        last_reported_seen = 0
-
-        while stack and not stop_event.is_set():
-            cur_abs, cur_rel = stack.pop()
-            try:
-                it = os.scandir(cur_abs)
-            except OSError:
-                skipped_dirs += 1
-                continue
-            try:
-                with it:
-                    subdirs: List[tuple[str, str]] = []
-                    for entry in it:
-                        if stop_event.is_set():
-                            break
-                        name = entry.name
-                        try:
-                            is_dir = entry.is_dir(follow_symlinks=False)
-                        except OSError:
-                            skipped_dirs += 1
-                            continue
-                        if is_dir:
-                            if skip_system and name.lower() in _NATIVE_SCAN_SYSTEM_SKIP:
-                                continue
-                            next_rel = f"{cur_rel}/{name}" if cur_rel else name
-                            subdirs.append((entry.path, next_rel))
-                            continue
-                        try:
-                            if not entry.is_file(follow_symlinks=False):
-                                continue
-                            st = entry.stat(follow_symlinks=False)
-                            size = int(st.st_size) if st.st_size > 0 else 0
-                            mtime_ms = int(st.st_mtime_ns // 1_000_000) if st.st_mtime_ns > 0 else 0
-                        except OSError:
-                            continue
-
-                        total_seen += 1
-                        total_bytes += size
-
-                        if kept < max_stars:
-                            rel_posix = f"{cur_rel}/{name}" if cur_rel else name
-                            try:
-                                rel_posix.encode("utf-8")
-                            except UnicodeEncodeError:
-                                continue
-                            appends.append([rel_posix, size, mtime_ms])
-                            kept += 1
-                        else:
-                            # Vitter's Algorithm R reservoir sampling
-                            slot = rng.randrange(total_seen)
-                            if slot < max_stars:
-                                rel_posix = f"{cur_rel}/{name}" if cur_rel else name
-                                try:
-                                    rel_posix.encode("utf-8")
-                                except UnicodeEncodeError:
-                                    continue
-                                replacements.append([slot, rel_posix, size, mtime_ms])
-
-                        pending = len(appends) + len(replacements)
-                        now = time.monotonic()
-                        if pending >= chunk_size or (now - last_flush >= 0.18 and (pending > 0 or total_seen != last_reported_seen)):
-                            if not _emit({
-                                "t": "c",
-                                "a": appends,
-                                "r": replacements,
-                                "seen": total_seen,
-                                "bytes": total_bytes,
-                                "skipped": skipped_dirs,
-                            }):
-                                return
-                            appends = []
-                            replacements = []
-                            last_flush = now
-                            last_reported_seen = total_seen
-                    if subdirs:
-                        # Reverse so earlier alphabetical folders pop first
-                        subdirs.reverse()
-                        stack.extend(subdirs)
-            except OSError:
-                skipped_dirs += 1
-
-        if not stop_event.is_set() and (appends or replacements):
-            if not _emit({
-                "t": "c",
-                "a": appends,
-                "r": replacements,
-                "seen": total_seen,
-                "bytes": total_bytes,
-                "skipped": skipped_dirs,
-            }):
-                return
-        if not stop_event.is_set():
-            _emit({
-                "t": "done",
-                "seen": total_seen,
-                "bytes": total_bytes,
-                "kept": kept,
-                "skipped": skipped_dirs,
-                "elapsed_ms": int((time.monotonic() - t0) * 1000),
-            })
-    except Exception as exc:
-        if not stop_event.is_set():
-            _emit({"t": "err", "message": str(exc)})
-    finally:
-        while True:
-            try:
-                out_q.put(None, timeout=0.1)
-                break
-            except queue.Full:
-                if stop_event.is_set():
-                    try:
-                        out_q.get_nowait()
-                    except queue.Empty:
-                        pass
 
 
 @app.get("/api/galaxy/capabilities")
@@ -982,24 +827,24 @@ async def galaxy_capabilities(request: Request):
         })
     return _safe_json_response({
         "local_scan": True,
-        "pick_folder": _can_pick_folder_native(),
+        "pick_folder": can_pick_folder_native(),
         "platform": sys.platform,
         "cpu_count": os.cpu_count() or 1,
         "frozen": IS_FROZEN,
         "python_engine": getattr(_trainer, "backend_name", "pytorch-hf") if _trainer else "none",
         "python_gpu": _runtime_gpu_label,
         "max_stars_limit": 1_500_000,
-        "quick_paths": _list_quick_paths(),
+        "quick_paths": list_quick_paths(EXE_DIR),
     })
 
 
 @app.post("/api/galaxy/pick-folder")
 async def galaxy_pick_folder(request: Request):
     _require_local_scan(request)
-    if not _can_pick_folder_native():
+    if not can_pick_folder_native():
         raise HTTPException(status_code=501, detail="Native folder dialog is not available on this OS; paste a folder path instead.")
     try:
-        chosen = await asyncio.to_thread(_open_native_folder_dialog)
+        chosen = await asyncio.to_thread(open_native_folder_dialog)
     except subprocess.TimeoutExpired:
         return _safe_json_response({"status": "cancelled", "path": None})
     except Exception as exc:
@@ -1019,11 +864,11 @@ async def galaxy_scan_stream(req: GalaxyScanRequest, request: Request):
     if not root.exists() or not root.is_dir():
         raise HTTPException(status_code=400, detail="Folder not found or not a directory.")
 
-    root_id = _register_scanned_root(root)
+    root_id = register_scanned_root(root)
     out_q: "queue.Queue[Optional[bytes]]" = queue.Queue(maxsize=12)
     stop_event = threading.Event()
     worker = threading.Thread(
-        target=_scan_dir_worker,
+        target=scan_dir_worker,
         args=(root, root_id, req.max_stars, req.chunk_size, req.skip_system, req.seed, out_q, stop_event),
         name=f"galaxy-scan-{root_id[:6]}",
         daemon=True,
@@ -1061,26 +906,7 @@ async def galaxy_local_file(
     max_bytes: Optional[int] = Query(default=None, ge=1, le=65_536),
 ):
     _require_local_scan(request)
-    with _scanned_roots_lock:
-        root = _scanned_roots.get(root_id)
-    if root is None:
-        raise HTTPException(status_code=404, detail="Scanned root not found or expired.")
-    clean_rel = rel.replace("\\", "/")
-    if clean_rel.startswith("/") or ".." in clean_rel.split("/") or "\x00" in clean_rel:
-        raise HTTPException(status_code=403, detail="Invalid relative file path.")
-    try:
-        candidate = root / clean_rel
-        # Reject symlinks whose target escapes the scanned root.
-        target = candidate.resolve(strict=True)
-        if not target.is_relative_to(root):
-            raise HTTPException(status_code=403, detail="Path escapes scanned folder.")
-        if not target.is_file():
-            raise HTTPException(status_code=404, detail="File not found.")
-    except HTTPException:
-        raise
-    except OSError as exc:
-        raise HTTPException(status_code=404, detail=f"Cannot access file: {exc}") from exc
-
+    target, mime = resolve_local_file(root_id, rel)
     if max_bytes is not None:
         try:
             with open(target, "rb") as fh:
@@ -1092,19 +918,6 @@ async def galaxy_local_file(
             media_type="application/octet-stream",
             headers={"X-Content-Type-Options": "nosniff", "Content-Disposition": "inline", "Cache-Control": "no-store"},
         )
-
-    mime, _ = mimetypes.guess_type(str(target), strict=False)
-    if not mime:
-        mime = {
-            ".webp": "image/webp",
-            ".avif": "image/avif",
-            ".flac": "audio/flac",
-            ".opus": "audio/opus",
-            ".m4a": "audio/mp4",
-            ".ogg": "audio/ogg",
-            ".webm": "video/webm",
-            ".mov": "video/quicktime",
-        }.get(target.suffix.lower(), "application/octet-stream")
     return FileResponse(
         str(target),
         media_type=mime,
@@ -1125,11 +938,32 @@ async def health():
     return _safe_json_response({
         "status": "ok",
         "version": "2.0.0",
+        "instance_id": _instance_id,
         "backend": getattr(_trainer, "backend_name", "pytorch-hf") if _trainer else "none",
         "ws_clients": len(_ws_clients),
         "training_running": bool(_trainer.state.running) if _trainer else False,
         "bio_step": _bio_model.step if _bio_model else 0,
     })
+
+
+@app.post("/api/shutdown")
+async def request_shutdown(request: Request):
+    """Gracefully stop a local loopback Neural-Sim server (used by standalone exe UI)."""
+    if not _local_scan_enabled() or not _is_loopback_request(request):
+        raise HTTPException(status_code=403, detail="Shutdown is restricted to local loopback sessions (127.0.0.1).")
+    if _trainer is not None:
+        _trainer.stop()
+    saved = _save_current_checkpoint_to_disk() if _auto_save_enabled() else None
+
+    def _trigger_exit():
+        time.sleep(0.25)
+        if _shutdown_callback is not None:
+            _shutdown_callback()
+        else:
+            os.kill(os.getpid(), signal.SIGINT)
+
+    threading.Thread(target=_trigger_exit, name="neural-sim-shutdown", daemon=True).start()
+    return _safe_json_response({"status": "shutting_down", "saved_checkpoint": saved})
 
 
 @app.get("/api/status")
@@ -1158,6 +992,11 @@ async def status():
         "self_modify_history_count": len(_self_modify.history) if _self_modify else 0,
         "self_modify": _self_modify.get_optimization_state() if _self_modify else {},
         "ws_clients": len(_ws_clients),
+        "is_frozen": IS_FROZEN,
+        "python_gpu": _runtime_gpu_label,
+        "data_dir": str(get_data_dir()),
+        "saved_checkpoint": get_saved_checkpoint_info(get_data_dir()),
+        "can_shutdown": _local_scan_enabled(),
     })
 
 
@@ -1241,6 +1080,8 @@ async def switch_model_preset(req: PresetRequest):
     global _last_ai_metrics
     if not isinstance(_trainer, NumpyTrainer):
         raise HTTPException(400, "Preset switching is available only on the built-in NumPy Transformer backend.")
+    if _trainer.state.running:
+        raise HTTPException(409, "Stop training before switching model presets.")
     try:
         state = _trainer.reset(req.preset)
     except ValueError as exc:
@@ -1258,6 +1099,8 @@ async def reset_model():
     global _last_ai_metrics
     if not isinstance(_trainer, NumpyTrainer):
         raise HTTPException(400, "Model reset is supported on the built-in NumPy Transformer backend.")
+    if _trainer.state.running:
+        raise HTTPException(409, "Stop training before resetting weights.")
     state = _trainer.reset()
     _last_ai_metrics = {}
     if _self_modify:
@@ -1273,8 +1116,22 @@ async def reset_model():
 async def set_lora_mode(req: LoraModeRequest):
     if not isinstance(_trainer, NumpyTrainer):
         raise HTTPException(400, "LoRA-only toggle is available on the built-in NumPy Transformer backend.")
+    if _trainer.state.running:
+        raise HTTPException(409, "Stop training before toggling LoRA-only mode.")
     state = _trainer.set_lora_only(req.lora_only)
     return _safe_json_response({"status": "ok", "state": state})
+
+
+@app.post("/api/model/prune")
+async def prune_model_lora(req: PruneRequest):
+    if not isinstance(_trainer, NumpyTrainer):
+        raise HTTPException(400, "LoRA magnitude pruning is supported on the built-in NumPy Transformer backend.")
+    if _trainer.state.running:
+        raise HTTPException(409, "Stop training before pruning LoRA weights.")
+    async with _trainer._inference_lock:
+        res = _trainer.prune_lora(req.threshold)
+    res["state"] = _trainer.get_state()
+    return _safe_json_response(res)
 
 
 @app.post("/api/model/ewc-snapshot")
@@ -1377,12 +1234,74 @@ async def export_checkpoint():
     return _safe_json_response(payload)
 
 
+@app.get("/api/checkpoint/saved")
+async def checkpoint_saved_info():
+    dd = get_data_dir()
+    return _safe_json_response({"data_dir": str(dd), "saved": get_saved_checkpoint_info(dd)})
+
+
+@app.post("/api/checkpoint/save-local")
+async def checkpoint_save_local():
+    if not isinstance(_trainer, NumpyTrainer):
+        raise HTTPException(400, "Local checkpoint saving requires the NumPy Transformer backend.")
+    if _trainer.state.running:
+        raise HTTPException(409, "Stop training before saving a local checkpoint.")
+    async with _trainer._inference_lock:
+        payload = _trainer.model.export_checkpoint_b64()
+        payload["step"] = _trainer.state.step
+        payload["loss"] = _trainer.state.total_loss
+    meta = save_last_checkpoint(get_data_dir(), payload)
+    return _safe_json_response({"status": "ok", "saved": meta})
+
+
+@app.post("/api/checkpoint/restore")
+async def checkpoint_restore_local():
+    if not isinstance(_trainer, NumpyTrainer):
+        raise HTTPException(400, "Local checkpoint restore requires the NumPy Transformer backend.")
+    if _trainer.state.running:
+        raise HTTPException(409, "Stop training before restoring a checkpoint.")
+    try:
+        payload, meta = load_last_checkpoint(get_data_dir())
+        preset = payload.get("preset")
+        async with _trainer._inference_lock:
+            if preset and preset != _trainer.preset_name:
+                _trainer._build_model(preset)
+            _trainer.model.load_checkpoint_b64(payload)
+            _trainer._ema_params = {k: v.copy() for k, v in _trainer.model.params.items()}
+            _trainer.state.step = int(payload.get("step", 0))
+            _trainer.state.total_loss = float(payload.get("loss", 0.0))
+        if _self_modify:
+            _self_modify.model = _trainer.model
+    except FileNotFoundError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(400, f"Could not restore checkpoint: {exc}") from exc
+    return _safe_json_response({"status": "ok", "saved": meta, "state": _trainer.get_state()})
+
+
 @app.post("/api/checkpoint/import")
-async def import_checkpoint(payload: dict):
+async def import_checkpoint(request: Request):
     if not isinstance(_trainer, NumpyTrainer):
         raise HTTPException(400, "Checkpoint import requires the NumPy Transformer backend.")
     if _trainer.state.running:
         raise HTTPException(409, "Stop training before importing a checkpoint.")
+    max_body = MAX_CHECKPOINT_B64_BYTES + 65_536
+    cl = request.headers.get("content-length")
+    if cl and cl.isdigit() and int(cl) > max_body:
+        raise HTTPException(413, f"Checkpoint upload exceeds {MAX_CHECKPOINT_B64_BYTES // (1024 * 1024)} MiB limit.")
+    chunks: List[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > max_body:
+            raise HTTPException(413, f"Checkpoint upload exceeds {MAX_CHECKPOINT_B64_BYTES // (1024 * 1024)} MiB limit.")
+        chunks.append(chunk)
+    try:
+        payload = json.loads(b"".join(chunks).decode("utf-8"))
+        if not isinstance(payload, dict):
+            raise ValueError("Checkpoint JSON must be an object.")
+    except Exception as exc:
+        raise HTTPException(400, f"Invalid checkpoint JSON: {exc}") from exc
     preset = payload.get("preset")
     try:
         async with _trainer._inference_lock:
@@ -1392,6 +1311,8 @@ async def import_checkpoint(payload: dict):
             _trainer._ema_params = {k: v.copy() for k, v in _trainer.model.params.items()}
             _trainer.state.step = int(payload.get("step", 0))
             _trainer.state.total_loss = float(payload.get("loss", 0.0))
+        if _self_modify:
+            _self_modify.model = _trainer.model
     except Exception as exc:
         raise HTTPException(400, f"Invalid checkpoint: {exc}") from exc
     return _safe_json_response({"status": "ok", "state": _trainer.get_state()})
@@ -1405,18 +1326,29 @@ async def import_checkpoint(payload: dict):
 async def update_param(req: ParamUpdate):
     if not _trainer:
         raise HTTPException(503, "Trainer not initialized")
-    _trainer.update_param(req.name, req.value)
-    await _broadcast({"type": "param_updated", "name": req.name, "value": req.value})
-    return _safe_json_response({"status": "updated", "param": req.name, "value": req.value})
+    res = _trainer.update_param(req.name, req.value)
+    applied = True if res is None else bool(res)
+    if applied:
+        await _broadcast({"type": "param_updated", "name": req.name, "value": req.value})
+    return _safe_json_response({
+        "status": "updated" if applied else "ignored",
+        "applied": applied,
+        "param": req.name,
+        "value": req.value,
+        "unsupported_params": list(getattr(_trainer, "UNSUPPORTED_PARAMS", ())),
+    })
 
 
 @app.post("/api/params/batch")
 async def update_params_batch(req: BatchParamUpdate):
     if not _trainer:
         raise HTTPException(503, "Trainer not initialized")
+    ignored: List[str] = []
     for k, v in req.params.items():
-        _trainer.update_param(k, v)
-    return _safe_json_response({"status": "updated", "state": _trainer.get_state()})
+        res = _trainer.update_param(k, v)
+        if res is False:
+            ignored.append(k)
+    return _safe_json_response({"status": "updated", "ignored": ignored, "state": _trainer.get_state()})
 
 
 # ---------------------------------------------------------------------------
@@ -1723,37 +1655,47 @@ async def analyze_dataset_stream(file: UploadFile = File(...)):
 
 
 # ---------------------------------------------------------------------------
-# Experiments
+# Experiments (persisted atomically to disk in data_dir/experiments.json)
 # ---------------------------------------------------------------------------
 
 @app.get("/api/experiments")
 async def list_experiments():
-    return _safe_json_response({"experiments": _experiments})
+    return _safe_json_response({"experiments": _experiments, "data_dir": str(get_data_dir())})
 
 
 @app.post("/api/experiments")
-async def save_experiment(req: ExperimentSaveRequest):
+async def save_experiment(req: ExperimentSaveRequest, request: Request):
+    cl = request.headers.get("content-length")
+    if cl and cl.isdigit() and int(cl) > MAX_EXPERIMENTS_BYTES:
+        raise HTTPException(413, "Experiment payload exceeds 2 MiB limit.")
     exp = {
         "id": str(uuid.uuid4())[:8],
         "name": req.name,
         "notes": req.notes,
         "created_at": time.time(),
-        "series": req.series,
-        "meta": req.meta,
+        "series": sanitize_json(req.series),
+        "meta": sanitize_json(req.meta),
     }
-    _experiments.insert(0, exp)
-    if len(_experiments) > 32:
-        del _experiments[32:]
-    return _safe_json_response({"status": "ok", "experiment": exp})
+    candidate = [exp] + _experiments[: MAX_EXPERIMENTS - 1]
+    try:
+        save_experiments(get_data_dir(), candidate)
+    except ValueError as exc:
+        raise HTTPException(413, str(exc)) from exc
+    _experiments[:] = candidate
+    return _safe_json_response({"status": "ok", "experiment": exp, "persisted": True})
 
 
 @app.delete("/api/experiments/{exp_id}")
 async def delete_experiment(exp_id: str):
     global _experiments
-    before = len(_experiments)
-    _experiments = [e for e in _experiments if e["id"] != exp_id]
-    if len(_experiments) == before:
+    updated = [e for e in _experiments if e["id"] != exp_id]
+    if len(updated) == len(_experiments):
         raise HTTPException(404, "Experiment not found")
+    _experiments = updated
+    try:
+        save_experiments(get_data_dir(), _experiments)
+    except OSError:
+        pass
     return _safe_json_response({"status": "deleted", "id": exp_id})
 
 
@@ -1763,9 +1705,14 @@ async def delete_experiment(exp_id: str):
 
 @app.websocket("/ws")
 async def websocket_endpoint(ws: WebSocket):
+    origin = (ws.headers.get("origin") or "").strip()
+    if origin and not _is_origin_allowed(origin, ws.headers.get("host", "")):
+        await ws.close(code=1008)
+        return
     await ws.accept()
     _ws_clients.append(ws)
     try:
+        dd = get_data_dir()
         # Send immediate initial snapshot so the dashboard paints alive on frame 1
         await ws.send_text(json.dumps(sanitize_json({
             "type": "hello",
@@ -1776,6 +1723,13 @@ async def websocket_endpoint(ws: WebSocket):
             "bridge": _last_bridge_state,
             "self_modify": _self_modify.get_optimization_state() if _self_modify else {},
             "history": _self_modify.get_history()[-30:] if _self_modify else [],
+            "runtime": {
+                "is_frozen": IS_FROZEN,
+                "python_gpu": _runtime_gpu_label,
+                "data_dir": str(dd),
+                "saved_checkpoint": get_saved_checkpoint_info(dd),
+                "can_shutdown": _local_scan_enabled(),
+            },
         }), allow_nan=False))
 
         while True:
@@ -1807,7 +1761,7 @@ async def _handle_ws_message(ws: WebSocket, msg: dict) -> None:
         await ws.send_text(json.dumps(sanitize_json({"type": "chat_response", **res}), allow_nan=False))
     elif msg_type == "train_data" and _trainer and not _trainer.state.running:
         text = str(msg.get("text", ""))
-        if text:
+        if 0 < len(text) <= 250_000:
             _start_train_task(text, msg.get("num_steps"))
     elif msg_type == "train_control" and _trainer:
         action = msg.get("action")
@@ -1935,4 +1889,5 @@ async def _training_loop(text: str, num_steps: Optional[int] = None) -> None:
     except Exception as exc:
         await _broadcast({"type": "error", "message": f"Training error: {exc}"})
     finally:
-        await _broadcast({"type": "train_state", "action": "completed"})
+        saved = _save_current_checkpoint_to_disk() if _auto_save_enabled() else None
+        await _broadcast({"type": "train_state", "action": "completed", "saved_checkpoint": saved})

@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Neural-Sim v2 — Coupled Bio-Digital Mind Observatory</title>
+  <link rel="icon" href="/static/icons/neuralsim.ico" />
   <link rel="stylesheet" href="/static/css/observatory.css" />
   <script type="importmap">
   {
@@ -42,6 +43,7 @@
       <button class="btn opt sm" id="btn-sleep-top" title="Coordinated NREM slow-wave replay consolidation">☾ Sleep Replay</button>
       <button class="btn bio sm" id="btn-upload-audio" title="Load a local audio file (stays in your browser — never uploaded)">＋ Audio</button>
       <button class="btn ghost sm" id="btn-sonify" title="Toggle gentle EEG Web Audio synthesizer">♪ EEG Synth Off</button>
+      <button class="btn ghost sm" id="btn-shutdown" title="Save checkpoint & cleanly stop local Neural-Sim server" hidden>⏻ Quit</button>
     </div>
   </header>
 
@@ -313,9 +315,9 @@
               <div class="card-title"><span class="dot ai"></span>Causal Transformer Training Studio</div>
               <div class="row">
                 <select id="sel-model-preset" class="input" style="width:auto;padding:3px 8px;font-size:11px;">
-                  <option value="nano">Nano (2L · 64D · 4H)</option>
-                  <option value="micro" selected>Micro (4L · 96D · 4H)</option>
-                  <option value="mini">Mini (6L · 128D · 8H)</option>
+                  <option value="nano">Nano (131K · 2L×64D)</option>
+                  <option value="micro" selected>Micro (517K · 4L×96D)</option>
+                  <option value="mini">Mini (1.25M · 6L×128D)</option>
                 </select>
                 <label class="row" style="font-size:11px;gap:4px;cursor:pointer;">
                   <input type="checkbox" id="chk-lora-only" /> LoRA-only
@@ -323,6 +325,9 @@
               </div>
             </div>
             <div class="card-body stack" style="gap:9px;">
+              <div class="card-sub" id="lab-runtime-note" style="padding:6px 9px;border-radius:7px;background:rgba(56,217,245,0.06);border:1px solid rgba(56,217,245,0.18);line-height:1.45;">
+                <strong>CPU Micro-Model Lab:</strong> Trains a real Transformer from scratch on your CPU (not a pretrained chatbot). 3D File Galaxy renders on your GPU; for GPU fine-tuning of larger Hugging Face models, run from source with <code>--backend torch --model &lt;path&gt;</code>.
+              </div>
               <div class="stat-row">
                 <div class="stat-box"><span>Total Params</span><strong id="st-params">—</strong></div>
                 <div class="stat-box"><span>Trainable</span><strong id="st-trainable">—</strong></div>
@@ -342,11 +347,14 @@
                 <input type="number" id="inp-lab-steps" class="input" value="250" min="10" max="5000" style="width:82px;" />
                 <button class="btn primary" id="btn-lab-train" style="flex:1;">▶ Train on Text</button>
                 <button class="btn sm" id="btn-lab-ewc">⚓ EWC Anchor</button>
+                <button class="btn sm" id="btn-lab-prune" title="Zero LoRA adapter weights with |w| below pruning_threshold">✂ Prune LoRA</button>
                 <button class="btn danger sm" id="btn-lab-reset">↺ Reset Weights</button>
               </div>
-              <div class="row" style="justify-content:space-between;border-top:1px solid var(--line);padding-top:8px;">
+              <div class="row" style="justify-content:space-between;flex-wrap:wrap;gap:6px;border-top:1px solid var(--line);padding-top:8px;">
                 <span class="card-sub">Tip: Train <em>Task A</em> → click <em>EWC Anchor</em> → train <em>Task B</em> to observe forgetting control.</span>
-                <div class="row">
+                <div class="row" style="flex-wrap:wrap;gap:5px;">
+                  <button class="btn ghost sm" id="btn-ckpt-save-local" title="Save current weights to your local Neural-Sim data folder">Save Local</button>
+                  <button class="btn opt sm" id="btn-ckpt-restore" title="Restore the last saved local checkpoint" hidden>↺ Restore Saved</button>
                   <button class="btn ghost sm" id="btn-ckpt-export">↓ Export Ckpt</button>
                   <label class="btn ghost sm" style="cursor:pointer;">
                     ↑ Import Ckpt
@@ -715,6 +723,7 @@
               </select>
             </div>
             <canvas class="viz" id="cv-compare" style="height:210px;"></canvas>
+            <div class="card-sub" id="exp-data-dir-note" style="font-size:10.5px;">Saved experiments persist to disk in your local Neural-Sim data folder (and survive restarts).</div>
             <div class="log-list" id="exp-list" style="max-height:240px;">
               <div class="card-sub">No saved experiments yet. Train a run and click <strong>Save Current Run</strong> to compare configurations side-by-side.</div>
             </div>
