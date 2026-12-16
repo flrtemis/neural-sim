@@ -78,7 +78,8 @@ jobs:
           $rc = $LASTEXITCODE
           $out | ForEach-Object { Write-Host $_ }
           if ($rc -ne 0) {
-            $tail = (($out | Select-Object -Last 25) -join " | ") -replace "[\r\n]+", " "
+            $filtered = $out | Where-Object { $_ -notmatch '^INFO:\s+127\.0\.0\.1:' }
+            $tail = (($filtered | Select-Object -Last 30) -join " | ") -replace "[\r\n]+", " "
             Write-Host "::error title=Edge E2E failure::$tail"
             exit $rc
           }

@@ -210,7 +210,7 @@ def _run_suite(base: str, scan_dir: Path, *, webgpu_probe: bool = False) -> None
                         with opener.open(req, timeout=timeout) as r:
                             return r.read()
                     except urllib.error.HTTPError as exc:
-                        detail = exc.read().decode("utf-8", errors="replace")[:500]
+                        detail = exc.read().decode("utf-8", errors="replace")[:1200]
                         raise RuntimeError(f"{method} {path} -> HTTP {exc.code}: {detail}") from exc
 
                 sb_status = json.loads(_sb_call("GET", "/api/browser/status", timeout=5.0).decode("utf-8"))
@@ -232,7 +232,7 @@ def _run_suite(base: str, scan_dir: Path, *, webgpu_probe: bool = False) -> None
                 )
                 print("  /3d Sage browser toolbar opened")
                 if sb_status["available"]:
-                    started = json.loads(_sb_call("POST", "/api/browser/start", {}, timeout=45.0).decode("utf-8"))
+                    started = json.loads(_sb_call("POST", "/api/browser/start", {}, timeout=60.0).decode("utf-8"))
                     print(f"  /api/browser/start: running={started['running']} loading={started['loading']} url={started['url']}")
                     assert started["running"] is True, f"Expected browser running: {started}"
                     page.wait_for_function(

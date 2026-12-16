@@ -783,7 +783,6 @@ class SageBrowserManager:
         args = [
             binary_path,
             "--headless=new",
-            "--remote-debugging-address=127.0.0.1",
             "--remote-debugging-port=0",
             f"--user-data-dir={profile}",
             f"--window-size={self.width},{self.height}",
@@ -937,26 +936,26 @@ class SageBrowserManager:
 
                 ver_err: Optional[str] = None
                 if self._process_launcher is None:
-                    ready_url, ver_err = await asyncio.to_thread(_probe_devtools_version, ws_url, 6.0, proc)
+                    ready_url, ver_err = await asyncio.to_thread(_probe_devtools_version, ws_url, 3.0, proc)
                     if ready_url:
                         ws_url = ready_url
 
                 last_ws_exc: Optional[Exception] = None
-                for attempt in range(8):
+                for attempt in range(4):
                     try:
-                        self._cdp_ws = await _ws_connect(ws_url, open_timeout=10)
+                        self._cdp_ws = await _ws_connect(ws_url, open_timeout=4)
                         last_ws_exc = None
                         break
                     except Exception as exc:
                         last_ws_exc = exc
                         if proc is not None and proc.poll() is not None:
                             break
-                        if attempt < 7:
-                            await asyncio.sleep(0.25 * (attempt + 1) if attempt < 4 else 1.0)
+                        if attempt < 3:
+                            await asyncio.sleep(0.35 * (attempt + 1))
                 if last_ws_exc is not None:
                     rc = proc.poll() if proc is not None else None
                     cause = f" (cause: {last_ws_exc.__cause__!r})" if last_ws_exc.__cause__ else ""
-                    ver_note = f" /json/version={ver_err!r}" if ver_err else ""
+                    ver_note = f" /json/version={ver_err!r}" if ver_err else " /json/version=ok"
                     tail = " | ".join(self._stderr_tail[-8:])
                     raise RuntimeError(
                         f"CDP handshake failed for {ws_url}: {type(last_ws_exc).__name__}: {last_ws_exc}{cause}; "
