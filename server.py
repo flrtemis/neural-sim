@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import ipaddress
 import json
 import math
 import mimetypes
@@ -131,6 +132,10 @@ _data_dir: Optional[Path] = None
 _data_dir_lock = threading.Lock()
 _extra_cors_origins: List[str] = []
 _shutdown_callback: Optional[Callable[[], None]] = None
+_ollama_start_proc: Optional[subprocess.Popen] = None
+_ollama_start_lock = threading.Lock()
+_ollama_wsl_ip_cache: tuple[float, list[str]] = (0.0, [])
+_ollama_discovery_lock = threading.Lock()
 
 
 def get_instance_id() -> str:
@@ -751,6 +756,233 @@ async def optional_asset(asset_name: str):
     raise HTTPException(404, "Asset not found")
 
 
+_OLLAMA_DISTRO = "Ubuntu-24.04"
+
+
+def _wsl_ollama_ips() -> list[str]:
+    """Cache WSL's private address briefly so model-list polling stays lightweight."""
+    global _ollama_wsl_ip_cache
+    with _ollama_discovery_lock:
+        cached_at, cached_ips = _ollama_wsl_ip_cache
+        cache_age = time.monotonic() - cached_at
+        if cached_ips and cache_age < 20:
+            return list(cached_ips)
+        if not cached_ips and cache_age < 2:
+            return []
+        ips: list[str] = []
+        if sys.platform == "win32":
+            try:
+                result = subprocess.run(
+                    ["wsl.exe", "--distribution", _OLLAMA_DISTRO, "--exec", "hostname", "-I"],
+                    capture_output=True, text=True, timeout=2.5, check=False,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                for address in result.stdout.split():
+                    try:
+                        ip = ipaddress.ip_address(address)
+                    except ValueError:
+                        continue
+                    if ip.version == 4 and (ip.is_private or ip.is_link_local):
+                        ips.append(str(ip))
+            except (OSError, subprocess.SubprocessError):
+                pass
+        _ollama_wsl_ip_cache = (time.monotonic(), ips)
+        return list(ips)
+
+
+def _local_ollama_urls() -> list[str]:
+    """Return local Ollama API candidates; never accepts a URL from the browser."""
+    candidates: list[str] = []
+    configured = os.environ.get("OLLAMA_HOST", "").strip()
+    if configured:
+        raw = configured if "://" in configured else f"http://{configured}"
+        parsed = urlparse(raw)
+        host = (parsed.hostname or "").strip("[]").lower()
+        try:
+            ip = ipaddress.ip_address(host)
+            local = ip.is_private or ip.is_loopback or ip.is_link_local
+        except ValueError:
+            local = host == "localhost"
+        try:
+            port = parsed.port or 11434
+        except ValueError:
+            port = 0
+        if parsed.scheme == "http" and not parsed.username and not parsed.password and local and 1 <= port <= 65535:
+            connect_host = "127.0.0.1" if host in ("0.0.0.0", "::", "::1") else host
+            formatted_host = f"[{connect_host}]" if ":" in connect_host else connect_host
+            candidates.append(f"http://{formatted_host}:{port}")
+    candidates.extend(("http://127.0.0.1:11434", "http://localhost:11434"))
+    candidates.extend(f"http://{ip}:11434" for ip in _wsl_ollama_ips())
+    return list(dict.fromkeys(candidates))
+
+
+def _ollama_request_json(url: str, payload: Optional[dict] = None, *, timeout: float = 8.0) -> dict:
+    import urllib.request
+
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"} if data else {}, method="POST" if data else "GET")
+    # Ollama candidates are deliberately restricted to loopback/private hosts;
+    # bypass configured corporate proxies so local WSL requests stay local.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(req, timeout=timeout) as response:
+        parsed = json.loads(response.read(4_000_000).decode("utf-8"))
+    if not isinstance(parsed, dict):
+        raise ValueError("Ollama returned an unexpected response")
+    return parsed
+
+
+def _find_ollama() -> tuple[Optional[str], list[str], Optional[str]]:
+    last_error = "Ollama is not reachable. Start the Ollama WSL service and try again."
+    for base in _local_ollama_urls():
+        try:
+            data = _ollama_request_json(f"{base}/api/tags", timeout=2.5)
+            records = data.get("models", [])
+            if not isinstance(records, list):
+                continue
+            names = sorted({
+                name for item in records if isinstance(item, dict)
+                if (name := str(item.get("name", "")).strip()) and len(name) <= 200
+            })[:100]
+            return base, names, None
+        except Exception as exc:
+            last_error = f"Ollama at {base} did not answer: {type(exc).__name__}"
+    return None, [], last_error
+
+
+def _ollama_script_path() -> Path:
+    filename = "LINUXcmdGUIshutdown.bat"
+    for candidate in (ROOT_DIR / filename, ROOT_DIR / "scripts" / filename, EXE_DIR / filename):
+        if candidate.is_file():
+            return candidate.resolve()
+    raise FileNotFoundError(f"Bundled {filename} was not found")
+
+
+def _launch_ollama_script(mode: str) -> int:
+    global _ollama_start_proc
+    if sys.platform != "win32":
+        raise RuntimeError("The Ollama WSL launcher is available in the Windows Artemis build only.")
+    script = _ollama_script_path()
+    if mode == "start":
+        with _ollama_start_lock:
+            if _ollama_start_proc is not None and _ollama_start_proc.poll() is None:
+                return int(_ollama_start_proc.pid)
+            _ollama_start_proc = subprocess.Popen(
+                ["cmd.exe", "/d", "/c", "call", str(script), "--start"],
+                cwd=str(script.parent),
+                creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0),
+                close_fds=True,
+            )
+            return int(_ollama_start_proc.pid)
+    result = subprocess.run(
+        ["cmd.exe", "/d", "/c", "call", str(script), "--exit"],
+        cwd=str(script.parent), stdin=subprocess.DEVNULL,
+        capture_output=True, text=True, timeout=30, check=False,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), close_fds=True,
+    )
+    if result.returncode:
+        raise OSError(f"WSL shutdown script returned exit code {result.returncode}")
+    return 0
+
+
+@app.post("/api/ollama/start")
+async def ollama_start(request: Request):
+    if not _local_scan_enabled() or not _is_loopback_request(request):
+        raise HTTPException(status_code=403, detail="Ollama process control is restricted to local loopback sessions.")
+    try:
+        pid = await asyncio.to_thread(_launch_ollama_script, "start")
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=501, detail=str(exc)) from exc
+    except OSError as exc:
+        log_exception("ollama", "Could not launch WSL Ollama script", exc)
+        raise HTTPException(status_code=500, detail="Could not start the Ollama WSL launcher.") from exc
+    log_event("INFO", "ollama", "WSL Ollama launcher requested", details={"pid": pid})
+    return _safe_json_response({"status": "starting", "pid": pid})
+
+
+@app.post("/api/ollama/exit")
+async def ollama_exit(request: Request):
+    if not _local_scan_enabled() or not _is_loopback_request(request):
+        raise HTTPException(status_code=403, detail="Ollama process control is restricted to local loopback sessions.")
+    try:
+        await asyncio.to_thread(_launch_ollama_script, "exit")
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=501, detail=str(exc)) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise HTTPException(status_code=504, detail="The WSL shutdown command did not finish within 30 seconds.") from exc
+    except OSError as exc:
+        log_exception("ollama", "Could not request WSL shutdown", exc)
+        raise HTTPException(status_code=500, detail="Could not run the WSL shutdown sequence.") from exc
+    log_event("INFO", "ollama", "WSL shutdown requested from Ollama menu")
+    return _safe_json_response({"status": "shutdown-requested"})
+
+
+@app.get("/api/ollama/models")
+async def ollama_models(request: Request):
+    if not _local_scan_enabled() or not _is_loopback_request(request):
+        raise HTTPException(status_code=403, detail="Ollama discovery is restricted to local loopback sessions.")
+    base, names, error = await asyncio.to_thread(_find_ollama)
+    if error:
+        return _safe_json_response({"models": [], "error": error, "available": False})
+    return _safe_json_response({"models": names, "available": True})
+
+
+@app.post("/api/ollama/chat")
+async def ollama_chat(request: Request):
+    if not _local_scan_enabled() or not _is_loopback_request(request):
+        raise HTTPException(status_code=403, detail="Ollama chat is restricted to local loopback sessions.")
+    try:
+        if int(request.headers.get("content-length", "0") or "0") > 96_000:
+            raise HTTPException(status_code=413, detail="Ollama chat request is too large.")
+        raw_body = await request.body()
+        if len(raw_body) > 96_000:
+            raise HTTPException(status_code=413, detail="Ollama chat request is too large.")
+        payload = json.loads(raw_body.decode("utf-8"))
+        model = str(payload.get("model", "")).strip()
+        messages = payload.get("messages")
+        if not model or len(model) > 200 or not isinstance(messages, list) or not 1 <= len(messages) <= 40:
+            raise HTTPException(status_code=400, detail="A model and 1–40 chat messages are required.")
+        clean_messages = []
+        total_chars = 0
+        for item in messages:
+            if not isinstance(item, dict) or item.get("role") not in ("system", "user", "assistant"):
+                raise HTTPException(status_code=400, detail="Invalid Ollama chat message.")
+            content = item.get("content")
+            if not isinstance(content, str) or len(content) > 12_000:
+                raise HTTPException(status_code=400, detail="Ollama chat messages must be text under 12,000 characters.")
+            total_chars += len(content)
+            clean_messages.append({"role": item["role"], "content": content})
+        if total_chars > 80_000:
+            raise HTTPException(status_code=413, detail="Ollama conversation is too large.")
+    except HTTPException:
+        raise
+    except (ValueError, AttributeError, TypeError) as exc:
+        raise HTTPException(status_code=400, detail="Invalid Ollama chat request.") from exc
+    base, names, error = await asyncio.to_thread(_find_ollama)
+    if not base:
+        raise HTTPException(status_code=503, detail=error or "Ollama is unavailable.")
+    if model not in names:
+        raise HTTPException(status_code=400, detail="The selected Ollama model is not available.")
+    try:
+        result = await asyncio.to_thread(
+            _ollama_request_json, f"{base}/api/chat",
+            {"model": model, "messages": clean_messages, "stream": False}, timeout=120.0,
+        )
+        message = result.get("message")
+        content = message.get("content", "") if isinstance(message, dict) else ""
+        if not isinstance(content, str) or not content.strip():
+            raise ValueError("Ollama returned an empty response")
+        if len(content) > 24_000:
+            content = content[:24_000] + "\n[Reply truncated to keep the voice session responsive.]"
+        return _safe_json_response({"response": content})
+    except Exception as exc:
+        log_exception("ollama", "Local chat request failed", exc, details={"model": model})
+        raise HTTPException(status_code=502, detail="The selected Ollama model did not complete the chat request.") from exc
+
+
 _WORLD_CELL_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
 _WORLD_BUILTIN_CELLS = (
     "central-atrium",
@@ -800,6 +1032,7 @@ async def list_worlds():
             "model_bytes": 0,
             "has_manifest": False,
             "manifest_url": None,
+            "keep_procedural_fallback": False,
             "has_env": False,
             "env_url": None,
             "has_preview": False,
@@ -807,6 +1040,10 @@ async def list_worlds():
         }
         for cid in _WORLD_BUILTIN_CELLS
     }
+    # A cell pack is resolved from the first root that contains it. Do not mix a
+    # user's scene.glb with a later root's cell.json; that can silently apply a
+    # bundled demo manifest to (and unexpectedly overlay) the user's replacement.
+    resolved_cells: set[str] = set()
     for root_res in _world_search_roots():
         try:
             entries = sorted(root_res.iterdir(), key=lambda p: p.name)
@@ -814,49 +1051,56 @@ async def list_worlds():
             continue
         for entry in entries:
             cid = entry.name
-            if not entry.is_dir() or not _WORLD_CELL_ID_RE.match(cid):
+            if cid in resolved_cells or not entry.is_dir() or not _WORLD_CELL_ID_RE.match(cid):
+                continue
+            try:
+                entry_res = entry.resolve()
+                if not entry_res.is_relative_to(root_res):
+                    continue
+            except OSError:
+                continue
+            manifest_path = entry_res / "cell.json"
+            model_path = next((entry_res / name for name in ("scene.glb", "scene.gltf") if (entry_res / name).is_file()), None)
+            env_path = entry_res / "env.hdr"
+            preview_path = next((entry_res / name for name in ("preview.webp", "preview.jpg", "preview.png") if (entry_res / name).is_file()), None)
+            has_manifest = manifest_path.is_file()
+            is_builtin = cid in cells
+            if not (has_manifest or model_path or env_path.is_file() or preview_path):
+                continue
+            if not is_builtin and not has_manifest:
                 continue
             rec = cells.get(cid)
             if rec is None:
-                if not (entry / "cell.json").is_file():
-                    continue
                 rec = {
-                    "id": cid,
-                    "builtin": False,
-                    "has_model": False,
-                    "model_url": None,
-                    "model_bytes": 0,
-                    "has_manifest": False,
-                    "manifest_url": None,
-                    "has_env": False,
-                    "env_url": None,
-                    "has_preview": False,
-                    "preview_url": None,
+                    "id": cid, "builtin": False, "has_model": False, "model_url": None,
+                    "model_bytes": 0, "has_manifest": False, "manifest_url": None,
+                    "keep_procedural_fallback": False, "has_env": False, "env_url": None,
+                    "has_preview": False, "preview_url": None,
                 }
                 cells[cid] = rec
-            if not rec["has_manifest"] and (entry / "cell.json").is_file():
+            resolved_cells.add(cid)
+            if has_manifest:
                 rec["has_manifest"] = True
                 rec["manifest_url"] = f"/worlds/{cid}/cell.json"
-            if not rec["has_model"]:
-                for fname in ("scene.glb", "scene.gltf"):
-                    fp = entry / fname
-                    if fp.is_file():
-                        try:
-                            rec["model_bytes"] = fp.stat().st_size
-                        except OSError:
-                            rec["model_bytes"] = 0
-                        rec["has_model"] = True
-                        rec["model_url"] = f"/worlds/{cid}/{fname}"
-                        break
-            if not rec["has_env"] and (entry / "env.hdr").is_file():
+                try:
+                    if manifest_path.stat().st_size <= 65_536:
+                        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                        rec["keep_procedural_fallback"] = bool(manifest.get("keepProceduralFallback", False)) if isinstance(manifest, dict) else False
+                except (OSError, UnicodeError, json.JSONDecodeError):
+                    rec["keep_procedural_fallback"] = False
+            if model_path:
+                rec["has_model"] = True
+                rec["model_url"] = f"/worlds/{cid}/{model_path.name}"
+                try:
+                    rec["model_bytes"] = model_path.stat().st_size
+                except OSError:
+                    rec["model_bytes"] = 0
+            if env_path.is_file():
                 rec["has_env"] = True
                 rec["env_url"] = f"/worlds/{cid}/env.hdr"
-            if not rec["has_preview"]:
-                for fname in ("preview.webp", "preview.jpg", "preview.png"):
-                    if (entry / fname).is_file():
-                        rec["has_preview"] = True
-                        rec["preview_url"] = f"/worlds/{cid}/{fname}"
-                        break
+            if preview_path:
+                rec["has_preview"] = True
+                rec["preview_url"] = f"/worlds/{cid}/{preview_path.name}"
     ordered = [cells[cid] for cid in _WORLD_BUILTIN_CELLS] + [
         rec for cid, rec in sorted(cells.items()) if cid not in _WORLD_BUILTIN_CELLS
     ]

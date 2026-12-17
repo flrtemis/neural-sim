@@ -1,7 +1,9 @@
 import * as THREE from 'three';
 import { installClientDiagnostics } from '/static/js/diagnostics.js';
+import { createOllamaUI, getSelectedOllamaModel } from '/static/js/ollama_ui.js';
 
 installClientDiagnostics();
+const ollamaUI = createOllamaUI();
 import { PointerLockControls } from 'three/addons/controls/PointerLockControls.js';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
@@ -85,7 +87,7 @@ function _isFpsInputActive() {
 function isAnyModalOpen() {
   const gm = document.getElementById('game-menu');
   return toolPanelOpen || datasetPanelOpen || outputModalOpen || analysisSummaryOpen
-    || directoryOpen || worldsModalOpen || drawerOpen
+    || directoryOpen || worldsModalOpen || drawerOpen || ollamaUI.isMenuOpen()
     || Boolean(sageBrowser && sageBrowser.isOpen())
     || Boolean(worldManager && (worldManager.isElevatorOpen() || worldManager.isTransitioning()))
     || Boolean(gm && gm.classList.contains('open'));
@@ -4754,6 +4756,7 @@ function _closeTopModal() {
   if (drawerOpen) { closeDrawer(); return true; }
   if (directoryOpen) { closeDirectory(); return true; }
   if (worldsModalOpen) { closeWorldsModal(); return true; }
+  if (ollamaUI.isMenuOpen()) { ollamaUI.closeMenu(); return true; }
   if (worldManager && worldManager.isElevatorOpen()) { closeElevatorPicker(); return true; }
   if (outputModalOpen) { closeOutputModal(); return true; }
   if (datasetPanelOpen) { closeDatasetPanel(); return true; }
@@ -4872,6 +4875,7 @@ function _closeAllOverlays() {
   if (analysisSummaryOpen) closeAnalysisSummary();
   if (directoryOpen) { directoryOpen = false; document.getElementById('directory-modal')?.classList.remove('open'); }
   if (worldsModalOpen) { worldsModalOpen = false; document.getElementById('worlds-modal')?.classList.remove('open'); }
+  if (ollamaUI.isMenuOpen()) ollamaUI.closeMenu();
   if (drawerOpen) { drawerOpen = false; document.getElementById('embed-drawer')?.classList.remove('open'); }
   if (worldManager && worldManager.isElevatorOpen()) worldManager.closeElevatorPicker();
   if (sageBrowser && sageBrowser.isOpen()) sageBrowser.close({ immediate: true });
@@ -5003,8 +5007,9 @@ function _renderWorldsModal() {
       const hasModel = Boolean(installed?.has_model);
       const hasEnv = Boolean(installed?.has_env);
       const hasMan = Boolean(installed?.has_manifest);
+      const keepsBuiltIn = Boolean(installed?.keep_procedural_fallback);
       const statusText = hasModel
-        ? `Custom GLB (${formatBytesCompact(installed.model_bytes)})${hasEnv ? ' + HDR' : ''}${hasMan ? ' + cell.json' : ''}`
+        ? `Custom GLB${keepsBuiltIn ? ' accent' : ' scene'} (${formatBytesCompact(installed.model_bytes)})${hasEnv ? ' + HDR' : ''}${hasMan ? ' + cell.json' : ''}${keepsBuiltIn ? ' · interactive built-in room retained' : ''}`
         : `Procedural PBR shell — drop worlds/${m.id}/scene.glb to replace`;
       return `
         <div class="wm-row${m.id === activeId ? ' active' : ''}">
@@ -5134,6 +5139,8 @@ window.openDirectory = openDirectory;
 window.closeDirectory = closeDirectory;
 window.openWorldsModal = openWorldsModal;
 window.closeWorldsModal = closeWorldsModal;
+window.openOllamaMenu = () => { _closeAllOverlays(); void ollamaUI.openMenu(); };
+window.getSelectedOllamaModel = getSelectedOllamaModel;
 window.refreshWorldsModal = refreshWorldsModal;
 window.rideElevatorTo = rideElevatorTo;
 window.closeElevatorPicker = closeElevatorPicker;

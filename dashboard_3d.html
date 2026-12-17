@@ -27,6 +27,7 @@
     <button type="button" class="ls-btn" onclick="openSageBrowser()">◎ Sage Monitor (B)</button>
     <button type="button" class="ls-btn" onclick="enterGalaxyMode()">✦ File Galaxy (F)</button>
     <button type="button" class="ls-btn" onclick="openWorldsModal()">◫ World Packs</button>
+    <button type="button" class="ls-btn" onclick="openOllamaMenu()">◉ Ollama</button>
     <button type="button" class="ls-btn" onclick="openDatasetPanel()">⬆ Dataset</button>
     <button type="button" class="ls-btn" onclick="toggleMenu()">⚙ Settings (M)</button>
     <a class="ls-btn" href="/observatory">← 2D Observatory</a>
@@ -77,6 +78,47 @@
 
 <!-- Toast -->
 <div id="toast-container"></div>
+
+<!-- Ollama WSL model picker. Closing this list never ends the selected model session. -->
+<div id="ollama-modal" class="v3-modal" role="dialog" aria-modal="true" aria-labelledby="ollama-title" aria-hidden="true">
+  <section class="v3-modal-box v3-ollama-box">
+    <header class="v3-modal-head">
+      <div>
+        <div class="v3-kicker">LOCAL WSL SERVICE · MODEL PICKER</div>
+        <h3 id="ollama-title">Ollama</h3>
+      </div>
+      <div class="v3-head-actions">
+        <button type="button" id="ollama-refresh" class="tp-btn" title="Rescan available models">↻ Rescan</button>
+        <button type="button" id="ollama-x" class="v3-close" aria-label="Close Ollama list">✕</button>
+      </div>
+    </header>
+    <p id="ollama-status" class="ollama-status" role="status" aria-live="polite">Starting Ollama…</p>
+    <div id="ollama-model-list" class="ollama-model-list" aria-label="Available Ollama models"></div>
+    <div id="ollama-selected" class="ollama-selected">No model selected</div>
+    <button type="button" id="ollama-voice-open" class="tp-btn launch" disabled>Start Speech-to-Speech</button>
+    <div class="ollama-footer">
+      <button type="button" id="ollama-exit" class="ollama-text-action">exit</button>
+      <button type="button" id="ollama-close" class="ollama-text-action">close</button>
+    </div>
+    <p class="ollama-note">Exit runs the WSL shutdown path from <code>LINUXcmdGUIshutdown.bat</code>. Close only hides this list; your selected model remains available for voice chat.</p>
+  </section>
+</div>
+
+<!-- Floating voice chat stays non-modal so movement through the command center continues. -->
+<aside id="ollama-voice-dock" class="ollama-voice-dock" aria-label="Ollama Speech-to-Speech" hidden>
+  <header class="ollama-voice-head">
+    <div><strong>Speech-to-Speech</strong><small id="ollama-voice-model">No model selected</small></div>
+    <button type="button" id="ollama-voice-hide" aria-label="Hide voice chat and stop microphone" title="Hide and stop microphone">✕</button>
+  </header>
+  <div id="ollama-voice-log" class="ollama-voice-log" aria-live="polite"></div>
+  <div id="ollama-voice-status" class="ollama-voice-status">Choose a model to begin.</div>
+  <form id="ollama-chat-form" class="ollama-chat-form">
+    <input id="ollama-chat-input" type="text" maxlength="12000" autocomplete="off" placeholder="Say something or type…" aria-label="Message Ollama">
+    <button type="submit" class="tp-btn">Send</button>
+  </form>
+  <button type="button" id="ollama-listen" class="tp-btn ollama-listen">Start microphone</button>
+  <small class="ollama-speech-note">Voice input/output use your browser's speech features; recognition may use its configured online speech service. Chat messages go to your local Ollama.</small>
+</aside>
 
 <!-- ══════════ DATASET UPLOAD TRIGGER ══════════ -->
 <button id="dataset-upload-btn" onclick="openDatasetPanel()">

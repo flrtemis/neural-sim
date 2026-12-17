@@ -1,0 +1,3 @@
+# Windows command scripts must be checked out with native line endings for cmd.exe.
+*.bat text eol=crlf
+*.cmd text eol=crlf

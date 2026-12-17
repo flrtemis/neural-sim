@@ -508,6 +508,7 @@ def test_dashboard_3d_static_integrity():
     gal_js = (ROOT / "static" / "js" / "file_galaxy.js").read_text(encoding="utf-8")
     gal_core = (ROOT / "static" / "js" / "file_galaxy_core.js").read_text(encoding="utf-8")
     eng_js = (ROOT / "static" / "js" / "engine.js").read_text(encoding="utf-8")
+    ollama_js = (ROOT / "static" / "js" / "ollama_ui.js").read_text(encoding="utf-8")
     assert "cdn.jsdelivr.net" not in html
     assert 'preload="auto"' not in html
     assert '/static/css/dashboard_3d.css' in html
@@ -516,7 +517,7 @@ def test_dashboard_3d_static_integrity():
     assert (ROOT / "static" / "icons" / "neuralsim.ico").read_bytes()[:4] == b"\x00\x00\x01\x00"
     assert "http://" not in css.replace("http://www.w3.org/2000/svg", "")
     assert "https://" not in css
-    for mod in (script, gal_js, gal_core, eng_js):
+    for mod in (script, gal_js, gal_core, eng_js, ollama_js):
         assert "http://" not in mod and "https://" not in mod
 
     # No duplicate id="..." attributes on a single opening tag or across the document
@@ -544,6 +545,7 @@ def test_dashboard_3d_static_integrity():
     html_ids = set(re.findall(r'\bid="([^"]+)"', html))
     queried = set(re.findall(r"getElementById\(\s*['\"]([^'\"]+)['\"]\s*\)", script))
     queried |= set(re.findall(r"\$\(\s*['\"]([^'\"]+)['\"]\s*\)", gal_js))
+    queried |= set(re.findall(r"\$\(\s*['\"]([^'\"]+)['\"]\s*\)", ollama_js))
     missing_ids = sorted(queried - html_ids)
     assert not missing_ids, f"Missing DOM IDs referenced by /3d JS: {missing_ids}"
 

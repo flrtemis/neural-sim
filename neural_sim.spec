@@ -17,9 +17,12 @@ datas = [
     (str(ROOT / "config.yaml"), "."),
     (str(ROOT / "index.html"), "."),
     (str(ROOT / "audio_dream_lab.html"), "."),
+    (str(ROOT / "scripts" / "LINUXcmdGUIshutdown.bat"), "."),
+    (str(ROOT / "scripts" / "wslshutdown.bat"), "."),
     (str(ROOT / "session_validation.js"), "."),
     (str(ROOT / "dashboard_3d.html"), "."),
     (str(ROOT / "static"), "static"),
+    (str(ROOT / "worlds"), "worlds"),
 ]
 
 for pkg in ("fastapi", "uvicorn", "starlette", "pydantic", "pydantic-core", "websockets", "numpy", "pyyaml"):
