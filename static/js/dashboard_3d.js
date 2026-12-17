@@ -70,6 +70,7 @@ let gamepadActive = false;
 let inputHintMode = 'keyboard'; // 'keyboard' | 'gamepad'
 let _gpAimZoom = 0;
 let _gpBlockedMsg = '';
+let _gpDiagLastMs = 0;
 const _gpEuler = new THREE.Euler(0, 0, 0, 'YXZ');
 const verticalState = createVerticalState();
 const GP_MAX_PITCH = Math.PI * 0.455; // ~82 deg up/down
@@ -1244,7 +1245,7 @@ function initControls() {
   const hud = document.getElementById('hud');
 
   lockScreen.addEventListener('click', (e) => {
-    if (e.target && e.target.closest && e.target.closest('.ls-actions')) return;
+    if (e.target && e.target.closest && e.target.closest('.ls-actions, .ls-gp-hint')) return;
     if (typeof currentMode !== 'undefined' && currentMode !== 'fps') return;
     if (isAnyModalOpen()) return;
     controls.lock();
@@ -1958,6 +1959,10 @@ async function init() {
     onAfterElevator: _maybeShowLockScreen,
     getTransitionPref: () => _gm_currentSettings().transitionStyle || 'auto',
     getBaseFov: () => _gm_currentSettings().fov || 72,
+    getMasterVolume: () => {
+      const s = _gm_currentSettings();
+      return s.mute ? 0 : Math.max(0, Math.min(1, Number(s.master)));
+    },
   });
 
   // Expose public streaming handle for debugging, Sage automation, and tests
@@ -2095,7 +2100,17 @@ function animate() {
   const delta = Math.min(clock.getDelta(), 0.05); // Cap delta to prevent tunneling
   const time = performance.now() * 0.001;
 
-  if (gamepadCtrl) gamepadCtrl.update(delta);
+  if (gamepadCtrl) {
+    gamepadCtrl.update(delta);
+    const gmEl = document.getElementById('game-menu');
+    if (gmEl && gmEl.classList.contains('open')) {
+      const nowMs = performance.now();
+      if (nowMs - _gpDiagLastMs >= 100) {
+        _gpDiagLastMs = nowMs;
+        _renderGamepadDiag();
+      }
+    }
+  }
   if (sageBrowser) sageBrowser.update(delta);
 
   if (currentMode === 'fps') {
@@ -2239,6 +2254,9 @@ function _gm_applyToRuntime(s) {
   document.querySelectorAll('audio').forEach(a => {
     a.volume = s.mute ? 0 : Math.min(1, Number(s.master));
   });
+  if (typeof worldManager !== 'undefined' && worldManager && typeof worldManager.syncAudioVolume === 'function') {
+    worldManager.syncAudioVolume();
+  }
   _gm_buildKeymap(s.keys);
 }
 
@@ -2474,6 +2492,39 @@ document.addEventListener('keydown', (e) => {
     gpVib.textContent = now ? 'Off' : 'On';
     localStorage.setItem(GM_KEY, JSON.stringify(_gm_readUI()));
     if (!now && gamepadCtrl) gamepadCtrl.rumble(55, 0.25, 0.15);
+  });
+  const gpRescan = $('gm-gp-rescan');
+  if (gpRescan) gpRescan.addEventListener('click', () => {
+    if (!gamepadCtrl) return;
+    _gpBlockedMsg = '';
+    const d = gamepadCtrl.rescan();
+    _refreshGamepadUI();
+    _renderGamepadDiag();
+    if (d.active) showToast(`Detected ${d.active.label} (slot ${d.active.index})`, 'success');
+    else if (d.blocked) showToast(_gpBlockedMsg || `Gamepad blocked (${d.errorName})`, 'info');
+    else showToast(`No controller reported by browser (${d.slotCount} slots checked)`, 'info');
+  });
+  const gpRumble = $('gm-gp-rumble');
+  if (gpRumble) gpRumble.addEventListener('click', () => {
+    if (gamepadCtrl && gamepadCtrl.isConnected()) {
+      gamepadCtrl.rumble(140, 0.45, 0.35);
+      showToast('Rumble pulse sent', 'info');
+    } else {
+      showToast('Connect a controller first and press any button', 'info');
+    }
+  });
+  const gpNewTab = $('gm-gp-newtab');
+  if (gpNewTab) gpNewTab.addEventListener('click', () => {
+    window.open(window.location.href, '_blank', 'noopener');
+  });
+  const gpBadge = $('gamepad-badge');
+  if (gpBadge) gpBadge.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (gpBadge.classList.contains('blocked')) {
+      window.open(window.location.href, '_blank', 'noopener');
+    } else {
+      toggleMenu();
+    }
   });
 
   loadSettings();
@@ -4727,31 +4778,88 @@ function _setInputHintMode(mode) {
   document.body.classList.toggle('input-gamepad', mode === 'gamepad');
 }
 
+function _renderGamepadDiag() {
+  const el = document.getElementById('gm-gp-diag');
+  if (!el) return;
+  if (!gamepadCtrl || typeof gamepadCtrl.getDiagnostics !== 'function') {
+    el.textContent = 'Driver not initialized.';
+    return;
+  }
+  const d = gamepadCtrl.getDiagnostics();
+  const lines = [
+    `API: ${d.apiAvailable ? (d.blocked ? `BLOCKED (${d.errorName})` : 'ok') : 'unavailable'} · Secure: ${d.secureContext ? 'yes' : 'no'} · Iframe: ${d.inIframe ? 'yes' : 'no'} · Focus: ${d.focused ? 'yes' : 'no'}`,
+    `Slots: ${d.connectedCount}/${d.slotCount} connected · Mode: ${currentMode} · Lock: ${controls?.isLocked ? 'yes' : 'no'} · GpFPS: ${gamepadActive ? 'yes' : 'no'}`,
+  ];
+  if (d.blocked && d.errorMsg) {
+    lines.push(`Error: ${d.errorMsg.slice(0, 140)}`);
+  }
+  if (d.active) {
+    lines.push(`Active #${d.active.index}: ${d.active.id} [map=${d.active.mapping || 'none'}]`);
+    lines.push(`Axes: [${d.rawAxes.join(', ')}] · Btns: ${d.pressedButtons.length ? d.pressedButtons.join(',') : 'none'}`);
+  } else if (d.slots.length > 0) {
+    lines.push(`Raw: ${d.slots.map((s) => `#${s.index} ${s.id} (${s.mapping})`).join(' | ')}`);
+  }
+  el.textContent = lines.join('\n');
+}
+
 function _refreshGamepadUI() {
   const info = gamepadCtrl ? gamepadCtrl.getInfo() : null;
+  const diag = (gamepadCtrl && typeof gamepadCtrl.getDiagnostics === 'function') ? gamepadCtrl.getDiagnostics() : null;
+  const isBlocked = Boolean(_gpBlockedMsg || diag?.blocked);
+  const insecure = Boolean(diag && !diag.secureContext);
   const pill = document.getElementById('gamepad-badge');
   if (pill) {
-    pill.textContent = info ? info.badge : 'XBOX';
-    pill.title = info ? `${info.label} connected` : 'No controller connected';
     pill.classList.toggle('connected', Boolean(info));
+    pill.classList.toggle('blocked', !info && (isBlocked || insecure));
+    if (info) {
+      pill.textContent = info.badge;
+      pill.title = `${info.label} connected (click for settings)`;
+    } else if (isBlocked) {
+      pill.textContent = diag?.inIframe ? 'XBOX · NEW TAB' : 'XBOX · BLOCKED';
+      pill.title = _gpBlockedMsg || 'Gamepad API blocked — click to open in a dedicated browser tab';
+    } else if (insecure) {
+      pill.textContent = 'XBOX · HTTPS';
+      pill.title = 'Gamepad API requires HTTPS or localhost (127.0.0.1)';
+    } else {
+      pill.textContent = 'XBOX';
+      pill.title = 'No controller connected';
+    }
   }
   const st = document.getElementById('gm-gp-status');
   if (st) {
+    st.classList.remove('connected', 'warn');
     if (info) {
-      st.textContent = `Connected · ${info.label}`;
+      st.textContent = `Connected · ${info.label} (slot ${info.index}${info.mapping ? `, ${info.mapping}` : ', non-standard'})`;
       st.classList.add('connected');
-    } else if (_gpBlockedMsg) {
-      st.textContent = _gpBlockedMsg;
-      st.classList.remove('connected');
+    } else if (isBlocked) {
+      st.textContent = _gpBlockedMsg || `Gamepad API blocked (${diag?.errorName || 'SecurityError'}). Open ARTEMIS in a new browser tab.`;
+      st.classList.add('warn');
+    } else if (insecure) {
+      st.textContent = 'Browser requires HTTPS or localhost (127.0.0.1), not plain LAN HTTP, to expose gamepads.';
+      st.classList.add('warn');
+    } else if (diag?.inIframe) {
+      st.textContent = 'No controller detected yet. Press any button — if it stays silent inside this embedded preview, click "Open New Tab" below.';
     } else {
-      st.textContent = 'No controller detected — connect via USB/Bluetooth & press any button';
-      st.classList.remove('connected');
+      st.textContent = 'No controller detected — connect via USB/Bluetooth, click the page, & press any button';
     }
   }
   const lsHint = document.getElementById('ls-gp-hint');
   if (lsHint) {
-    lsHint.classList.toggle('visible', Boolean(info));
+    lsHint.classList.remove('visible', 'warn');
+    if (info) {
+      lsHint.innerHTML = `${escapeHtml(info.label)} ready &mdash; press <strong>A</strong> or move stick to enter &middot; D-Pad for buttons below`;
+      lsHint.classList.add('visible');
+    } else if (isBlocked) {
+      lsHint.innerHTML = diag?.inIframe
+        ? `Xbox controller blocked by embedded preview &mdash; <a href="${escapeHtml(window.location.href)}" target="_blank" rel="noopener">open in a new tab</a> to use it`
+        : `Xbox controller blocked (${escapeHtml(diag?.errorName || 'SecurityError')}) &mdash; check Settings (M) &rarr; Controller`;
+      lsHint.classList.add('visible', 'warn');
+    } else if (insecure) {
+      lsHint.textContent = 'Xbox controller requires HTTPS or localhost (127.0.0.1), not plain LAN HTTP';
+      lsHint.classList.add('visible', 'warn');
+    }
   }
+  _renderGamepadDiag();
 }
 
 function _closeAllOverlays() {

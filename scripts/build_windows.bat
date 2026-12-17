@@ -1,7 +1,7 @@
 @echo off
 setlocal enabledelayedexpansion
 
-REM Build a standalone single-file Windows executable (dist\NeuralSim.exe)
+REM Build a standalone single-file Windows executable (dist\Artemis.exe)
 REM Requires: Python 3.11+ on PATH (free, open-source tools only).
 
 cd /d "%~dp0\.."
@@ -24,16 +24,16 @@ if errorlevel 1 exit /b 1
 ".venv-build\Scripts\python.exe" -m pip install -r requirements.txt "pyinstaller>=6.10,<7"
 if errorlevel 1 exit /b 1
 
-echo [3/4] Building dist\NeuralSim.exe ...
+echo [3/4] Building dist\Artemis.exe ...
 ".venv-build\Scripts\pyinstaller.exe" --clean --noconfirm neural_sim.spec
 if errorlevel 1 exit /b 1
 
 echo [4/4] Writing SHA-256 checksum ...
-".venv-build\Scripts\python.exe" -c "import hashlib, pathlib; p = pathlib.Path('dist/NeuralSim.exe'); h = hashlib.sha256(p.read_bytes()).hexdigest(); pathlib.Path('dist/NeuralSim.exe.sha256').write_text(f'{h}  NeuralSim.exe\n', encoding='utf-8'); print(f'{h}  NeuralSim.exe ({p.stat().st_size:,} bytes)')"
+".venv-build\Scripts\python.exe" -c "import hashlib, pathlib; p = pathlib.Path('dist/Artemis.exe'); h = hashlib.sha256(p.read_bytes()).hexdigest(); pathlib.Path('dist/Artemis.exe.sha256').write_text(f'{h}  Artemis.exe\n', encoding='utf-8'); print(f'{h}  Artemis.exe ({p.stat().st_size:,} bytes)')"
 if errorlevel 1 exit /b 1
 
 echo.
-echo Build complete: %CD%\dist\NeuralSim.exe
-echo Double-click NeuralSim.exe to launch, or run:
-echo   dist\NeuralSim.exe --no-browser --host 0.0.0.0 --port 7860
+echo Build complete: %CD%\dist\Artemis.exe
+echo Double-click Artemis.exe to launch, or run:
+echo   dist\Artemis.exe --no-browser --host 0.0.0.0 --port 7860
 endlocal

@@ -1249,7 +1249,11 @@ body.sage-browser-open #mood-bar,body.galaxy-open #mood-bar{opacity:0!important;
   color:#b6e0b6;font-family:'Cascadia Code','Consolas',monospace;
   font-size:.58rem;letter-spacing:.14em;font-weight:600;
 }
-#gamepad-badge.connected{display:inline-flex}
+#gamepad-badge.connected{display:inline-flex;pointer-events:auto;cursor:pointer}
+#gamepad-badge.blocked{
+  display:inline-flex;pointer-events:auto;cursor:pointer;
+  background:rgba(212,158,72,.22);border-color:rgba(212,158,72,.6);color:#f5d493;
+}
 
 .ls-gp-hint{
   display:none;font-size:.74rem!important;color:#d8caa8!important;
@@ -1257,6 +1261,11 @@ body.sage-browser-open #mood-bar,body.galaxy-open #mood-bar{opacity:0!important;
   background:rgba(106,154,106,.16);border:1px solid rgba(168,212,168,.35);
 }
 .ls-gp-hint.visible{display:inline-block}
+.ls-gp-hint.warn{
+  background:rgba(212,158,72,.18);border-color:rgba(212,158,72,.55);color:#f5d493!important;
+  pointer-events:auto;
+}
+.ls-gp-hint a{color:#fff0cc;text-decoration:underline;font-weight:600}
 .ls-gp-hint strong{color:#fff4e0;font-weight:600}
 
 #controls-hint-gp{
@@ -1280,6 +1289,17 @@ body.input-gamepad #controls-hint-gp.hint-gp{display:flex}
 }
 .gm-gp-status.connected{
   color:#b6e0b6;background:rgba(106,154,106,.14);border-color:rgba(106,154,106,.38);
+}
+.gm-gp-status.warn{
+  color:#f5d493;background:rgba(212,158,72,.14);border-color:rgba(212,158,72,.45);
+}
+.gm-gp-actions{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:6px}
+.gm-gp-actions .tp-btn{font-size:.62rem;padding:3px 8px}
+.gm-gp-diag{
+  margin:0 0 8px;padding:6px 8px;border-radius:3px;
+  background:rgba(0,0,0,.35);border:1px solid rgba(212,197,169,.1);
+  color:#b8ad98;font-family:'Cascadia Code','Consolas',monospace;
+  font-size:.58rem;line-height:1.45;white-space:pre-wrap;word-break:break-word;
 }
 .gm-gp-map{
   display:grid;grid-template-columns:repeat(auto-fill,minmax(135px,1fr));gap:4px 10px;

@@ -4,7 +4,7 @@ Real headless browser end-to-end smoke test for Neural-Sim v2.
 
 Runs Microsoft Edge (preinstalled on Windows / GitHub Actions windows-latest)
 or Chromium via Playwright against a live Neural-Sim server (or an isolated
-copy of NeuralSim.exe), verifying:
+copy of Artemis.exe), verifying:
   - /               : Observatory boots, WebSocket connects, tabs switch, runtime badge renders
   - /audio-dream-lab: Audio Dream Lab boots with zero errors
   - /3d             : 3D Command Center + File Galaxy v3 loads, opens File Galaxy,
@@ -55,10 +55,13 @@ def _wait_health(base: str, proc: subprocess.Popen, timeout: float = 90.0) -> di
     raise RuntimeError("Server did not become healthy in time")
 
 
-def _is_ignorable_console_error(text: str) -> bool:
+def _is_ignorable_console_error(text: str, url: str = "") -> bool:
     low = (text or "").lower()
-    # Optional unbundled background audio or favicon requests return 404 cleanly.
+    ulow = (url or "").lower()
+    # Optional unbundled/external background audio or favicon requests may fail offline.
     if "the workshop" in low or "/assets/" in low or "favicon.ico" in low:
+        return True
+    if "user.uploads.dev" in low or "user.uploads.dev" in ulow:
         return True
     # Chromium prints a generic "Failed to load resource: 404" for optional /assets/.
     if "failed to load resource" in low and "404" in low:
@@ -95,17 +98,19 @@ def _run_suite(base: str, scan_dir: Path, *, webgpu_probe: bool = False) -> None
 
     def _attach(page):
         page.on("pageerror", lambda exc: page_errors.append(str(exc)))
-        page.on(
-            "console",
-            lambda msg: console_errors.append(msg.text)
-            if msg.type == "error" and not _is_ignorable_console_error(msg.text)
-            else None,
-        )
+        def _on_console(msg):
+            if msg.type != "error":
+                return
+            loc = msg.location if isinstance(msg.location, dict) else {}
+            if not _is_ignorable_console_error(msg.text, loc.get("url", "")):
+                console_errors.append(msg.text)
+
+        page.on("console", _on_console)
 
         def _on_resp(resp):
             url = resp.url
             if resp.status >= 400:
-                if "/assets/" in url or url.endswith("/favicon.ico"):
+                if "/assets/" in url or url.endswith("/favicon.ico") or "user.uploads.dev" in url:
                     return
                 bad_responses.append(f"{resp.status} {url}")
 
@@ -119,12 +124,12 @@ def _run_suite(base: str, scan_dir: Path, *, webgpu_probe: bool = False) -> None
         try:
             ctx = browser.new_context(viewport={"width": 1280, "height": 720})
             page = ctx.new_page()
-            page.set_default_timeout(20_000)
+            page.set_default_timeout(30_000)
             _attach(page)
 
             if not webgpu_probe:
                 # 1. Classic 2D Observatory /observatory
-                page.goto(f"{base}/observatory", wait_until="domcontentloaded")
+                page.goto(f"{base}/observatory", wait_until="domcontentloaded", timeout=45_000)
                 page.wait_for_function(
                     "() => document.getElementById('ws-text')?.textContent?.includes('Live')",
                     timeout=15_000,
@@ -149,7 +154,7 @@ def _run_suite(base: str, scan_dir: Path, *, webgpu_probe: bool = False) -> None
                 print("  /audio-dream-lab verified")
 
             # 3. 3D Command Center (also default /) + Single-Cell Streaming + File Galaxy v3
-            page.goto(f"{base}/?brainPoints=1024", wait_until="domcontentloaded")
+            page.goto(f"{base}/?brainPoints=1024", wait_until="domcontentloaded", timeout=45_000)
             page.wait_for_function("() => typeof window.enterGalaxyMode === 'function' && Boolean(window.artemisWorlds?.getActiveCellId())", timeout=25_000)
             # Wait briefly for engine.init() to settle
             page.wait_for_timeout(1000)
@@ -276,7 +281,7 @@ def _run_suite(base: str, scan_dir: Path, *, webgpu_probe: bool = False) -> None
                         timeout=15_000,
                     )
                     # Navigate to deterministic local page
-                    nav = json.loads(_sb_call("POST", "/api/browser/navigate", {"url": f"{base}/audio-dream-lab"}, timeout=30.0).decode("utf-8"))
+                    nav = json.loads(_sb_call("POST", "/api/browser/navigate", {"url": f"{base}/audio-dream-lab"}, timeout=55.0).decode("utf-8"))
                     assert "/audio-dream-lab" in nav["url"], f"Unexpected nav url: {nav}"
                     page.wait_for_timeout(600)
 
@@ -338,7 +343,7 @@ def _run_suite(base: str, scan_dir: Path, *, webgpu_probe: bool = False) -> None
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Headless browser E2E smoke test for Neural-Sim v2")
-    parser.add_argument("--exe", type=str, default="", help="Path to NeuralSim.exe (or shim) to launch isolated")
+    parser.add_argument("--exe", type=str, default="", help="Path to Artemis.exe (or shim) to launch isolated")
     parser.add_argument("--url", type=str, default="", help="Existing server base URL (e.g. http://127.0.0.1:7860)")
     parser.add_argument("--require-browser", action="store_true", help="Fail if Playwright/browser is unavailable")
     args = parser.parse_args()

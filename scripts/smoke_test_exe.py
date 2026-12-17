@@ -1,5 +1,5 @@
 """
-Standalone smoke test for the built NeuralSim executable.
+Standalone smoke test for the built Artemis.exe executable.
 
 Copies the executable into a completely empty temporary directory (with zero
 repository files beside it), launches it, verifies HTTP routes, JS/CSS MIME
@@ -75,7 +75,7 @@ def _dump_logs(log_path: Path) -> None:
 
 def main() -> int:
     if len(sys.argv) != 2:
-        print(f"Usage: {sys.argv[0]} <path-to-NeuralSim-executable>", file=sys.stderr)
+        print(f"Usage: {sys.argv[0]} <path-to-Artemis-executable>", file=sys.stderr)
         return 2
 
     src_exe = Path(sys.argv[1]).resolve()
@@ -102,7 +102,7 @@ def main() -> int:
             timeout=60,
         )
         assert ver.returncode == 0, f"--version failed: {ver.stdout}\n{ver.stderr}"
-        assert "Neural-Sim" in ver.stdout, f"Unexpected --version: {ver.stdout!r}"
+        assert "ARTEMIS" in ver.stdout, f"Unexpected --version: {ver.stdout!r}"
         print(f"  --version: {ver.stdout.strip()}")
 
         # 2. External config.yaml override check (preset: nano) in isolated dir
@@ -177,6 +177,13 @@ def main() -> int:
             "/static/js/engine.js",
             "/static/js/file_galaxy.js",
             "/static/js/file_galaxy_core.js",
+            "/static/js/gamepad_core.js",
+            "/static/js/gamepad_controls.js",
+            "/static/js/sage_browser_monitor.js",
+            "/static/js/world_manifests.js",
+            "/static/js/world_textures.js",
+            "/static/js/world_builders.js",
+            "/static/js/world_manager.js",
             "/static/vendor/three.module.min.js",
             "/static/vendor/OrbitControls.js",
             "/static/vendor/addons/controls/PointerLockControls.js",

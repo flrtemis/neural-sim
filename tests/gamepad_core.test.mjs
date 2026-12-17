@@ -162,3 +162,103 @@ test('pickSpatialNeighbor selects aligned 2D grid neighbor with wrap fallback', 
   assert.equal(pickSpatialNeighbor(grid, 3, 'right'), 0);
   assert.equal(pickSpatialNeighbor(grid, 0, 'left'), 3);
 });
+
+test('gamepad_controls prefers Xbox, switches to active slot, enters on stick, and reports iframe block', async () => {
+  const fs = await import('node:fs');
+  const coreUrl = 'data:text/javascript;base64,' + Buffer.from(fs.readFileSync(new URL('../static/js/gamepad_core.js', import.meta.url), 'utf8')).toString('base64');
+  const ctrlSrc = fs.readFileSync(new URL('../static/js/gamepad_controls.js', import.meta.url), 'utf8').replace('/static/js/gamepad_core.js', coreUrl);
+  const ctrlUrl = 'data:text/javascript;base64,' + Buffer.from(ctrlSrc).toString('base64');
+
+  const prevWin = globalThis.window;
+  const prevDoc = globalThis.document;
+  const prevNavDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+
+  const makeEl = (id) => ({
+    id, tagName: 'DIV', style: {},
+    classList: {
+      _s: new Set(),
+      add(c) { this._s.add(c); },
+      remove(c) { this._s.delete(c); },
+      contains(c) { return this._s.has(c); },
+    },
+    querySelectorAll: () => [],
+    querySelector: () => null,
+    contains: () => false,
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 80, height: 32 }),
+  });
+
+  const lockEl = makeEl('lock-screen');
+  const topObj = {};
+  const winObj = {
+    top: topObj,
+    isSecureContext: true,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    getComputedStyle: () => ({ display: 'flex', visibility: 'visible', opacity: '1' }),
+  };
+  winObj.self = winObj;
+
+  let getPadsImpl = () => [null, null, null, null];
+  globalThis.window = winObj;
+  globalThis.document = {
+    getElementById: (id) => (id === 'lock-screen' ? lockEl : null),
+    querySelector: () => null,
+    hasFocus: () => true,
+  };
+  Object.defineProperty(globalThis, 'navigator', {
+    value: { getGamepads: () => getPadsImpl() },
+    configurable: true,
+  });
+
+  try {
+    const { createGamepadControls } = await import(ctrlUrl);
+    const blockedMsgs = [];
+    let entered = 0;
+    let gpActive = false;
+
+    const mkPad = (idx, id, ax = [0, 0, 0, 0], btns = []) => ({
+      index: idx, id, connected: true, mapping: 'standard', axes: ax,
+      buttons: Array.from({ length: 17 }, (_, i) => ({ pressed: btns.includes(i), value: btns.includes(i) ? 1 : 0 })),
+    });
+
+    // 1. Blocked by iframe Permissions-Policy
+    getPadsImpl = () => { const e = new Error('disallowed by permissions policy'); e.name = 'SecurityError'; throw e; };
+    const ctrl = createGamepadControls({
+      getSettings: () => ({}),
+      getMode: () => 'fps',
+      isLocked: () => false,
+      isGamepadActive: () => gpActive,
+      onEnterGamepadFps: () => { gpActive = true; entered++; lockEl.classList.add('hidden'); },
+      onBlocked: (m) => blockedMsgs.push(m),
+    });
+    const dBlocked = ctrl.getDiagnostics();
+    assert.equal(dBlocked.blocked, true);
+    assert.equal(dBlocked.inIframe, true);
+    assert.equal(dBlocked.errorName, 'SecurityError');
+    assert.equal(blockedMsgs.length, 1);
+
+    // 2. Idle generic slot 0 + active Xbox slot 1 -> auto-switches to slot 1
+    let pads = [
+      mkPad(0, 'Generic Virtual Pad'),
+      mkPad(1, 'Generic Pad B'),
+    ];
+    getPadsImpl = () => pads;
+    ctrl.rescan();
+    assert.equal(ctrl.getInfo().index, 0);
+
+    pads = [
+      mkPad(0, 'Generic Virtual Pad'),
+      mkPad(1, 'Xbox Wireless Controller (STANDARD GAMEPAD Vendor: 045e Product: 02ea)', [0, 0.9, 0, 0], []),
+    ];
+    ctrl.update(0.016);
+    assert.equal(ctrl.getInfo().index, 1);
+    assert.equal(ctrl.getInfo().family, 'xbox');
+    // 3. Pushing left stick on lock-screen enters FPS directly (doesn't get trapped on D-pad button focus)
+    assert.equal(entered, 1);
+    ctrl.dispose();
+  } finally {
+    globalThis.window = prevWin;
+    globalThis.document = prevDoc;
+    if (prevNavDesc) Object.defineProperty(globalThis, 'navigator', prevNavDesc);
+  }
+});

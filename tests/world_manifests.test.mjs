@@ -44,6 +44,14 @@ test('cell catalog integrity and uniqueness', () => {
   const brainHosts = CELL_ORDER.filter((id) => CELL_CATALOG[id].hasBrains);
   assert.deepEqual(sageHosts, ['central-atrium']);
   assert.deepEqual(brainHosts, ['neural-observatory']);
+
+  // Observatory Deck defines its looping background track; mergeCellManifest preserves it
+  // and ignores untrusted bgm overrides from drop-in cell.json files.
+  const deck = CELL_CATALOG['observatory-deck'];
+  assert.equal(deck.bgm?.url, 'https://user.uploads.dev/file/5ca2c3e11243c1dec20b274ce6d8d2ec.mp3');
+  assert.equal(deck.bgm?.loop, true);
+  const merged = mergeCellManifest(deck, { bgm: { url: 'https://evil.example/x.mp3' } });
+  assert.equal(merged.bgm?.url, deck.bgm.url);
 });
 
 test('elevator spine references valid cells and moods', () => {

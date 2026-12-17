@@ -3,7 +3,7 @@ persistence.py — Atomic local disk persistence for Neural-Sim v2.
 
 Stores saved experiment curves (experiments.json) and the latest trained
 micro-Transformer checkpoint (last_checkpoint.npz + last_checkpoint.json)
-in a user-writable directory so closing NeuralSim.exe does not lose work.
+in a user-writable directory so closing Artemis.exe does not lose work.
 """
 
 from __future__ import annotations

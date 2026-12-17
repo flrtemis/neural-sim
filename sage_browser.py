@@ -17,7 +17,7 @@ Can be used in three ways:
      loopback companion (e.g. a native WebView2 ``SageBrowser.exe``).
 
 Depends only on the Python standard library + ``websockets`` (plus FastAPI/Pydantic/
-uvicorn already required by Neural-Sim). Does NOT import ``httpx`` so ``NeuralSim.exe``
+uvicorn already required by Neural-Sim). Does NOT import ``httpx`` so ``Artemis.exe``
 stays lean.
 """
 
@@ -1326,7 +1326,13 @@ class SageBrowserManager:
         self._loading = True
         self._last_error = None
         self._broadcast_state()
-        res = await self._page_cdp("Page.navigate", {"url": actual}, timeout=25.0)
+        try:
+            res = await self._page_cdp("Page.navigate", {"url": actual}, timeout=45.0)
+        except asyncio.TimeoutError as exc:
+            tail = " | ".join(self._stderr_tail[-6:])
+            self._loading = False
+            self._last_error = f"Navigation timed out for {normalized}"
+            raise asyncio.TimeoutError(f"Page.navigate timed out for {normalized}; stderr={tail}") from exc
         if res.get("errorText") and res["errorText"] != "net::ERR_ABORTED":
             self._last_error = str(res["errorText"])
             self._loading = False
@@ -1607,7 +1613,7 @@ def create_browser_router(
         if not is_enabled() or not is_request_allowed(request):
             return JSONResponse(manager.status(
                 enabled=False,
-                reason="Sage's browser activates automatically on local loopback sessions (127.0.0.1). Run NeuralSim.exe or python sage_browser.py locally.",
+                reason="Sage's browser activates automatically on local loopback sessions (127.0.0.1). Run Artemis.exe or python sage_browser.py locally.",
             ))
         if upstream is not None:
             try:
@@ -1660,6 +1666,8 @@ def create_browser_router(
             return JSONResponse(await manager.navigate(body.url))
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
+        except asyncio.TimeoutError as exc:
+            raise HTTPException(status_code=504, detail=str(exc) or "Sage's browser navigation timed out.")
         except RuntimeError as exc:
             raise HTTPException(status_code=503, detail=str(exc))
 
@@ -1670,6 +1678,8 @@ def create_browser_router(
             return await _proxy(request, "/api/browser/home", "POST", b"{}")
         try:
             return JSONResponse(await manager.navigate(HOME_URL))
+        except asyncio.TimeoutError as exc:
+            raise HTTPException(status_code=504, detail=str(exc) or "Sage's browser home navigation timed out.")
         except RuntimeError as exc:
             raise HTTPException(status_code=503, detail=str(exc))
 

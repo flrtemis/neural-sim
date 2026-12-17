@@ -31,7 +31,7 @@ import webbrowser
 from pathlib import Path
 from typing import Optional, Tuple
 
-VERSION = "2.0.0"
+VERSION = "3.0.0"
 IS_FROZEN = bool(getattr(sys, "frozen", False))
 ROOT_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).parent)).resolve()
 EXE_DIR = Path(sys.executable).resolve().parent if IS_FROZEN else ROOT_DIR
@@ -190,8 +190,8 @@ def normalize_model_paths(config: dict) -> None:
 def main() -> None:
     _configure_stdio()
 
-    parser = argparse.ArgumentParser(description="Neural-Sim v2 — Coupled Bio-Digital Mind Observatory")
-    parser.add_argument("--version", action="version", version=f"Neural-Sim {VERSION}")
+    parser = argparse.ArgumentParser(description="ARTEMIS v3 — 3D Command Center & Neural-Sim Observatory")
+    parser.add_argument("--version", action="version", version=f"ARTEMIS {VERSION} (Neural-Sim)")
     parser.add_argument("--backend", choices=["auto", "numpy", "torch"], default=None)
     parser.add_argument("--preset", choices=["nano", "micro", "mini"], default=None)
     parser.add_argument("--model", type=str, default=None, help="HuggingFace model directory or ID (torch backend)")
@@ -317,7 +317,7 @@ def _run(args: argparse.Namespace, open_browser: bool) -> None:
         )
 
     print("=" * 64)
-    print(f"  NEURAL-SIM v{VERSION} — Coupled Bio-Digital Mind Observatory")
+    print(f"  ARTEMIS v{VERSION} — 3D Command Center & Neural-Sim Observatory")
     print("=" * 64)
     print(f"  Device  : {gpu_label}")
     print(f"  Backend : {'bio-only' if args.no_model else backend}")
@@ -376,7 +376,7 @@ def _run(args: argparse.Namespace, open_browser: bool) -> None:
     set_components(trainer, bio_model, self_modify, metric_computer, config, bridge=bridge)
 
     display_host = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
-    _set_console_title(f"Neural-Sim v{VERSION} — http://{display_host}:{port} (close to stop)")
+    _set_console_title(f"ARTEMIS v{VERSION} — http://{display_host}:{port} (close to stop)")
     print(f"  URL     : http://{display_host}:{port}")
     if host != display_host:
         print(f"  Bind    : {host}:{port}")

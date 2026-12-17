@@ -60,7 +60,7 @@ const READER_OFFLINE_HOME = {
     '',
     '## Local-Only Session',
     '',
-    '  • Remote HTML fetching activates automatically when running NeuralSim.exe',
+    '  • Remote HTML fetching activates automatically when running Artemis.exe',
     '    or launch.py on 127.0.0.1 (or python sage_browser.py locally).',
     '  • Right now, switch to MEDIA to play the live Test Signal (with 3D spatial',
     '    sound) or open/drop any local video or audio file straight onto the wall.',
@@ -1678,7 +1678,7 @@ export function createSageBrowserMonitor(deps) {
       showWake = true;
       if (!lastState.enabled) {
         elWakeTitle.textContent = 'Local-Only Full Browser';
-        elWakeSub.textContent = 'Run NeuralSim.exe on 127.0.0.1 to wake Edge/Chromium. Meanwhile, CH-1 Media works right here!';
+        elWakeSub.textContent = 'Run Artemis.exe on 127.0.0.1 to wake Edge/Chromium. Meanwhile, CH-1 Media works right here!';
         elWakeBtn.style.display = '';
         elWakeBtn.disabled = false;
         elWakeBtn.textContent = 'Switch to CH-1 Media';

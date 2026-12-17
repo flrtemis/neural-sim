@@ -2554,7 +2554,7 @@ export function createFileGalaxy(deps) {
     a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 4000);
     const note = window.self !== window.top
-      ? `Exported ${payload.files.length.toLocaleString()} stars (metadata only). If your embedded preview blocks downloads, export from NeuralSim.exe.`
+      ? `Exported ${payload.files.length.toLocaleString()} stars (metadata only). If your embedded preview blocks downloads, export from Artemis.exe.`
       : `Exported file-galaxy-${slug}.json (${payload.files.length.toLocaleString()} stars, metadata only).`;
     showToast(note, 'success');
   }

@@ -17,7 +17,7 @@ concurrency:
 
 jobs:
   build-windows:
-    name: Build & verify NeuralSim.exe (windows-x64)
+    name: Build & verify Artemis.exe (windows-x64)
     runs-on: windows-latest
     timeout-minutes: 25
     steps:
@@ -49,32 +49,32 @@ jobs:
         shell: pwsh
         run: |
           pytest -v
-          node --test tests/session_validation.test.cjs tests/file_galaxy_core.test.mjs tests/engine.test.mjs
+          node --test tests/session_validation.test.cjs tests/file_galaxy_core.test.mjs tests/engine.test.mjs tests/world_manifests.test.mjs tests/gamepad_core.test.mjs
 
-      - name: Build standalone NeuralSim.exe
+      - name: Build standalone Artemis.exe
         shell: pwsh
         run: |
           pyinstaller --clean --noconfirm neural_sim.spec
-          if (-not (Test-Path "dist/NeuralSim.exe")) {
-            throw "dist/NeuralSim.exe was not produced"
+          if (-not (Test-Path "dist/Artemis.exe")) {
+            throw "dist/Artemis.exe was not produced"
           }
-          $item = Get-Item "dist/NeuralSim.exe"
+          $item = Get-Item "dist/Artemis.exe"
           $hash = (Get-FileHash -Path $item.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  NeuralSim.exe" | Set-Content -Path "dist/NeuralSim.exe.sha256" -Encoding ascii
+          "$hash  Artemis.exe" | Set-Content -Path "dist/Artemis.exe.sha256" -Encoding ascii
           Write-Host "Built $($item.Name): $($item.Length) bytes ($([math]::Round($item.Length / 1MB, 2)) MB)"
           Write-Host "SHA256: $hash"
 
-      - name: Smoke-test isolated NeuralSim.exe
+      - name: Smoke-test isolated Artemis.exe
         shell: pwsh
         run: |
-          python scripts/smoke_test_exe.py dist/NeuralSim.exe
+          python scripts/smoke_test_exe.py dist/Artemis.exe
 
       - name: Real headless Microsoft Edge E2E smoke test
         shell: pwsh
         env:
           SAGE_BROWSER_SOFTWARE_GL: "1"
         run: |
-          $out = & python scripts/smoke_test_browser.py --exe dist/NeuralSim.exe --require-browser 2>&1
+          $out = & python scripts/smoke_test_browser.py --exe dist/Artemis.exe --require-browser 2>&1
           $rc = $LASTEXITCODE
           $out | ForEach-Object { Write-Host $_ }
           if ($rc -ne 0) {
@@ -87,15 +87,15 @@ jobs:
       - name: Attest build provenance (free cryptographic GitHub attestation)
         uses: actions/attest-build-provenance@v2
         with:
-          subject-path: dist/NeuralSim.exe
+          subject-path: dist/Artemis.exe
 
-      - name: Upload NeuralSim-windows-x64 artifact
+      - name: Upload Artemis-windows-x64 artifact
         uses: actions/upload-artifact@v4
         with:
-          name: NeuralSim-windows-x64
+          name: Artemis-windows-x64
           path: |
-            dist/NeuralSim.exe
-            dist/NeuralSim.exe.sha256
+            dist/Artemis.exe
+            dist/Artemis.exe.sha256
           if-no-files-found: error
           retention-days: 90
 
@@ -104,35 +104,42 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $tag = "v2.0.0"
-          $item = Get-Item "dist/NeuralSim.exe"
+          $tag = "v3.0.0"
+          $item = Get-Item "dist/Artemis.exe"
           $mb = [math]::Round($item.Length / 1MB, 1)
           $hash = (Get-FileHash -Path $item.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-          $directUrl = "https://github.com/$env:GITHUB_REPOSITORY/releases/latest/download/NeuralSim.exe"
+          $directUrl = "https://github.com/$env:GITHUB_REPOSITORY/releases/latest/download/Artemis.exe"
 
           $notes = @"
-          ### [Download NeuralSim.exe ($mb MB — Windows 64-bit)]($directUrl)
+          ### [Download Artemis.exe ($mb MB — Windows 64-bit)]($directUrl)
 
-          Free, open-source, runs completely on your own PC — no account, no unzipping, no Python install, no API key, and works offline.
+          **ARTEMIS v3.0.0** — formerly packaged as ``NeuralSim.exe``. Free, open-source, runs completely on your own PC — no account, no unzipping, no Python install, and no API key required.
 
           #### How to run
-          1. Click the **Download NeuralSim.exe** link above.
-          2. Double-click **NeuralSim.exe** once it finishes downloading. *(If Windows shows a screen saying it protected your PC because this is a free, unsigned app, click **More info** and then **Run anyway**.)*
-          3. Wait a few seconds — Neural-Sim will open automatically in your web browser. Close the window whenever you are finished.
+          1. Click the **Download Artemis.exe** link above.
+          2. Double-click **Artemis.exe** once it finishes downloading. *(If Windows shows a screen saying it protected your PC because this is a free, unsigned app, click **More info** and then **Run anyway**.)*
+          3. Wait a few seconds — the **ARTEMIS 3D Command Center** will open automatically in your web browser. Close the window whenever you are finished.
+
+          #### What's new in v3.0.0
+          - **3D Command Center ("The Concourse") as the home screen (``/``):** Walkable single-cell VRAM-streaming tower with 7 themed realms (Central Atrium, Neural Observatory, Common Ground, Maker's Garage, Acoustic Sanctuary, Ops Vault, and Observatory Deck) and disguised transitions (door cut, Cell 00 elevator, close-focus push, fast-travel). Classic 2D Observatory moved to ``/observatory`` (and accessible anytime via the slide-over drawer).
+          - **Sage's standalone 3-channel 3D wall monitor:** ``MEDIA`` (3D ``VideoTexture`` + HRTF audio), ``READER`` (lightweight text/links), and ``WEB`` (isolated headless Edge/Chromium CDP with 0 idle RAM).
+          - **Xbox One / Standard Gamepad API support:** Walk, look, sprint, crouch/jump, navigate menus & Settings, fly **File Galaxy v3**, and control Sage's wall monitor alongside keyboard & mouse — no pointer lock required.
+          - **Drop-in 3D World Packs:** Place downloaded Sketchfab/Blender ``scene.glb`` (plus optional ``cell.json`` / ``env.hdr``) in ``worlds/<cell-id>/`` next to ``Artemis.exe`` (or set ``ARTEMIS_WORLDS_DIR``) — Draco, KTX2/Basis, Meshopt, and RGBE loaders are bundled.
+          - **Observatory Deck looping background soundtrack** (scaled by Settings → Audio → Master & Mute).
 
           <details>
           <summary>Advanced options & file details</summary>
 
-          - **File:** ``NeuralSim.exe`` ($($item.Length) bytes / $mb MB)
+          - **File:** ``Artemis.exe`` ($($item.Length) bytes / $mb MB)
           - **SHA-256:** ``$hash``
           - **Commit:** ``$env:GITHUB_SHA``
-          - **Included:** Full 7-tab Neural-Sim v2 Observatory (1,090-neuron spiking cortex + pure-NumPy scratch micro-Transformer: ``nano`` 131K / ``micro`` 517K / ``mini`` 1.25M params), offline 3D ARTEMIS Command Center + File Galaxy v3 hybrid WebGPU/WebGL2 explorer (``/3d``), Audio Dream Lab (``/audio-dream-lab``), and local audio upload.
-          - **Local persistence:** Saved experiments and auto-saved checkpoints persist under ``%USERPROFILE%\.neural-sim`` — or inside a portable ``neural_sim_data`` folder if you create one next to ``NeuralSim.exe`` (override with ``--data-dir`` or ``NEURAL_SIM_DATA_DIR``).
+          - **Included:** Full ARTEMIS Tower v3 3D Command Center (``/`` / ``/3d``), **File Galaxy v3** hybrid WebGPU/WebGL2 explorer, Sage's 3-channel wall monitor, full 7-tab Neural-Sim Observatory (``/observatory`` — 1,090-neuron spiking cortex + pure-NumPy scratch micro-Transformer: ``nano`` 131K / ``micro`` 517K / ``mini`` 1.25M params), Audio Dream Lab (``/audio-dream-lab``), and local audio upload.
+          - **Local persistence:** Saved experiments and auto-saved checkpoints persist under ``%USERPROFILE%\.neural-sim`` — or inside a portable ``neural_sim_data`` folder if you create one next to ``Artemis.exe`` (override with ``--data-dir`` or ``NEURAL_SIM_DATA_DIR``).
           - **Windows UX & security:** Embedded icon & version metadata, native Win32 COM ``IFileOpenDialog`` folder picker, automatic single-instance reuse / free-port fallback, graceful **Quit** button, and locked-down loopback/same-origin CORS & WebSocket ``Origin`` checks.
-          - **Verify build provenance (unsigned):** This release is not paid-Authenticode code-signed (for future zero-SmartScreen signing, see free OSS programs such as SignPath Foundation or a dedicated EV/Azure Trusted Signing certificate). Verify that the file came straight from GitHub Actions with ``gh attestation verify NeuralSim.exe --owner flrtemis``.
-          - **Run without auto-opening a browser / for LAN or reverse-proxy access:** ``NeuralSim.exe --no-browser --host 0.0.0.0 --port 7860`` (add ``--cors-origin https://example.com`` to allow a specific external origin).
+          - **Verify build provenance (unsigned):** This release is not paid-Authenticode code-signed (for future zero-SmartScreen signing, see free OSS programs such as SignPath Foundation or a dedicated EV/Azure Trusted Signing certificate). Verify that the file came straight from GitHub Actions with ``gh attestation verify Artemis.exe --owner flrtemis``.
+          - **Run without auto-opening a browser / for LAN or reverse-proxy access:** ``Artemis.exe --no-browser --host 0.0.0.0 --port 7860`` (add ``--cors-origin https://example.com`` to allow a specific external origin).
           - **Faster repeated startup (source builds):** Set ``NEURAL_SIM_ONEDIR=1`` when running PyInstaller to emit an unpacked folder instead of a self-extracting single file.
-          - **Custom settings:** Place a ``config.yaml`` file next to ``NeuralSim.exe``, or pass ``--config path\to\config.yaml``.
+          - **Custom settings:** Place a ``config.yaml`` file next to ``Artemis.exe``, or pass ``--config path\to\config.yaml``.
           - **Optional PyTorch GPU fine-tuning:** Not bundled inside the standalone executable; run from source with ``requirements-gpu.txt`` and ``--backend torch``.
           </details>
           "@
@@ -145,14 +152,14 @@ jobs:
           $ErrorActionPreference = $prev
 
           if ($exists) {
-            gh release upload $tag dist/NeuralSim.exe dist/NeuralSim.exe.sha256 --clobber
+            gh release upload $tag dist/Artemis.exe dist/Artemis.exe.sha256 --clobber
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            gh release edit $tag --title "Neural-Sim v2.0.0 (Windows)" --notes-file dist/release-notes.md --latest
+            gh release edit $tag --title "ARTEMIS v3.0.0 (Windows)" --notes-file dist/release-notes.md --latest
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } else {
-            gh release create $tag dist/NeuralSim.exe dist/NeuralSim.exe.sha256 `
+            gh release create $tag dist/Artemis.exe dist/Artemis.exe.sha256 `
               --target "$env:GITHUB_SHA" `
-              --title "Neural-Sim v2.0.0 (Windows)" `
+              --title "ARTEMIS v3.0.0 (Windows)" `
               --notes-file dist/release-notes.md `
               --latest
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

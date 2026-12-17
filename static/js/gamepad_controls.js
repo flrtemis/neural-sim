@@ -82,6 +82,10 @@ export function createGamepadControls(deps) {
   let connectedInfo = null;
   let blocked = false;
   let blockedNotified = false;
+  let lastErrorName = '';
+  let lastErrorMsg = '';
+  let lastRawPads = [];
+  let lastSnap = null;
   let prevPressed = new Array(XBOX.BUTTON_COUNT).fill(false);
   let sprintToggled = false;
   const navTimers = { up: -1, down: -1, left: -1, right: -1 };
@@ -111,33 +115,86 @@ export function createGamepadControls(deps) {
     };
   }
 
+  function _isInIframe() {
+    try { return typeof window !== 'undefined' && window.self !== window.top; }
+    catch { return true; }
+  }
+
+  function _getGamepadsFn() {
+    if (typeof navigator === 'undefined') return null;
+    if (typeof navigator.getGamepads === 'function') return () => navigator.getGamepads();
+    if (typeof navigator.webkitGetGamepads === 'function') return () => navigator.webkitGetGamepads();
+    return null;
+  }
+
   function _pollPads() {
-    if (typeof navigator === 'undefined' || typeof navigator.getGamepads !== 'function') {
+    const fn = _getGamepadsFn();
+    if (!fn) {
+      lastRawPads = [];
       return [];
     }
     try {
-      const list = navigator.getGamepads();
+      const list = fn();
       blocked = false;
-      return list ? Array.from(list) : [];
+      lastErrorName = '';
+      lastErrorMsg = '';
+      lastRawPads = list ? Array.from(list) : [];
+      return lastRawPads;
     } catch (err) {
       blocked = true;
+      lastErrorName = String(err?.name || 'Error');
+      lastErrorMsg = String(err?.message || err || '');
+      lastRawPads = [];
       if (!blockedNotified) {
         blockedNotified = true;
-        const msg = 'Xbox controller access is blocked by this browser/iframe policy. Open the preview in a dedicated tab to enable gamepad input.';
+        const msg = _isInIframe()
+          ? 'Embedded preview iframe blocks Gamepad API (Permissions-Policy). Open ARTEMIS in a new browser tab to use your Xbox controller.'
+          : `Gamepad API blocked (${lastErrorName}). Make sure you are on HTTPS or localhost (127.0.0.1) and browser permissions allow controllers.`;
         if (typeof onBlocked === 'function') onBlocked(msg, err);
       }
       return [];
     }
   }
 
-  function _pickPad(pads) {
-    if (activeIndex >= 0 && pads[activeIndex] && pads[activeIndex].connected) {
-      return pads[activeIndex];
+  function _hasRawActivity(pad) {
+    if (!pad || !pad.connected) return false;
+    const btns = pad.buttons || [];
+    for (let i = 0; i < btns.length; i++) {
+      const b = btns[i];
+      if (typeof b === 'number' ? b > 0.35 : (b && (b.pressed || Number(b.value) > 0.35))) return true;
     }
-    // Prefer a standard-mapped connected controller (Xbox One on Windows 10)
-    const std = pads.find((p) => p && p.connected && p.mapping === 'standard');
-    if (std) return std;
-    return pads.find((p) => p && p.connected) || null;
+    const axes = pad.axes || [];
+    for (let i = 0; i < Math.min(axes.length, 6); i++) {
+      if (Math.abs(Number(axes[i]) || 0) > 0.38) return true;
+    }
+    return false;
+  }
+
+  function _pickPad(pads) {
+    const connected = pads.filter((p) => p && p.connected);
+    if (connected.length === 0) return null;
+
+    const current = (activeIndex >= 0 && pads[activeIndex] && pads[activeIndex].connected)
+      ? pads[activeIndex]
+      : null;
+
+    // If the user presses a button/stick on a different connected slot (e.g. a
+    // virtual/HID device occupies slot 0 while the real Xbox pad is on slot 1),
+    // automatically switch to the pad that actually has live input.
+    if (!current || !_hasRawActivity(current)) {
+      const activeOther = connected.find((p) => p.index !== activeIndex && _hasRawActivity(p));
+      if (activeOther) return activeOther;
+    }
+    if (current) return current;
+
+    // Initial selection priority: standard Xbox -> any standard -> any Xbox -> first connected
+    const isXbox = (p) => classifyControllerName(p.id).family === 'xbox';
+    return (
+      connected.find((p) => p.mapping === 'standard' && isXbox(p))
+      || connected.find((p) => p.mapping === 'standard')
+      || connected.find(isXbox)
+      || connected[0]
+    );
   }
 
   function _getRawPad() {
@@ -295,15 +352,15 @@ export function createGamepadControls(deps) {
     }
 
     const held = {
-      up: snap.pressed[XBOX.UP] || snap.left.y < -0.55,
-      down: snap.pressed[XBOX.DOWN] || snap.left.y > 0.55,
-      left: snap.pressed[XBOX.LEFT] || snap.left.x < -0.55,
-      right: snap.pressed[XBOX.RIGHT] || snap.left.x > 0.55,
+      up: snap.pressed[XBOX.UP] || (!isLockScreen && snap.left.y < -0.55),
+      down: snap.pressed[XBOX.DOWN] || (!isLockScreen && snap.left.y > 0.55),
+      left: snap.pressed[XBOX.LEFT] || (!isLockScreen && snap.left.x < -0.55),
+      right: snap.pressed[XBOX.RIGHT] || (!isLockScreen && snap.left.x > 0.55),
     };
     const fired = computeRepeatEvents(held, navTimers, dt);
 
-    // On #lock-screen, A or strong stick tilt immediately walks into the 3D atrium
-    // unless the user navigated onto one of the bottom quick-action buttons.
+    // On #lock-screen, D-Pad browses the bottom quick-action buttons while A
+    // (or tilting either stick) walks straight into the 3D atrium.
     if (isLockScreen) {
       if (fired.left || fired.right || fired.down || fired.up) {
         if (!lockScreenFocused && items.length > 0 && (fired.down || fired.left || fired.right)) {
@@ -322,6 +379,11 @@ export function createGamepadControls(deps) {
           }
           return;
         }
+      }
+      if (jp[XBOX.B] && lockScreenFocused) {
+        clearFocus();
+        rumble(14, 0.07, 0);
+        return;
       }
       if (jp[XBOX.A]) {
         if (lockScreenFocused && focusedEl && _isVisible(focusedEl)) {
@@ -552,7 +614,7 @@ export function createGamepadControls(deps) {
     const pads = _pollPads();
     const pad = _pickPad(pads);
     _syncConnection(pad);
-    if (!pad) return;
+    if (!pad) { lastSnap = null; return; }
 
     if (pad.mapping && pad.mapping !== 'standard' && !warnedNonStandard) {
       warnedNonStandard = true;
@@ -561,6 +623,7 @@ export function createGamepadControls(deps) {
 
     const cfg = _cfg();
     const snap = readStandardSnapshot(pad, { deadzone: cfg.deadzone });
+    lastSnap = snap;
     const { justPressed } = diffButtons(prevPressed, snap.pressed);
     prevPressed = snap.pressed;
 
@@ -634,10 +697,63 @@ export function createGamepadControls(deps) {
   function _onPointerDown() {
     clearFocus();
   }
+  function _onFocus() {
+    const pads = _pollPads();
+    _syncConnection(_pickPad(pads));
+  }
+
+  function rescan() {
+    blockedNotified = false;
+    activeIndex = -1;
+    const pads = _pollPads();
+    _syncConnection(_pickPad(pads));
+    return getDiagnostics();
+  }
+
+  function getDiagnostics() {
+    const apiAvailable = Boolean(_getGamepadsFn());
+    const secureContext = typeof window === 'undefined' ? true : (window.isSecureContext !== false);
+    const inIframe = _isInIframe();
+    const focused = typeof document !== 'undefined' && typeof document.hasFocus === 'function' ? document.hasFocus() : true;
+    const slots = lastRawPads.map((p, i) => (p ? {
+      index: p.index ?? i,
+      connected: Boolean(p.connected),
+      mapping: p.mapping || '(none)',
+      id: p.id || '(unnamed)',
+      axes: p.axes ? p.axes.length : 0,
+      buttons: p.buttons ? p.buttons.length : 0,
+    } : null)).filter(Boolean);
+    const rawPad = (activeIndex >= 0 && lastRawPads[activeIndex]) ? lastRawPads[activeIndex] : null;
+    const pressedButtons = [];
+    if (rawPad && rawPad.buttons) {
+      for (let i = 0; i < rawPad.buttons.length; i++) {
+        const b = rawPad.buttons[i];
+        if (typeof b === 'number' ? b > 0.35 : (b && (b.pressed || Number(b.value) > 0.35))) pressedButtons.push(i);
+      }
+    }
+    const rawAxes = rawPad && rawPad.axes ? Array.from(rawPad.axes).slice(0, 6).map((v) => Number((Number(v) || 0).toFixed(2))) : [];
+    return {
+      apiAvailable,
+      secureContext,
+      inIframe,
+      focused,
+      blocked,
+      errorName: lastErrorName,
+      errorMsg: lastErrorMsg,
+      slotCount: lastRawPads.length,
+      connectedCount: slots.filter((s) => s.connected).length,
+      slots,
+      active: connectedInfo ? { ...connectedInfo } : null,
+      rawAxes,
+      pressedButtons,
+      hasActiveSnap: Boolean(lastSnap && lastSnap.anyActive),
+    };
+  }
 
   window.addEventListener('gamepadconnected', _onConnect);
   window.addEventListener('gamepaddisconnected', _onDisconnect);
   window.addEventListener('pointerdown', _onPointerDown, { passive: true });
+  window.addEventListener('focus', _onFocus, { passive: true });
 
   // Initial scan in case the controller was already awakened before page load
   _syncConnection(_pickPad(_pollPads()));
@@ -646,14 +762,18 @@ export function createGamepadControls(deps) {
     update,
     rumble,
     clearFocus,
+    rescan,
+    getDiagnostics,
     isConnected: () => Boolean(connectedInfo),
     isBlocked: () => blocked,
+    isInIframe: _isInIframe,
     getInfo: () => (connectedInfo ? { ...connectedInfo } : null),
     getFpsFrame: () => fpsFrame,
     dispose() {
       window.removeEventListener('gamepadconnected', _onConnect);
       window.removeEventListener('gamepaddisconnected', _onDisconnect);
       window.removeEventListener('pointerdown', _onPointerDown);
+      window.removeEventListener('focus', _onFocus);
       clearFocus();
     },
   };

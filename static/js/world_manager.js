@@ -117,6 +117,7 @@ export function createWorldManager(deps) {
     onAfterElevator,
     getTransitionPref,
     getBaseFov,
+    getMasterVolume,
   } = deps;
 
   const renderer = getRenderer();
@@ -155,6 +156,14 @@ export function createWorldManager(deps) {
   let baseFov = 70;
   let currentFloorY = 0;
   let ambientNodes = null;
+  let bgmAudio = null;
+  let bgmUrl = null;
+  let bgmBaseVol = 0.45;
+  let bgmFade = 0;
+  let bgmTargetFade = 0;
+  let bgmFadeTimer = null;
+  let bgmPendingGesture = false;
+  let bgmGestureBound = false;
   const eventLog = [];
   let stats = {
     cellId: null,
@@ -292,6 +301,178 @@ export function createWorldManager(deps) {
         ambientNodes.dGain.gain.setTargetAtTime(0.0001, now, 0.45);
       }
     } catch {}
+  }
+
+  // ── Optional per-cell looping background track (isolated HTMLAudioElement) ──
+  function _getMasterVol() {
+    try {
+      if (typeof getMasterVolume === 'function') {
+        const v = Number(getMasterVolume());
+        if (Number.isFinite(v)) return Math.max(0, Math.min(1, v));
+      }
+      if (typeof window !== 'undefined' && window.__artemis_master_gain) {
+        const v = Number(window.__artemis_master_gain.gain?.value);
+        if (Number.isFinite(v)) return Math.max(0, Math.min(1, v));
+      }
+      const raw = typeof localStorage !== 'undefined' && localStorage.getItem('artemis.settings.v1');
+      if (raw) {
+        const s = JSON.parse(raw);
+        if (s.mute) return 0;
+        if (typeof s.master === 'number' && Number.isFinite(s.master)) {
+          return Math.max(0, Math.min(1, s.master));
+        }
+      }
+    } catch {}
+    return 1.0;
+  }
+
+  function _applyBgmVolume() {
+    if (!bgmAudio) return;
+    try {
+      bgmAudio.volume = Math.max(0, Math.min(1, bgmFade * bgmBaseVol * _getMasterVol()));
+    } catch {}
+  }
+
+  function _stopBgmFade() {
+    if (bgmFadeTimer !== null) {
+      clearInterval(bgmFadeTimer);
+      bgmFadeTimer = null;
+    }
+  }
+
+  function _startBgmFade(target, durationMs = 700, pauseAtZero = false) {
+    bgmTargetFade = target;
+    _stopBgmFade();
+    if (!bgmAudio) { bgmFade = target; return; }
+    const stepMs = 40;
+    const step = durationMs > 0 ? stepMs / durationMs : 1;
+    _applyBgmVolume();
+    bgmFadeTimer = setInterval(() => {
+      if (!bgmAudio) { _stopBgmFade(); return; }
+      if (bgmFade < bgmTargetFade) bgmFade = Math.min(bgmTargetFade, bgmFade + step);
+      else if (bgmFade > bgmTargetFade) bgmFade = Math.max(bgmTargetFade, bgmFade - step);
+      _applyBgmVolume();
+      if (bgmFade === bgmTargetFade) {
+        _stopBgmFade();
+        if (pauseAtZero && bgmTargetFade === 0 && !bgmUrl) {
+          try { bgmAudio.pause(); bgmAudio.currentTime = 0; } catch {}
+        }
+      }
+    }, stepMs);
+  }
+
+  function _onBgmGesture() {
+    if (!bgmPendingGesture || !bgmUrl || !bgmAudio) {
+      _unbindBgmGestureRetry();
+      return;
+    }
+    _attemptBgmPlay(true);
+  }
+
+  function _bindBgmGestureRetry() {
+    if (bgmGestureBound || typeof window === 'undefined') return;
+    bgmGestureBound = true;
+    window.addEventListener('pointerdown', _onBgmGesture, { passive: true, capture: true });
+    window.addEventListener('keydown', _onBgmGesture, { passive: true, capture: true });
+  }
+
+  function _unbindBgmGestureRetry() {
+    if (!bgmGestureBound || typeof window === 'undefined') return;
+    bgmGestureBound = false;
+    window.removeEventListener('pointerdown', _onBgmGesture, { capture: true });
+    window.removeEventListener('keydown', _onBgmGesture, { capture: true });
+  }
+
+  function _attemptBgmPlay(allowRetry) {
+    if (!bgmAudio || !bgmUrl) return;
+    try {
+      const p = bgmAudio.play();
+      if (p && typeof p.then === 'function') {
+        p.then(() => {
+          bgmPendingGesture = false;
+          _unbindBgmGestureRetry();
+        }).catch((err) => {
+          if (err && err.name === 'NotAllowedError' && bgmUrl && allowRetry) {
+            bgmPendingGesture = true;
+            _bindBgmGestureRetry();
+            _log('bgm awaiting user gesture');
+          } else if (err && err.name !== 'AbortError') {
+            bgmPendingGesture = false;
+            _unbindBgmGestureRetry();
+            _log(`warn: bgm play skipped (${err.name || err.message || 'error'})`);
+          }
+        });
+      }
+    } catch {}
+  }
+
+  function _syncCellBgm(bgm) {
+    const nextUrl = (bgm && typeof bgm.url === 'string' && bgm.url) ? bgm.url : null;
+    if (!nextUrl) {
+      bgmPendingGesture = false;
+      _unbindBgmGestureRetry();
+      if (!bgmUrl && (!bgmAudio || bgmAudio.paused)) return;
+      bgmUrl = null;
+      _startBgmFade(0, 650, true);
+      return;
+    }
+
+    bgmBaseVol = (typeof bgm.volume === 'number' && Number.isFinite(bgm.volume))
+      ? Math.max(0, Math.min(1, bgm.volume))
+      : 0.45;
+
+    if (bgmUrl === nextUrl && bgmAudio && !bgmAudio.error) {
+      bgmAudio.loop = bgm.loop !== false;
+      _startBgmFade(1, 500, false);
+      if (bgmAudio.paused) _attemptBgmPlay(true);
+      return;
+    }
+
+    if (typeof Audio !== 'function') return;
+    bgmUrl = nextUrl;
+    if (!bgmAudio) {
+      try {
+        // Detached HTMLAudioElement (no crossOrigin, no Web Audio routing):
+        // plays cross-origin MP3s even without CORS headers and stays fully
+        // isolated from AudioContext, Sage's monitor, and WebGL rendering.
+        bgmAudio = new Audio();
+        bgmAudio.preload = 'none';
+        bgmAudio.loop = true;
+        bgmAudio.playsInline = true;
+        try { bgmAudio.referrerPolicy = 'no-referrer'; } catch {}
+        bgmAudio.addEventListener('error', () => {
+          const hadUrl = bgmUrl;
+          bgmPendingGesture = false;
+          _unbindBgmGestureRetry();
+          _stopBgmFade();
+          if (hadUrl) _log('warn: cell bgm unavailable (offline or blocked)');
+        });
+      } catch {
+        bgmAudio = null;
+        return;
+      }
+    }
+
+    try {
+      const sameSrc = bgmAudio.getAttribute && bgmAudio.getAttribute('src') === nextUrl;
+      bgmAudio.loop = bgm.loop !== false;
+      if (!sameSrc || bgmAudio.error) {
+        bgmAudio.pause();
+        bgmAudio.src = nextUrl;
+        bgmFade = 0;
+        try { bgmAudio.currentTime = 0; } catch {}
+      } else if (bgmAudio.paused) {
+        bgmFade = 0;
+        try { bgmAudio.currentTime = 0; } catch {}
+      }
+      _applyBgmVolume();
+      _startBgmFade(1, 800, false);
+      _attemptBgmPlay(true);
+    } catch {}
+  }
+
+  function syncAudioVolume() {
+    _applyBgmVolume();
   }
 
   function _playChime(freq = 660, dur = 0.45, vol = 0.06) {
@@ -647,6 +828,7 @@ export function createWorldManager(deps) {
       }
 
       // 1. Hard-dispose previous cell (frees GPU VRAM before allocating the next!)
+      if (bgmUrl && CELL_CATALOG[cellId]?.bgm?.url !== bgmUrl) _syncCellBgm(null);
       _unloadCurrentCell();
 
       // 2. Construct & decode next cell (GLB or procedural)
@@ -691,6 +873,7 @@ export function createWorldManager(deps) {
       };
       _log(`loaded ${cellId} (${source}, ${Math.round(stats.tris / 1000)}k tris, ${loadMs} ms)`);
       _tuneAmbientAudio(manifest.audioProfile);
+      _syncCellBgm(manifest.bgm || null);
 
       if (typeof onCellChanged === 'function') onCellChanged(manifest, stats, resolvedMood);
 
@@ -796,6 +979,7 @@ export function createWorldManager(deps) {
         requestAnimationFrame(step);
       });
 
+      if (bgmUrl && CELL_CATALOG[floor.cellId]?.bgm?.url !== bgmUrl) _syncCellBgm(null);
       _unloadCurrentCell();
       const { manifest, build, source, envRT, resolvedMood, loadMs } = await _constructCell(floor.cellId, floor.mood);
       cellMount.add(build.group);
@@ -857,6 +1041,7 @@ export function createWorldManager(deps) {
       };
       _log(`elevator -> ${floor.label} ${manifest.name} (${source}, ${loadMs} ms)`);
       _tuneAmbientAudio(manifest.audioProfile);
+      _syncCellBgm(manifest.bgm || null);
       if (typeof onCellChanged === 'function') onCellChanged(manifest, stats, resolvedMood);
     } finally {
       inElevator = false;
@@ -988,6 +1173,8 @@ export function createWorldManager(deps) {
 
   function onAudioReady() {
     if (activeManifest) _tuneAmbientAudio(activeManifest.audioProfile);
+    if (bgmPendingGesture && bgmUrl) _attemptBgmPlay(true);
+    _applyBgmVolume();
   }
 
   function restoreEnvForFps() {
@@ -1014,6 +1201,7 @@ export function createWorldManager(deps) {
     notifyEvent,
     update,
     onAudioReady,
+    syncAudioVolume,
     restoreEnvForFps,
     isTransitioning: () => transitioning,
     isElevatorOpen: () => Boolean(_el('elevator-modal')?.classList.contains('open')),

@@ -570,7 +570,7 @@ async def lifespan(_app: FastAPI):
             _save_current_checkpoint_to_disk()
 
 
-app = FastAPI(title="Neural-Sim v2 Observatory", version="2.0.0", lifespan=lifespan)
+app = FastAPI(title="ARTEMIS Command Center · Neural-Sim Observatory", version="3.0.0", lifespan=lifespan)
 
 _sage_browser = SageBrowserManager(
     data_dir_provider=get_data_dir,
@@ -612,6 +612,13 @@ async def _origin_and_cors_middleware(request: Request, call_next):
     if origin and allowed:
         response.headers["Access-Control-Allow-Origin"] = origin
         response.headers["Vary"] = "Origin"
+    path = request.url.path
+    if path.startswith(("/static/js/", "/static/css/")) and "cache-control" not in response.headers:
+        # Still allows ETag/304 reuse while avoiding stale heuristic caching after edits.
+        response.headers["Cache-Control"] = "no-cache"
+    elif path in ("/", "/3d", "/dashboard_3d.html", "/observatory", "/observatory.html"):
+        response.headers.setdefault("Cache-Control", "no-cache")
+        response.headers.setdefault("Permissions-Policy", "gamepad=*")
     return response
 
 if STATIC_DIR.exists():
@@ -1017,7 +1024,7 @@ async def galaxy_capabilities(request: Request):
             "frozen": IS_FROZEN,
             "max_stars_limit": 1_500_000,
             "quick_paths": [],
-            "reason": "Native local drive streaming activates automatically when running NeuralSim locally on 127.0.0.1.",
+            "reason": "Native local drive streaming activates automatically when running Artemis.exe locally on 127.0.0.1.",
         })
     return _safe_json_response({
         "local_scan": True,
@@ -1131,7 +1138,7 @@ async def galaxy_local_file(
 async def health():
     return _safe_json_response({
         "status": "ok",
-        "version": "2.0.0",
+        "version": "3.0.0",
         "instance_id": _instance_id,
         "backend": getattr(_trainer, "backend_name", "pytorch-hf") if _trainer else "none",
         "ws_clients": len(_ws_clients),

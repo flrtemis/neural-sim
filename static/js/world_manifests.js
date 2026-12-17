@@ -254,6 +254,11 @@ export const CELL_CATALOG = Object.freeze({
     heightM: 10.0,
     farClip: 2600,
     audioProfile: 'dome',
+    bgm: Object.freeze({
+      url: 'https://user.uploads.dev/file/5ca2c3e11243c1dec20b274ce6d8d2ec.mp3',
+      volume: 0.45,
+      loop: true,
+    }),
     defaultTransition: 'elevator',
     spawn: { pos: [0, EYE_H, -6.8], yaw: Math.PI }, // Facing North (+Z) across the central galaxy well
     sageAnchor: { pos: [3.8, 0, -4.2], yaw: 2.3, label: 'Sage · Dome' },

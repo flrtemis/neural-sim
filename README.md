@@ -1,8 +1,8 @@
-# Neural-Sim v2 — Coupled Bio-Digital Mind Observatory
+# ARTEMIS v3 — 3D Command Center & Neural-Sim Observatory
 
-**[Download NeuralSim.exe for Windows (direct download — no login, no unzipping, works offline)](https://github.com/flrtemis/neural-sim/releases/latest/download/NeuralSim.exe)** · [All release notes](https://github.com/flrtemis/neural-sim/releases/latest)
+**[Download Artemis.exe for Windows (direct download — no login, no unzipping)](https://github.com/flrtemis/neural-sim/releases/latest/download/Artemis.exe)** · [All release notes](https://github.com/flrtemis/neural-sim/releases/latest)
 
-**Neural-Sim v2** runs two genuinely simulated, bidirectionally coupled neural systems side-by-side in real time inside a unified web observatory — with **zero required GPU or external model downloads** for instant CPU & Hugging Face Spaces deployment, plus full optional PyTorch/HuggingFace LoRA support for large GPU models (Qwen3-8B, Llama3, GPT-2).
+**ARTEMIS v3** (formerly packaged as `NeuralSim.exe`) opens directly into the walkable 3D **ARTEMIS Tower ("The Concourse")** Command Center with 7 single-cell streamed realms, Sage's standalone 3-channel wall monitor, Xbox One / Standard Gamepad API controls, **File Galaxy v3**, and two genuinely simulated, bidirectionally coupled neural systems side-by-side in real time (`/observatory`) — with **zero required GPU or external model downloads** for instant CPU & Hugging Face Spaces deployment, plus full optional PyTorch/HuggingFace LoRA support for large GPU models (Qwen3-8B, Llama3, GPT-2).
 
 ## What's Inside
 
@@ -15,7 +15,7 @@
 
 ### 2. Real Trainable Causal Transformer (`micro_transformer.py`)
 - **Pure-NumPy decoder-only LM** with exact analytical backpropagation (verified by float64 central finite-difference gradient check): lossless 256-byte UTF-8 tokenizer, pre-norm **RMSNorm**, **RoPE**, causal multi-head self-attention, **SwiGLU MLP**, untied LM head, and **LoRA rank-$r$ adapters** on Q/K/V/O.
-- **Presets**: `nano` (131,392 params · 2L×64D×4H; 4,096 LoRA-only), `micro` (516,960 params · 4L×96D×4H, default; 24,576 LoRA-only), `mini` (1,246,848 params · 6L×128D×8H; 49,152 LoRA-only). Toggle **LoRA-only** vs full fine-tuning at any time. *(Note: the standalone `NeuralSim.exe` trains this small scratch-initialized model on CPU for live inspection; for fine-tuning larger pretrained models on a GPU, run from source with `requirements-gpu.txt` and `--backend torch --model <path>`.)*
+- **Presets**: `nano` (131,392 params · 2L×64D×4H; 4,096 LoRA-only), `micro` (516,960 params · 4L×96D×4H, default; 24,576 LoRA-only), `mini` (1,246,848 params · 6L×128D×8H; 49,152 LoRA-only). Toggle **LoRA-only** vs full fine-tuning at any time. *(Note: the standalone `Artemis.exe` trains this small scratch-initialized model on CPU for live inspection; for fine-tuning larger pretrained models on a GPU, run from source with `requirements-gpu.txt` and `--backend torch --model <path>`.)*
 - **Research training stack**: AdamW with **LLRD** (layer-wise LR decay), **SGDR** cosine annealing with warm restarts, **SAM** (Sharpness-Aware Minimization), **prioritized experience replay** + **PCGrad** gradient surgery (preserving SAM-perturbed gradients), **EWC** diagonal Fisher anchoring, and **EMA teacher online distillation** with flowing KL gradients.
 - **Mechanistic interpretability**:
   - Live `[S × S]` causal attention heatmaps + **live per-head ablation** (watch perplexity/loss respond immediately).
@@ -34,8 +34,8 @@
 - Pure-NumPy **RBF Gaussian Process** surrogate with exact `math.erf` Expected Improvement (no SciPy required), **multi-objective Pareto front** (loss ↓, forgetting ↓, efficiency ↑), **8-genome evolutionary population** with corrected fitness $f = -\text{loss}\cdot(1+\text{forgetting})$, 3-step diagnostic planner, delayed confidence scoring, interdependence rules, and **automatic + manual rollback**.
 
 ### 5. Interactive Observatory UI (`static/`) & Ecosystem Labs
-- **`/`** — 7-tab **Neural-Sim v2 Observatory** with vendored Three.js 0.170.0 dual-brain WebGL stage (plus Canvas2D fallback), **AI Brain ↔ 3D Transformer Lattice morph**, **live MRI cross-section slice**, **TMS shockwaves**, **click-to-stimulate raycasting**, **70+ searchable live metrics**, **Cognitive Dataset Analyzer** with 1-click *Train on File*, **Experiment Recorder & Comparator** (persisted to disk in `~/.neural-sim`, or `NEURAL_SIM_DATA_DIR`), **Audio Dream Lab** tab with local audio upload, and optional Web Audio EEG sonification.
-- **`/3d`** — Walkable 3D ARTEMIS Command Center (`dashboard_3d.html`, `static/css/dashboard_3d.css`, `static/js/dashboard_3d.js`) with **File Galaxy v3** (hybrid WebGPU/WebGL2 `engine.js`, chunked streaming, and loopback-only native drive scanning in `NeuralSim.exe`), supporting `?brainPoints=1024..65536` (default `8192`).
+- **`/`** (and **`/3d`**) — Walkable 3D **ARTEMIS Command Center** (`dashboard_3d.html`, `static/css/dashboard_3d.css`, `static/js/dashboard_3d.js`, `world_*.js`, `gamepad_*.js`) with 7 single-cell streamed realms, drop-in `worlds/<cell>/scene.glb` hot-swap, Sage's 3-channel standalone wall monitor, Xbox One / Standard Gamepad API controls, and **File Galaxy v3** (hybrid WebGPU/WebGL2 `engine.js`, chunked streaming, and loopback-only native drive scanning in `Artemis.exe`), supporting `?brainPoints=1024..65536` (default `8192`).
+- **`/observatory`** — Classic 7-tab **Neural-Sim Observatory** with vendored Three.js 0.170.0 dual-brain WebGL stage (plus Canvas2D fallback), **AI Brain ↔ 3D Transformer Lattice morph**, **live MRI cross-section slice**, **TMS shockwaves**, **click-to-stimulate raycasting**, **70+ searchable live metrics**, **Cognitive Dataset Analyzer** with 1-click *Train on File*, **Experiment Recorder & Comparator** (persisted to disk in `~/.neural-sim`, or `NEURAL_SIM_DATA_DIR`), **Audio Dream Lab** tab with local audio upload, and optional Web Audio EEG sonification.
 - **`/audio-dream-lab`** — Preserved local-only Web Audio visualizer (`audio_dream_lab.html`) with validated `audio-dream-lab-session-v1`/`v2` JSON import/export (`session_validation.js`).
 - **`/docs`** — FastAPI OpenAPI documentation.
 
@@ -56,28 +56,28 @@ pip install -r requirements-gpu.txt
 python launch.py --backend torch --model /path/to/Qwen3-8B
 ```
 
-## Standalone Windows Executable (`NeuralSim.exe`)
+## Standalone Windows Executable (`Artemis.exe`)
 
-`NeuralSim.exe` packages the complete CPU/NumPy v2 runtime, FastAPI/WebSocket server, `config.yaml`, `static/` frontend (including vendored Three.js 0.170.0 and `/3d` addons), `dashboard_3d.html`, and `audio_dream_lab.html` into a single offline-capable Windows x64 executable — no Python install, no container runtime, no internet, and no API keys required once built.
+`Artemis.exe` packages the complete CPU/NumPy runtime, FastAPI/WebSocket server, `config.yaml`, `static/` frontend (including vendored Three.js 0.170.0 + Draco/KTX2/Meshopt/RGBE loaders), `dashboard_3d.html`, and `audio_dream_lab.html` into a single standalone Windows x64 executable — no Python install, no container runtime, and no API keys required once built.
 
-- **Double-click `NeuralSim.exe`** to start locally on `http://127.0.0.1:7860` and open the Observatory in your default browser automatically.
+- **Double-click `Artemis.exe`** to start locally on `http://127.0.0.1:7860` and open the 3D Command Center in your default browser automatically.
 - **Integrate with other local services (CLI flags):**
   ```bat
-  NeuralSim.exe --no-browser --host 0.0.0.0 --port 7860
-  NeuralSim.exe --preset mini --no-browser
-  NeuralSim.exe --config path\to\config.yaml
-  NeuralSim.exe --no-model
-  NeuralSim.exe --version
+  Artemis.exe --no-browser --host 0.0.0.0 --port 7860
+  Artemis.exe --preset mini --no-browser
+  Artemis.exe --config path\to\config.yaml
+  Artemis.exe --no-model
+  Artemis.exe --version
   ```
-  You can also drop a custom `config.yaml` next to `NeuralSim.exe` to override the bundled defaults without rebuilding, or set `NEURAL_SIM_NO_BROWSER=1`.
-- **Direct download (no GitHub account, no unzipping, never expires):** Download **`NeuralSim.exe`** directly from the [latest GitHub Release](https://github.com/flrtemis/neural-sim/releases/latest) ([1-click download](https://github.com/flrtemis/neural-sim/releases/latest/download/NeuralSim.exe)). *(Because it is free and unsigned, Windows may show a prompt — click **More info → Run anyway**.)*
+  You can also drop a custom `config.yaml` next to `Artemis.exe` to override the bundled defaults without rebuilding, or set `NEURAL_SIM_NO_BROWSER=1`.
+- **Direct download (no GitHub account, no unzipping, never expires):** Download **`Artemis.exe`** directly from the [latest GitHub Release](https://github.com/flrtemis/neural-sim/releases/latest) ([1-click download](https://github.com/flrtemis/neural-sim/releases/latest/download/Artemis.exe)). *(Because it is free and unsigned, Windows may show a prompt — click **More info → Run anyway**.)*
 - **Build locally on Windows (from source):**
   ```bat
   scripts\build_windows.bat
   ```
-  Outputs `dist\NeuralSim.exe` and `dist\NeuralSim.exe.sha256`.
+  Outputs `dist\Artemis.exe` and `dist\Artemis.exe.sha256`.
 
-> **Note:** `NeuralSim.exe` bundles the standalone pure-NumPy Transformer + 1,090-neuron Bio Cortex (identical to the live preview). Optional PyTorch/CUDA HuggingFace fine-tuning (`--backend torch --model ...`) and the legacy `dashboard_server.py` launcher remain available when running from source with `requirements-gpu.txt`.
+> **Note:** `Artemis.exe` bundles the standalone pure-NumPy Transformer + 1,090-neuron Bio Cortex (identical to the live preview). Optional PyTorch/CUDA HuggingFace fine-tuning (`--backend torch --model ...`) and the legacy `dashboard_server.py` launcher remain available when running from source with `requirements-gpu.txt`.
 
 ## Running Tests
 

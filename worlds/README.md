@@ -21,7 +21,7 @@ When a cell folder has no `scene.glb`, ARTEMIS renders its built-in procedural P
 - `preview.webp` / `preview.jpg` / `preview.png` *(optional)* — still image shown on the Skyrim-style door/fast-travel transition card while loading.
 - `cell.json` *(optional)* — overrides spawn position/yaw, model transform (`scale`, `offset`, `rotY`), Sage's anchor spot, collision bounds/obstacles, portal frames, and live wall-monitor quad anchors. See `manifest.example.json`.
 
-You can also point `ARTEMIS_WORLDS_DIR` to an external folder anywhere on disk (for example `D:\ARTEMIS\worlds`) so `.glb` packs never sit inside the repository or `NeuralSim.exe`.
+You can also point `ARTEMIS_WORLDS_DIR` to an external folder anywhere on disk (for example `D:\ARTEMIS\worlds`) so `.glb` packs never sit inside the repository or `Artemis.exe`.
 
 ## Quick Blender Prep Checklist (for Sketchfab Models)
 

@@ -1,6 +1,6 @@
 # -*- mode: python ; coding: utf-8 -*-
 """
-PyInstaller 6 specification for a standalone single-file Neural-Sim v2 executable.
+PyInstaller 6 specification for a standalone single-file Artemis.exe executable.
 
 Build locally on Windows:
     scripts\build_windows.bat
@@ -135,7 +135,7 @@ if ONEDIR:
         a.scripts,
         [],
         exclude_binaries=True,
-        name="NeuralSim",
+        name="Artemis",
         debug=False,
         bootloader_ignore_signals=False,
         strip=False,
@@ -153,7 +153,7 @@ if ONEDIR:
         a.datas,
         strip=False,
         upx=False,
-        name="NeuralSim",
+        name="Artemis",
     )
 else:
     exe = EXE(
@@ -162,7 +162,7 @@ else:
         a.binaries,
         a.datas,
         [],
-        name="NeuralSim",
+        name="Artemis",
         debug=False,
         bootloader_ignore_signals=False,
         strip=False,

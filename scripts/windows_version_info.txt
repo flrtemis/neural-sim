@@ -1,9 +1,9 @@
 # UTF-8
-# Windows PE version metadata embedded into NeuralSim.exe by PyInstaller.
+# Windows PE version metadata embedded into Artemis.exe by PyInstaller.
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(2, 0, 0, 0),
-    prodvers=(2, 0, 0, 0),
+    filevers=(3, 0, 0, 0),
+    prodvers=(3, 0, 0, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -18,13 +18,13 @@ VSVersionInfo(
           '040904B0',
           [
             StringStruct('CompanyName', 'flrtemis / ARTEMIS (Open Source)'),
-            StringStruct('FileDescription', 'Neural-Sim v2 — Local Bio-Digital Mind Observatory'),
-            StringStruct('FileVersion', '2.0.0.0'),
-            StringStruct('InternalName', 'NeuralSim'),
+            StringStruct('FileDescription', 'ARTEMIS v3 — 3D Command Center & Neural-Sim Observatory'),
+            StringStruct('FileVersion', '3.0.0.0'),
+            StringStruct('InternalName', 'Artemis'),
             StringStruct('LegalCopyright', 'Open-source software — github.com/flrtemis/neural-sim'),
-            StringStruct('OriginalFilename', 'NeuralSim.exe'),
-            StringStruct('ProductName', 'Neural-Sim v2 Observatory'),
-            StringStruct('ProductVersion', '2.0.0'),
+            StringStruct('OriginalFilename', 'Artemis.exe'),
+            StringStruct('ProductName', 'ARTEMIS Command Center'),
+            StringStruct('ProductVersion', '3.0.0'),
           ]
         )
       ]
