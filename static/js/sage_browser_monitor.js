@@ -868,6 +868,13 @@ export function createSageBrowserMonitor(deps) {
   async function _handleVideoError(seq) {
     if (seq !== mediaLoadSeq || mediaMode !== 'video') return;
     const curItem = mediaItem;
+    window.artemisReportDiagnostic?.('ERROR', 'media-playback', 'HTML5 media element failed', JSON.stringify({
+      engine: curItem?.engine || 'unknown', mode: curItem?.kind || 'unknown',
+      network_state: videoEl?.networkState, ready_state: videoEl?.readyState,
+      media_error_code: videoEl?.error?.code || null,
+      media_error_message: videoEl?.error?.message || '',
+      source: curItem?.source_url || '',
+    }));
     const canFallback = Boolean(curItem && !curItem.is_local_blob && curItem.token && lastState.enabled);
     if (canFallback && mediaFallbackAttempt < 4) {
       mediaFallbackAttempt += 1;

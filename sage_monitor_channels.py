@@ -61,6 +61,8 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
+from diagnostics import log_event, log_exception
+
 # ---------------------------------------------------------------------------
 # Constants & helpers
 # ---------------------------------------------------------------------------
@@ -134,6 +136,18 @@ def _is_loopback_url(url: str) -> bool:
     except Exception:
         return False
     return host in _LOOPBACK_HOSTS
+
+
+def _diagnostic_source(raw: str) -> str:
+    """Keep media diagnostics useful without copying signed URL query tokens."""
+    text = str(raw or "")[:4096]
+    try:
+        parsed = urllib.parse.urlparse(text)
+        if parsed.scheme in ("http", "https"):
+            return f"{parsed.scheme}://{parsed.hostname or ''}{parsed.path[:220]}"
+    except Exception:
+        pass
+    return Path(text.strip('"')).name[:220] or "(empty)"
 
 
 def _open_url(req: urllib.request.Request, *, timeout: float = 12.0):
@@ -1152,10 +1166,12 @@ def _spawn_and_peek_stream(
             creationflags=_win_no_window_flags(),
         )
     except OSError as exc:
+        log_exception("media-subprocess", f"{label} could not start", exc, details={"command": cmd[:6]})
         raise RuntimeError(f"{label} could not start: {exc}") from exc
 
     stderr_chunks: List[bytes] = []
     stderr_len = 0
+    proc._sage_stderr_chunks = stderr_chunks
 
     def _drain_stderr() -> None:
         nonlocal stderr_len
@@ -1171,6 +1187,7 @@ def _spawn_and_peek_stream(
                     stderr_len += len(buf)
 
     err_thread = threading.Thread(target=_drain_stderr, daemon=True)
+    proc._sage_stderr_thread = err_thread
     err_thread.start()
 
     timed_out = False
@@ -1190,6 +1207,7 @@ def _spawn_and_peek_stream(
         first = proc.stdout.read(min(_STREAM_CHUNK, 16_384))
     except Exception as exc:
         timer.cancel()
+        log_exception("media-subprocess", f"{label} stdout read failed", exc, details={"exit_code": proc.poll()})
         with suppress(Exception):
             proc.kill()
         with suppress(Exception):
@@ -1204,12 +1222,20 @@ def _spawn_and_peek_stream(
                 proc.kill()
             proc.wait(timeout=2.0)
         err_thread.join(timeout=1.0)
-        detail = _tail_text(b"".join(stderr_chunks).decode("utf-8", errors="replace"))
-        if not detail and log_path and Path(log_path).is_file():
+        stderr_text = b"".join(stderr_chunks).decode("utf-8", errors="replace")
+        detail = _tail_text(stderr_text)
+        player_log_tail = ""
+        if log_path and Path(log_path).is_file():
             with suppress(OSError):
                 log_txt = Path(log_path).read_text(encoding="utf-8", errors="replace")
-                err_lines = [ln for ln in log_txt.splitlines() if "error" in ln.lower() or "fail" in ln.lower() or "ytdl" in ln.lower()]
-                detail = _tail_text("\n".join(err_lines) if err_lines else log_txt)
+                player_log_tail = log_txt[-6000:]
+                if not detail:
+                    err_lines = [ln for ln in log_txt.splitlines() if "error" in ln.lower() or "fail" in ln.lower() or "ytdl" in ln.lower()]
+                    detail = _tail_text("\n".join(err_lines) if err_lines else log_txt)
+        log_event("ERROR", "media-subprocess", f"{label} produced no initial media bytes", details={
+            "exit_code": proc.poll(), "timed_out": timed_out, "timeout_seconds": startup_timeout,
+            "stderr_tail": stderr_text[-6000:], "player_log_tail": player_log_tail,
+        })
         if timed_out:
             msg = f"{label} timed out after {int(startup_timeout)}s with no output"
             if detail:
@@ -1882,12 +1908,23 @@ class SageMediaManager:
                 creationflags=_win_no_window_flags(),
             )
         except subprocess.TimeoutExpired as exc:
+            log_exception("yt-dlp", "Extractor timed out", exc, details={"source": _diagnostic_source(target), "timeout_seconds": 30})
             raise RuntimeError("yt-dlp timed out resolving that media URL.") from exc
         except OSError as exc:
+            log_exception("yt-dlp", "Extractor could not start", exc, details={"source": _diagnostic_source(target), "executable": ytdlp})
             raise RuntimeError(f"Could not execute yt-dlp: {exc}") from exc
 
+        stderr_text = res.stderr.decode("utf-8", errors="replace")
+        if stderr_text.strip():
+            log_event("WARNING" if res.returncode else "INFO", "yt-dlp", "Extractor emitted stderr", details={
+                "source": _diagnostic_source(target), "exit_code": res.returncode,
+                "stderr": stderr_text[-6000:],
+            })
         if res.returncode != 0:
-            tail = _tail_text(res.stderr.decode("utf-8", errors="replace"), max_chars=280)
+            tail = _tail_text(stderr_text, max_chars=1200)
+            log_event("ERROR", "yt-dlp", "Extractor exited unsuccessfully", details={
+                "source": _diagnostic_source(target), "exit_code": res.returncode, "stderr_tail": tail,
+            })
             raise RuntimeError(f"yt-dlp failed: {tail or f'exit code {res.returncode}'}")
 
         try:
@@ -2209,22 +2246,39 @@ class SageMediaManager:
         item.kind = mode
         item.engine = _engine_label_for_mode(mode, resolved_via_ytdlp=item.resolved_via_ytdlp)
         item.mime = out_mime
+        log_event("INFO", "media-subprocess", "Media engine produced initial bytes", details={
+            "source": _diagnostic_source(item.source_url), "engine": item.engine,
+            "mode": mode, "first_chunk_bytes": len(first),
+        })
 
         def _iter_proc() -> Iterator[bytes]:
+            natural_eof = False
             try:
                 yield first
                 assert proc.stdout is not None
                 while True:
                     chunk = proc.stdout.read(_STREAM_CHUNK)
                     if not chunk:
+                        natural_eof = True
                         break
                     yield chunk
             finally:
+                process_had_exited = proc.poll() is not None
                 with suppress(Exception):
                     if proc.poll() is None:
                         proc.kill()
                 with suppress(Exception):
                     proc.wait(timeout=2.0)
+                err_thread = getattr(proc, "_sage_stderr_thread", None)
+                if err_thread is not None:
+                    err_thread.join(timeout=0.5)
+                rc = proc.poll()
+                stderr_buf = b"".join(getattr(proc, "_sage_stderr_chunks", []))
+                if rc not in (None, 0) and (natural_eof or process_had_exited):
+                    log_event("ERROR", "media-subprocess", f"{label} exited during playback", details={
+                        "source": _diagnostic_source(item.source_url), "engine": item.engine,
+                        "exit_code": rc, "stderr_tail": stderr_buf.decode("utf-8", errors="replace")[-6000:],
+                    })
                 self._untrack_proc(proc)
                 if log_path:
                     with suppress(OSError):
@@ -2313,16 +2367,27 @@ class SageMediaManager:
             except HTTPException as exc:
                 last_status = exc.status_code
                 errors.append(str(exc.detail))
+                log_event("ERROR", "media-stream", "Playback engine failed", details={
+                    "source": _diagnostic_source(item.source_url), "engine": mode,
+                    "status": exc.status_code, "error": exc.detail,
+                })
                 # Don't retry Range-unsatisfiable 416 via transcode/mpv.
                 if exc.status_code == 416:
                     raise
             except RuntimeError as exc:
                 last_status = 502
                 errors.append(str(exc))
+                log_exception("media-stream", "Playback engine failed before streaming", exc, details={
+                    "source": _diagnostic_source(item.source_url), "engine": mode,
+                })
 
         if prior_err and prior_err not in errors:
             errors.insert(0, prior_err)
         summary = " | ".join(errors) if errors else "Unsupported media item."
+        log_event("ERROR", "media-stream", "All playback routes failed", details={
+            "source": _diagnostic_source(item.source_url), "attempted_modes": modes,
+            "http_status": last_status, "errors": errors, "prior_error": prior_err,
+        })
         with self._lock:
             item.last_error = summary
             if not mode_override:
@@ -2394,8 +2459,10 @@ def register_channel_routes(
                 width=body.width,
             )
         except ValueError as exc:
+            log_event("WARNING", "reader", "Reader rejected URL", details={"url": _diagnostic_source(body.url), "error": exc})
             raise HTTPException(status_code=400, detail=str(exc))
         except RuntimeError as exc:
+            log_exception("reader", "Reader fetch failed", exc, details={"url": _diagnostic_source(body.url)})
             raise HTTPException(status_code=502, detail=str(exc))
         if body.broadcast:
             broadcast_fn({"type": "reader_page", "page": page})
@@ -2410,6 +2477,10 @@ def register_channel_routes(
     @router.post("/api/browser/media/load")
     async def media_load(request: Request, body: MediaLoadRequest):
         require_access(request)
+        log_event("INFO", "media", "Media load requested", details={
+            "source": _diagnostic_source(body.url), "engine_preference": body.engine,
+            "fetch_transcript": body.fetch_transcript,
+        })
         try:
             item_pub = await asyncio.to_thread(
                 media.load_blocking,
@@ -2418,11 +2489,19 @@ def register_channel_routes(
                 engine=body.engine,
             )
         except ValueError as exc:
+            log_event("WARNING", "media", "Media URL rejected", details={"source": _diagnostic_source(body.url), "error": exc})
             raise HTTPException(status_code=400, detail=str(exc))
         except NotMediaError as exc:
+            log_event("WARNING", "media", "Input is not playable media", details={"source": _diagnostic_source(body.url), "error": exc})
             raise HTTPException(status_code=415, detail=str(exc))
         except RuntimeError as exc:
+            log_exception("media", "Media resolution failed", exc, details={"source": _diagnostic_source(body.url), "engine_preference": body.engine})
             raise HTTPException(status_code=503, detail=str(exc))
+        log_event("INFO", "media", "Media resolved", details={
+            "source": _diagnostic_source(body.url), "title": item_pub.get("title"),
+            "engine": item_pub.get("engine"), "mode": item_pub.get("kind"),
+            "fallback_remaining": item_pub.get("fallback_remaining"),
+        })
         payload = {"item": item_pub, "state": media.state(enabled=True)}
         if body.broadcast:
             broadcast_fn({"type": "media_load", "item": item_pub})

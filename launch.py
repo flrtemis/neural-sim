@@ -31,6 +31,8 @@ import webbrowser
 from pathlib import Path
 from typing import Optional, Tuple
 
+import diagnostics
+
 VERSION = "3.0.0"
 IS_FROZEN = bool(getattr(sys, "frozen", False))
 ROOT_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).parent)).resolve()
@@ -189,6 +191,7 @@ def normalize_model_paths(config: dict) -> None:
 
 def main() -> None:
     _configure_stdio()
+    diagnostics.configure_diagnostics(Path.home() / ".neural-sim" / "artemis-diagnostics.log")
 
     parser = argparse.ArgumentParser(description="ARTEMIS v3 — 3D Command Center & Neural-Sim Observatory")
     parser.add_argument("--version", action="version", version=f"ARTEMIS {VERSION} (Neural-Sim)")
@@ -228,7 +231,8 @@ def main() -> None:
             except EOFError:
                 pass
         raise
-    except Exception:
+    except Exception as exc:
+        diagnostics.log_exception("launcher", "Fatal startup/runtime exception", exc)
         traceback.print_exc()
         if IS_FROZEN and open_browser and sys.stdin is not None and sys.stdin.isatty():
             try:
@@ -274,6 +278,14 @@ def _run(args: argparse.Namespace, open_browser: bool) -> None:
         host = config["server"].get("host", "0.0.0.0")
     if args.data_dir:
         config["server"]["data_dir"] = args.data_dir
+    from persistence import resolve_data_dir
+    data_dir = resolve_data_dir(
+        config_data_dir=str(config["server"].get("data_dir", "") or ""),
+        exe_dir=EXE_DIR,
+        is_frozen=IS_FROZEN,
+    )
+    diagnostics_path = diagnostics.configure_diagnostics(data_dir / "artemis-diagnostics.log")
+    diagnostics.log_event("INFO", "startup", "Diagnostic capture active", details={"log_file": diagnostics_path})
     if args.cors_origin:
         existing_cors = list(config["server"].get("cors_origins") or [])
         config["server"]["cors_origins"] = existing_cors + list(args.cors_origin)
@@ -383,6 +395,7 @@ def _run(args: argparse.Namespace, open_browser: bool) -> None:
     print(f"  3D Lab  : http://{display_host}:{port}/3d")
     print(f"  Audio   : http://{display_host}:{port}/audio-dream-lab")
     print(f"  Data    : {get_data_dir()}")
+    print(f"  Logs    : {diagnostics.diagnostics_path()}")
     if IS_FROZEN and host == "127.0.0.1":
         print("  Tip     : Pass --host 0.0.0.0 to accept LAN/WSL connections (or --cors-origin <url>)")
     print("  Stop    : Press Ctrl+C, click Quit in the web bar, or close this window")

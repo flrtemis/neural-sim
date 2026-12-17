@@ -45,6 +45,8 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 import websockets
+
+from diagnostics import log_event, log_exception
 from fastapi import APIRouter, FastAPI, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
@@ -1651,11 +1653,20 @@ def create_browser_router(
         if upstream is not None:
             raw = body.model_dump_json().encode("utf-8") if body else b"{}"
             return await _proxy(request, "/api/browser/start", "POST", raw)
+        log_event("INFO", "web-browser", "Embedded browser start requested", details={"initial_url": (body.url or "")[:400] if body else ""})
         try:
-            return JSONResponse(await manager.start(body.url if body else None))
+            state = await manager.start(body.url if body else None)
+            log_event("INFO", "web-browser", "Embedded browser started", details={"engine": state.get("engine_name"), "url": state.get("url")})
+            return JSONResponse(state)
         except ValueError as exc:
+            log_event("WARNING", "web-browser", "Browser start URL rejected", details={"error": exc})
             raise HTTPException(status_code=400, detail=str(exc))
         except RuntimeError as exc:
+            log_exception("web-browser", "Embedded browser failed to start", exc, details={
+                "binary": manager._binary.path if manager._binary else None,
+                "stderr_tail": manager._stderr_tail[-12:],
+                "profile_dir": manager.profile_dir,
+            })
             raise HTTPException(status_code=503, detail=str(exc))
 
     @router.post("/api/browser/stop")
@@ -1673,10 +1684,13 @@ def create_browser_router(
         try:
             return JSONResponse(await manager.navigate(body.url))
         except ValueError as exc:
+            log_event("WARNING", "web-browser", "Navigation URL rejected", details={"error": exc})
             raise HTTPException(status_code=400, detail=str(exc))
         except asyncio.TimeoutError as exc:
+            log_exception("web-browser", "Navigation timed out", exc, details={"url": body.url[:400], "stderr_tail": manager._stderr_tail[-8:]})
             raise HTTPException(status_code=504, detail=str(exc) or "Sage's browser navigation timed out.")
         except RuntimeError as exc:
+            log_exception("web-browser", "Navigation failed", exc, details={"url": body.url[:400], "stderr_tail": manager._stderr_tail[-8:]})
             raise HTTPException(status_code=503, detail=str(exc))
 
     @router.post("/api/browser/home")

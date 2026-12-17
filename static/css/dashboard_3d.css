@@ -958,6 +958,7 @@ body.sage-browser-open #dataset-upload-btn{opacity:0!important;pointer-events:no
 .sb-pill-btn.active{background:rgba(110,168,254,.22);border-color:rgba(110,168,254,.55);color:#fff}
 .sb-pill-btn.sb-close{background:rgba(255,255,255,.05);border-color:rgba(255,255,255,.16)}
 .sb-pill-btn.sb-close:hover{background:rgba(232,104,104,.22);border-color:rgba(232,104,104,.55)}
+a.sb-pill-btn{display:inline-flex;align-items:center;text-decoration:none}
 
 #sb-url-form{
   flex:1;min-width:120px;display:flex;align-items:center;gap:8px;height:32px;

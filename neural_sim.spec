@@ -52,6 +52,7 @@ hiddenimports = [
     "email.mime.multipart",
     "bio_model",
     "corpora",
+    "diagnostics",
     "dataset_analyzer",
     "galaxy_local",
     "metrics",

@@ -1,4 +1,7 @@
 import * as THREE from 'three';
+import { installClientDiagnostics } from '/static/js/diagnostics.js';
+
+installClientDiagnostics();
 import { PointerLockControls } from 'three/addons/controls/PointerLockControls.js';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';

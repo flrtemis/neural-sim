@@ -98,6 +98,7 @@ from persistence import (
 )
 from sage_browser import SageBrowserManager, create_browser_router
 from self_modify import SelfModificationEngine
+from diagnostics import configure_diagnostics, diagnostics_path, log_event, log_exception, read_diagnostics_tail, record_client_error
 
 
 # ---------------------------------------------------------------------------
@@ -554,7 +555,10 @@ async def lifespan(_app: FastAPI):
     global _ambient_task
     ensure_default_components()
     reload_persistence()
+    if not os.environ.get("PYTEST_CURRENT_TEST"):
+        configure_diagnostics(get_data_dir() / "artemis-diagnostics.log")
     _ambient_task = asyncio.create_task(_ambient_bio_loop())
+    log_event("INFO", "startup", "ARTEMIS Command Center ready", details={"version": "3.0.0", "log_file": diagnostics_path()})
     print("[server] Neural-Sim v2 Observatory ready")
     try:
         yield
@@ -586,6 +590,7 @@ async def _origin_and_cors_middleware(request: Request, call_next):
 
     if request.method == "OPTIONS" and origin:
         if not allowed:
+            log_event("WARNING", "http", "Cross-origin preflight rejected", details={"method": request.method, "path": request.url.path})
             return JSONResponse({"detail": "Cross-origin preflight blocked."}, status_code=403)
         return Response(
             status_code=204,
@@ -598,6 +603,7 @@ async def _origin_and_cors_middleware(request: Request, call_next):
         )
 
     if origin and not allowed and request.method in ("POST", "PUT", "DELETE", "PATCH"):
+        log_event("WARNING", "http", "Cross-origin request rejected", details={"method": request.method, "path": request.url.path})
         return JSONResponse(
             {
                 "detail": (
@@ -608,7 +614,18 @@ async def _origin_and_cors_middleware(request: Request, call_next):
             status_code=403,
         )
 
-    response = await call_next(request)
+    try:
+        response = await call_next(request)
+    except Exception as exc:
+        log_exception("http", "Unhandled request exception", exc, details={"method": request.method, "path": request.url.path})
+        raise
+    if response.status_code >= 400 and not request.url.path.startswith("/static/"):
+        log_event(
+            "WARNING" if response.status_code < 500 else "ERROR",
+            "http",
+            "Request returned an error status",
+            details={"method": request.method, "path": request.url.path, "status": response.status_code},
+        )
     if origin and allowed:
         response.headers["Access-Control-Allow-Origin"] = origin
         response.headers["Vary"] = "Origin"
@@ -620,6 +637,49 @@ async def _origin_and_cors_middleware(request: Request, call_next):
         response.headers.setdefault("Cache-Control", "no-cache")
         response.headers.setdefault("Permissions-Policy", "gamepad=*")
     return response
+
+@app.get("/api/diagnostics")
+async def diagnostics_info(request: Request):
+    if not _local_scan_enabled() or not _is_loopback_request(request):
+        raise HTTPException(status_code=403, detail="Diagnostic logs are restricted to local loopback sessions.")
+    path = diagnostics_path() or (get_data_dir() / "artemis-diagnostics.log")
+    return _safe_json_response({"path": str(path), "download_url": "/api/diagnostics/download"})
+
+
+@app.get("/api/diagnostics/recent")
+async def diagnostics_recent(request: Request, lines: int = Query(default=100, ge=1, le=200)):
+    if not _local_scan_enabled() or not _is_loopback_request(request):
+        raise HTTPException(status_code=403, detail="Diagnostic logs are restricted to local loopback sessions.")
+    return _safe_json_response({"lines": read_diagnostics_tail(max_lines=lines), "log_file": "artemis-diagnostics.log"})
+
+
+@app.get("/api/diagnostics/download")
+async def diagnostics_download(request: Request):
+    if not _local_scan_enabled() or not _is_loopback_request(request):
+        raise HTTPException(status_code=403, detail="Diagnostic logs are restricted to local loopback sessions.")
+    path = diagnostics_path() or (get_data_dir() / "artemis-diagnostics.log")
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="Diagnostic log is not available yet.")
+    return FileResponse(str(path), media_type="text/plain; charset=utf-8", filename="artemis-diagnostics.log", headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/diagnostics/event")
+async def diagnostics_event(request: Request):
+    if not _local_scan_enabled() or not _is_loopback_request(request):
+        raise HTTPException(status_code=403, detail="Diagnostic reporting is restricted to local loopback sessions.")
+    try:
+        if int(request.headers.get("content-length", "0") or "0") > 16_384:
+            raise HTTPException(status_code=413, detail="Diagnostic event is too large.")
+        payload = await request.json()
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Expected a JSON diagnostic event.") from exc
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Expected a JSON object diagnostic event.")
+    record_client_error(payload)
+    return _safe_json_response({"ok": True})
+
 
 if STATIC_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")

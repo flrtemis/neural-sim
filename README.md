@@ -70,6 +70,7 @@ python launch.py --backend torch --model /path/to/Qwen3-8B
   Artemis.exe --version
   ```
   You can also drop a custom `config.yaml` next to `Artemis.exe` to override the bundled defaults without rebuilding, or set `NEURAL_SIM_NO_BROWSER=1`.
+- **Diagnostics (one file for support):** All launcher/Uvicorn console output is appended as it is written to `<Data folder>/artemis-diagnostics.log` (the CLI prints the exact path). The Sage monitor toolbar's **Diagnostics** button downloads that same file. Local-only endpoints expose the log path at `/api/diagnostics`, a bounded recent tail at `/api/diagnostics/recent`, and browser-side JavaScript errors/unhandled rejections are included alongside backend, HTTP, browser, yt-dlp, ffmpeg, and mpv playback failures. Signed URL query values are redacted. Share the downloaded text file when reporting an issue.
 - **Direct download (no GitHub account, no unzipping, never expires):** Download **`Artemis.exe`** directly from the [latest GitHub Release](https://github.com/flrtemis/neural-sim/releases/latest) ([1-click download](https://github.com/flrtemis/neural-sim/releases/latest/download/Artemis.exe)). *(Because it is free and unsigned, Windows may show a prompt — click **More info → Run anyway**.)*
 - **Build locally on Windows (from source):**
   ```bat
