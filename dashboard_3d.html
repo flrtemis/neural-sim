@@ -474,7 +474,7 @@
     <button type="button" id="sb-home" class="sb-icon-btn" title="Home" aria-label="Home">⌂</button>
   </div>
   <div class="sb-channels" role="tablist" aria-label="Monitor input channel">
-    <button type="button" id="sb-ch-media" class="sb-ch-btn" data-ch="media" role="tab" aria-selected="true" title="Media input: YouTube (yt-dlp), direct URLs, local video/audio, or live Test Signal with 3D spatial sound">Media</button>
+    <button type="button" id="sb-ch-media" class="sb-ch-btn" data-ch="media" role="tab" aria-selected="true" title="Media input: dynamic yt-dlp / ffmpeg / mpv playback for YouTube, HLS/DASH, direct URLs, local files, or Test Signal with 3D spatial sound">Media</button>
     <button type="button" id="sb-ch-reader" class="sb-ch-btn" data-ch="reader" role="tab" aria-selected="false" title="Reader input: lynx or built-in lightweight text browser (&lt;1 MB RAM)">Reader</button>
     <button type="button" id="sb-ch-web" class="sb-ch-btn" data-ch="web" role="tab" aria-selected="false" title="Web input: full isolated Edge/Chromium browser (lazy-started)">Web</button>
   </div>
@@ -489,7 +489,7 @@
     <button type="button" id="sb-power-btn" class="sb-icon-btn" title="Wake browser" aria-label="Toggle power or open in Web">⏻</button>
     <button type="button" id="sb-close-btn" class="sb-pill-btn sb-close" title="Step back from monitor (ESC)">Step Back</button>
   </div>
-  <input type="file" id="sb-media-file" accept="video/*,audio/*,.mp4,.webm,.mkv,.mov,.ogg,.mp3,.wav,.m4a,.flac,.aac,.opus" hidden>
+  <input type="file" id="sb-media-file" accept="video/*,audio/*,.mp4,.m4v,.webm,.mkv,.mov,.avi,.ts,.m2ts,.flv,.wmv,.wma,.ogg,.ogv,.mp3,.wav,.m4a,.flac,.aac,.opus,.aiff,.alac,.m3u8" hidden>
 </div>
 
 <div id="sage-browser-media-bar" role="group" aria-label="Media Playback Controls">
@@ -499,6 +499,7 @@
   <span id="sb-m-dur" class="sb-m-time">0:00</span>
   <button type="button" id="sb-m-mute" class="sb-icon-btn" title="Mute / Unmute (M)" aria-label="Mute">🔊</button>
   <input type="range" id="sb-m-vol" class="sb-vol" min="0" max="1" step="0.02" value="0.72" aria-label="Volume">
+  <button type="button" id="sb-m-engine" class="sb-pill-btn" title="Cycle preferred media playback engine (Auto → FFmpeg → mpv → Stream)">AUTO</button>
   <button type="button" id="sb-m-spatial" class="sb-pill-btn active" title="Toggle 3D positional audio anchored to the wall monitor">3D</button>
   <button type="button" id="sb-m-snap" class="sb-icon-btn" title="Capture still frame for Sage" aria-label="Capture frame">📷</button>
   <button type="button" id="sb-m-file" class="sb-icon-btn" title="Open local video or audio file" aria-label="Open local file">📂</button>

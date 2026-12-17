@@ -11,10 +11,13 @@ browser engine for every task:
      - Direct http(s):// media URLs proxy through the same-origin stream endpoint
        so Three.js ``VideoTexture``, ``ctx.drawImage`` still-frame snapshots for
        Sage, and Web Audio 3D spatial sound never hit CORS taint.
-     - YouTube (and yt-dlp-supported URLs / ``ytsearch:`` queries) resolve via
-       optional auto-detected ``yt-dlp`` (plus optional ``ffmpeg`` remuxing for
-       split adaptive streams or MKV/AVI), and extract readable captions/transcripts
-       so Sage can read a video without processing 60 fps.
+     - YouTube (and yt-dlp-supported URLs / ``ytsearch:`` queries) and HLS/DASH
+       streams (``.m3u8`` / ``.mpd``) resolve dynamically using whichever optional
+       tools are installed on the host: ``yt-dlp`` + ``ffmpeg`` (lossless ``-c copy``
+       remux or H.264/AAC fragmented-MP4 transcode), ``mpv`` (encoding-mode pipe
+       with ``ytdl_hook``), or direct progressive HTTP proxy — with first-chunk
+       startup verification, server-side seek (``?t=``), automatic fallback across
+       engines, and caption/transcript extraction for Sage.
      - 0 idle RAM: no browser engine or persistent player runs when idle.
 
   2. READER channel (``lynx`` or built-in stdlib HTML-to-text browser):
@@ -41,6 +44,7 @@ import secrets
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -51,7 +55,7 @@ from contextlib import suppress
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
@@ -67,13 +71,37 @@ _USER_AGENT = "SageMonitor/2.0 (+https://github.com/flrtemis/neural-sim)"
 
 _DIRECT_VIDEO_EXTS = frozenset({".mp4", ".m4v", ".webm", ".ogv", ".mov"})
 _DIRECT_AUDIO_EXTS = frozenset({".mp3", ".wav", ".ogg", ".opus", ".m4a", ".flac", ".aac"})
-_REMUX_VIDEO_EXTS = frozenset({".mkv", ".avi", ".ts", ".m2ts", ".flv"})
-_ALL_MEDIA_EXTS = _DIRECT_VIDEO_EXTS | _DIRECT_AUDIO_EXTS | _REMUX_VIDEO_EXTS
+_REMUX_VIDEO_EXTS = frozenset({
+    ".mkv", ".avi", ".ts", ".m2ts", ".flv", ".wmv", ".wma",
+    ".m4b", ".alac", ".aiff", ".mpg", ".mpeg", ".3gp", ".vob", ".rmvb",
+})
+_STREAM_MANIFEST_EXTS = frozenset({".m3u8", ".mpd"})
+_ALL_MEDIA_EXTS = _DIRECT_VIDEO_EXTS | _DIRECT_AUDIO_EXTS | _REMUX_VIDEO_EXTS | _STREAM_MANIFEST_EXTS
+
+_MANIFEST_MIMES = frozenset({
+    "application/vnd.apple.mpegurl",
+    "application/x-mpegurl",
+    "audio/mpegurl",
+    "audio/x-mpegurl",
+    "application/dash+xml",
+})
+
+_MANIFEST_PROTOCOLS = frozenset({
+    "m3u8", "m3u8_native", "m3u8_frag_urls",
+    "http_dash_segments", "dash", "rtmp", "rtmps", "rtsp", "rtsps", "mms", "mmsh",
+})
 
 _YTDLP_HOST_RE = re.compile(
-    r"(?:^|\.)(youtube\.com|youtu\.be|youtube-nocookie\.com|vimeo\.com|twitch\.tv|soundcloud\.com|dailymotion\.com|bilibili\.com|bandcamp\.com)$",
+    r"(?:^|\.)(youtube\.com|youtu\.be|youtube-nocookie\.com|vimeo\.com|twitch\.tv|"
+    r"soundcloud\.com|dailymotion\.com|bilibili\.com|bandcamp\.com|"
+    r"rumble\.com|odysee\.com|kick\.com|mixcloud\.com|tiktok\.com)$",
     re.IGNORECASE,
 )
+
+_MEDIA_MODES = frozenset({
+    "file", "remote", "ffmpeg_mux", "ffmpeg_remux", "ffmpeg_file", "ffmpeg_transcode", "mpv_pipe",
+})
+_ENGINE_PREFS = frozenset({"auto", "stream", "ffmpeg", "mpv"})
 
 _MIME_OVERRIDES = {
     ".mp4": "video/mp4",
@@ -121,7 +149,7 @@ def _win_no_window_flags() -> int:
     return 0
 
 
-def _subprocess_env_for_url(url: str) -> Dict[str, str]:
+def _subprocess_env_for_url(url: str, tools: Optional[Dict[str, Optional[str]]] = None) -> Dict[str, str]:
     env = dict(os.environ)
     if _is_loopback_url(url):
         existing = env.get("NO_PROXY") or env.get("no_proxy") or ""
@@ -132,7 +160,37 @@ def _subprocess_env_for_url(url: str) -> Dict[str, str]:
         joined = ",".join(parts)
         env["NO_PROXY"] = joined
         env["no_proxy"] = joined
+    if tools:
+        extra_dirs: List[str] = []
+        for key in ("ytdlp", "ffmpeg", "mpv"):
+            ref = tools.get(key)
+            if not ref or ref.endswith(" -m yt_dlp"):
+                continue
+            parent = str(Path(ref).parent)
+            if parent and parent not in extra_dirs:
+                extra_dirs.append(parent)
+        if extra_dirs:
+            cur_path = env.get("PATH") or ""
+            sep = os.pathsep
+            existing_parts = cur_path.split(sep) if cur_path else []
+            prefix = [d for d in extra_dirs if d not in existing_parts]
+            if prefix:
+                env["PATH"] = sep.join(prefix + existing_parts)
     return env
+
+
+_WINGET_PKG_PREFIXES = {
+    "mpv": ("mpv", "shinchiro.mpv", "zhongfly.mpv", "stax76.mpv"),
+    "yt-dlp": ("yt-dlp",),
+    "ffmpeg": ("gyan.ffmpeg", "btbn.ffmpeg", "ffmpeg"),
+    "lynx": ("lynx",),
+}
+
+
+def _app_search_dirs() -> List[Path]:
+    """Check the folder containing Artemis.exe (or source repo) plus bin/ & tools/."""
+    base = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
+    return [d for d in (base, base / "tools", base / "bin") if d.is_dir()]
 
 
 def _extra_win_search_dirs() -> List[Path]:
@@ -140,43 +198,126 @@ def _extra_win_search_dirs() -> List[Path]:
         return []
     dirs: List[Path] = []
     lad = os.environ.get("LOCALAPPDATA", "")
+    ad = os.environ.get("APPDATA", "")
     up = os.environ.get("USERPROFILE", "")
     pd = os.environ.get("PROGRAMDATA", "")
+    pf = os.environ.get("PROGRAMFILES", "")
     if lad:
-        dirs.append(Path(lad) / "Microsoft" / "WinGet" / "Links")
+        dirs.extend([
+            Path(lad) / "Microsoft" / "WinGet" / "Links",
+            Path(lad) / "Programs" / "mpv.net",
+            Path(lad) / "Programs" / "mpv",
+        ])
+        py_root = Path(lad) / "Programs" / "Python"
+        if py_root.is_dir():
+            with suppress(OSError):
+                for child in sorted(py_root.iterdir(), reverse=True):
+                    sc = child / "Scripts"
+                    if sc.is_dir():
+                        dirs.append(sc)
+    if ad:
+        py_user = Path(ad) / "Python"
+        if py_user.is_dir():
+            with suppress(OSError):
+                for child in sorted(py_user.iterdir(), reverse=True):
+                    sc = child / "Scripts"
+                    if sc.is_dir():
+                        dirs.append(sc)
+    if pf:
+        dirs.extend([
+            Path(pf) / "mpv.net",
+            Path(pf) / "mpv",
+            Path(pf) / "ffmpeg" / "bin",
+            Path(pf) / "yt-dlp",
+        ])
     if up:
-        dirs.append(Path(up) / "scoop" / "shims")
+        dirs.extend([
+            Path(up) / "scoop" / "shims",
+            Path(up) / "scoop" / "apps" / "mpv" / "current",
+            Path(up) / "scoop" / "apps" / "ffmpeg" / "current" / "bin",
+            Path(up) / "scoop" / "apps" / "yt-dlp" / "current",
+        ])
     if pd:
         dirs.append(Path(pd) / "chocolatey" / "bin")
-    dirs.extend([Path(r"C:\mpv"), Path(r"C:\ffmpeg\bin")])
+    dirs.extend([Path(r"C:\mpv"), Path(r"C:\ffmpeg\bin"), Path(r"C:\yt-dlp")])
     return [d for d in dirs if d.is_dir()]
+
+
+def _search_winget_packages(name: str, exe_name: str) -> Optional[str]:
+    """Bounded shallow scan under WinGet\\Packages when a tool isn't in Links/PATH."""
+    if sys.platform != "win32":
+        return None
+    lad = os.environ.get("LOCALAPPDATA", "")
+    if not lad:
+        return None
+    pkgs = Path(lad) / "Microsoft" / "WinGet" / "Packages"
+    if not pkgs.is_dir():
+        return None
+    prefixes = _WINGET_PKG_PREFIXES.get(name, (name.lower(),))
+    try:
+        for pkg in sorted(pkgs.iterdir(), reverse=True):
+            if not pkg.is_dir():
+                continue
+            low = pkg.name.lower()
+            if not any(low.startswith(p) for p in prefixes):
+                continue
+            for rel in (exe_name, f"bin/{exe_name}"):
+                cand = pkg / rel
+                if cand.is_file():
+                    return str(cand)
+            # One extra nested level for versioned zip folders (e.g. ffmpeg-7.x-full_build/bin)
+            with suppress(OSError):
+                for sub in pkg.iterdir():
+                    if not sub.is_dir():
+                        continue
+                    for rel in (exe_name, f"bin/{exe_name}"):
+                        cand = sub / rel
+                        if cand.is_file():
+                            return str(cand)
+    except OSError:
+        return None
+    return None
+
+
+def _prefer_exe_over_com(found: str, name: str) -> str:
+    """On Windows, prefer mpv.exe over mpv.com so terminating the process reaps mpv directly."""
+    if sys.platform == "win32" and name == "mpv" and found.lower().endswith(".com"):
+        sib = Path(found).with_suffix(".exe")
+        if sib.is_file():
+            return str(sib)
+    return found
 
 
 def _find_cli(name: str, env_var: str, sibling_dirs: Optional[List[Path]] = None) -> Optional[str]:
     override = (os.environ.get(env_var) or "").strip()
     if override and Path(override).is_file():
-        return str(Path(override).resolve())
+        return _prefer_exe_over_com(str(Path(override).resolve()), name)
+    exe_name = f"{name}.exe" if sys.platform == "win32" else name
+    for d in _app_search_dirs():
+        cand = d / exe_name
+        if cand.is_file():
+            return _prefer_exe_over_com(str(cand), name)
     found = shutil.which(name)
     if found:
-        return found
-    exe_name = f"{name}.exe" if sys.platform == "win32" else name
+        return _prefer_exe_over_com(found, name)
     for d in list(sibling_dirs or []) + _extra_win_search_dirs():
         cand = d / exe_name
         if cand.is_file():
-            return str(cand)
-    return None
+            return _prefer_exe_over_com(str(cand), name)
+    return _search_winget_packages(name, exe_name)
 
 
 def discover_media_tools() -> Dict[str, Optional[str]]:
     """Auto-detect optional companion CLI tools (mpv, yt-dlp, ffmpeg, lynx)."""
     mpv = _find_cli("mpv", "SAGE_MPV_BIN")
     mpv_dirs = [Path(mpv).parent] if mpv else []
-    ytdlp = _find_cli("yt-dlp", "SAGE_YTDLP_BIN", sibling_dirs=mpv_dirs)
+    ffmpeg = _find_cli("ffmpeg", "SAGE_FFMPEG_BIN", sibling_dirs=mpv_dirs)
+    ffmpeg_dirs = [Path(ffmpeg).parent] if ffmpeg else []
+    ytdlp = _find_cli("yt-dlp", "SAGE_YTDLP_BIN", sibling_dirs=mpv_dirs + ffmpeg_dirs)
     if ytdlp is None and not getattr(sys, "frozen", False):
         with suppress(Exception):
             if importlib.util.find_spec("yt_dlp") is not None:
                 ytdlp = f"{sys.executable} -m yt_dlp"
-    ffmpeg = _find_cli("ffmpeg", "SAGE_FFMPEG_BIN", sibling_dirs=mpv_dirs)
     lynx = _find_cli("lynx", "SAGE_LYNX_BIN")
     return {
         "ytdlp": ytdlp,
@@ -408,8 +549,9 @@ def _reader_home_page(base_origin: str = "http://127.0.0.1:7860") -> Dict[str, A
         "Lightweight terminal/text browser built straight into the 3D Command Center.\n"
         "Zero browser processes, <1 MB RAM, and instant numbered links for Sage.\n\n"
         "## Three Switchable Inputs\n\n"
-        "  • MEDIA  — YouTube (via yt-dlp), direct video/audio URLs, local files,\n"
-        "             or the built-in 60 fps Test Signal with 3D spatial sound.\n"
+        "  • MEDIA  — Dynamically picks direct stream, yt-dlp + ffmpeg, or mpv\n"
+        "             for YouTube, HLS/DASH, direct URLs, or local files (plus the\n"
+        "             built-in 60 fps Test Signal with 3D spatial sound).\n"
         "  • READER — Uses lynx if installed, otherwise the built-in HTML reader.\n"
         "             Click any [N] link on screen, or press its number.\n"
         "  • WEB    — Full isolated Edge/Chromium engine (lazy-started only when\n"
@@ -684,10 +826,360 @@ def _parse_range_header(header: Optional[str], total: int) -> Optional[Tuple[int
     return start, end
 
 
+class NotMediaError(RuntimeError):
+    """Raised when a URL points to non-media content (e.g. a regular HTML page)."""
+
+
+def _is_manifest_url_or_proto(url: str, protocol: str = "") -> bool:
+    proto = (protocol or "").strip().lower()
+    if proto in _MANIFEST_PROTOCOLS or "m3u8" in proto or proto.startswith(("rtmp", "rtsp", "mms")):
+        return True
+    try:
+        ext = Path(urllib.parse.unquote(urllib.parse.urlparse(url).path)).suffix.lower()
+    except Exception:
+        ext = ""
+    return ext in _STREAM_MANIFEST_EXTS
+
+
+def _clean_headers(raw: Any) -> Dict[str, str]:
+    if not isinstance(raw, dict):
+        return {}
+    return {
+        str(k): str(v)
+        for k, v in raw.items()
+        if isinstance(k, str) and isinstance(v, str) and k.strip() and "\r" not in k and "\n" not in k and "\r" not in v and "\n" not in v
+    }
+
+
+def _format_ffmpeg_headers(headers: Dict[str, str]) -> str:
+    """Format HTTP headers as CRLF-terminated lines for FFmpeg's -headers option."""
+    lines: List[str] = []
+    for k, v in headers.items():
+        if k.lower() in ("host", "range", "accept-encoding", "user-agent"):
+            continue
+        lines.append(f"{k}: {v}\r\n")
+    return "".join(lines)
+
+
+def _codec_pair_container(vcodec: str, acodec: str) -> Optional[str]:
+    """Return 'mp4' or 'webm' if the codec pair remuxes cleanly for browsers via -c copy."""
+    v = (vcodec or "").lower()
+    a = (acodec or "").lower()
+    is_h264 = v.startswith(("avc1", "avc3", "h264"))
+    is_vp = v.startswith(("vp9", "vp09", "vp8"))
+    is_aac_mp3 = a in ("", "none") or a.startswith(("mp4a", "aac", "mp3"))
+    is_opus_vorbis = a in ("", "none") or a.startswith(("opus", "vorbis"))
+    if is_h264 and is_aac_mp3:
+        return "mp4"
+    if is_vp and is_opus_vorbis:
+        return "webm"
+    return None
+
+
+def _is_browser_safe_single(vcodec: str, acodec: str, ext: str) -> bool:
+    v = (vcodec or "").lower()
+    a = (acodec or "").lower()
+    e = (ext or "").lower()
+    if e not in (_DIRECT_VIDEO_EXTS | _DIRECT_AUDIO_EXTS):
+        return False
+    # If yt-dlp omits codec strings ("none" or ""), trust the container extension first.
+    v_ok = v in ("", "none") or v.startswith(("avc1", "avc3", "h264", "vp9", "vp09", "vp8", "av01", "theora"))
+    a_ok = a in ("", "none") or a.startswith(("mp4a", "aac", "mp3", "opus", "vorbis", "flac", "pcm"))
+    return v_ok and a_ok
+
+
+def _engine_label_for_mode(mode: str, *, resolved_via_ytdlp: bool = False) -> str:
+    if mode == "mpv_pipe":
+        return "yt-dlp+mpv" if resolved_via_ytdlp else "mpv"
+    if mode == "ffmpeg_mux":
+        return "yt-dlp+ffmpeg" if resolved_via_ytdlp else "ffmpeg"
+    if mode == "ffmpeg_remux":
+        return "yt-dlp+ffmpeg" if resolved_via_ytdlp else "ffmpeg"
+    if mode == "ffmpeg_transcode":
+        return "ffmpeg (transcode)"
+    if mode == "ffmpeg_file":
+        return "ffmpeg"
+    if mode == "file":
+        return "file"
+    if mode == "remote":
+        return "yt-dlp" if resolved_via_ytdlp else "stream"
+    return mode
+
+
+def _normalize_engine_pref(raw: Optional[str]) -> str:
+    val = (raw or os.environ.get("SAGE_MEDIA_ENGINE") or "auto").strip().lower()
+    return val if val in _ENGINE_PREFS else "auto"
+
+
+def _build_ffmpeg_cmd(
+    ffmpeg_bin: str,
+    item: "MediaItem",
+    mode: str,
+    *,
+    start_sec: float = 0.0,
+) -> Tuple[List[str], str]:
+    """Construct an FFmpeg command streaming fragmented MP4 or WebM to pipe:1."""
+    cmd = [ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-nostdin"]
+
+    def _add_http_input(url: str, headers: Dict[str, str]) -> None:
+        is_http = url.lower().startswith(("http://", "https://"))
+        if is_http:
+            if not _is_manifest_url_or_proto(url, item.protocol):
+                cmd.extend(["-reconnect", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "3"])
+            ua = headers.get("User-Agent") or _USER_AGENT
+            cmd.extend(["-user_agent", ua])
+            hdr_blob = _format_ffmpeg_headers(headers)
+            if hdr_blob:
+                cmd.extend(["-headers", hdr_blob])
+        if start_sec > 0:
+            cmd.extend(["-ss", f"{start_sec:.2f}"])
+        cmd.extend(["-i", url])
+
+    if mode == "ffmpeg_mux" and item.remote_url and item.remote_audio_url:
+        _add_http_input(str(item.remote_url), item.http_headers)
+        _add_http_input(str(item.remote_audio_url), item.audio_http_headers or item.http_headers)
+        cmd.extend(["-map", "0:v:0", "-map", "1:a:0?", "-c", "copy"])
+        if item.mime == "video/webm":
+            cmd.extend(["-f", "webm", "pipe:1"])
+            return cmd, "video/webm"
+        cmd.extend(["-movflags", "frag_keyframe+empty_moov+default_base_moof", "-f", "mp4", "pipe:1"])
+        return cmd, "video/mp4"
+
+    if mode == "ffmpeg_file" and item.file_path is not None:
+        if start_sec > 0:
+            cmd.extend(["-ss", f"{start_sec:.2f}"])
+        cmd.extend(["-i", str(item.file_path)])
+        if item.is_audio_only:
+            cmd.extend(["-vn", "-c:a", "aac", "-b:a", "128k"])
+        else:
+            cmd.extend(["-c:v", "copy", "-c:a", "aac", "-b:a", "128k"])
+        cmd.extend(["-movflags", "frag_keyframe+empty_moov+default_base_moof", "-f", "mp4", "pipe:1"])
+        return cmd, "audio/mp4" if item.is_audio_only else "video/mp4"
+
+    if mode == "ffmpeg_remux":
+        src = str(item.remote_url or item.file_path or item.source_url)
+        if item.file_path is not None and not item.remote_url:
+            if start_sec > 0:
+                cmd.extend(["-ss", f"{start_sec:.2f}"])
+            cmd.extend(["-i", src])
+        else:
+            _add_http_input(src, item.http_headers)
+        cmd.extend(["-c", "copy"])
+        if item.mime == "video/webm" and not _is_manifest_url_or_proto(src, item.protocol):
+            cmd.extend(["-f", "webm", "pipe:1"])
+            return cmd, "video/webm"
+        cmd.extend(["-movflags", "frag_keyframe+empty_moov+default_base_moof", "-f", "mp4", "pipe:1"])
+        return cmd, "audio/mp4" if item.is_audio_only else "video/mp4"
+
+    # mode == "ffmpeg_transcode": universal browser-safe H.264 + AAC fragmented MP4
+    if item.remote_url and item.remote_audio_url:
+        _add_http_input(str(item.remote_url), item.http_headers)
+        _add_http_input(str(item.remote_audio_url), item.audio_http_headers or item.http_headers)
+        cmd.extend(["-map", "0:v:0", "-map", "1:a:0?"])
+    else:
+        src = str(item.remote_url or item.file_path or item.source_url)
+        if item.file_path is not None and not item.remote_url:
+            if start_sec > 0:
+                cmd.extend(["-ss", f"{start_sec:.2f}"])
+            cmd.extend(["-i", src])
+        else:
+            _add_http_input(src, item.http_headers)
+    if item.is_audio_only:
+        cmd.extend(["-vn", "-c:a", "aac", "-b:a", "128k"])
+    else:
+        cmd.extend([
+            "-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency",
+            "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k",
+        ])
+    cmd.extend(["-movflags", "frag_keyframe+empty_moov+default_base_moof", "-f", "mp4", "pipe:1"])
+    return cmd, "audio/mp4" if item.is_audio_only else "video/mp4"
+
+
+def _mpv_quote_val(value: str) -> str:
+    """Use mpv fixed-length quoting only when a suboption value contains special delimiters."""
+    if any(ch in value for ch in (",", '"', "'", "[", "]", " ")):
+        raw_len = len(value.encode("utf-8"))
+        return f"%{raw_len}%{value}"
+    return value
+
+
+def _build_mpv_pipe_cmd(
+    mpv_bin: str,
+    item: "MediaItem",
+    *,
+    log_path: str,
+    start_sec: float = 0.0,
+    ytdlp_bin: Optional[str] = None,
+) -> Tuple[List[str], str]:
+    """Construct an mpv encoding-mode command streaming fragmented MP4 to stdout."""
+    cmd = [
+        mpv_bin,
+        "--no-config",
+        "--no-terminal",
+        "--really-quiet",
+        "--no-osc",
+        "--no-osd-bar",
+        "--no-sub",
+        "--hwdec=no",
+        "--of=mp4",
+        "--ofopts-add=movflags=frag_keyframe+empty_moov+default_base_moof",
+        "--oac=aac",
+        "--oacopts-add=b=128k",
+        f"--log-file={log_path}",
+    ]
+    if item.is_audio_only:
+        cmd.append("--no-video")
+        out_mime = "audio/mp4"
+    else:
+        cmd.extend([
+            "--ovc=libx264",
+            "--ovcopts-add=preset=ultrafast",
+            "--ovcopts-add=tune=zerolatency",
+            "--ovcopts-add=crf=23",
+            "--vf=format=yuv420p",
+        ])
+        out_mime = "video/mp4"
+
+    if start_sec > 0:
+        cmd.append(f"--start={start_sec:.2f}")
+
+    # Prefer original page URL (via ytdl_hook) for yt-dlp sites/split streams so mpv
+    # handles adaptive video+audio, fresh headers, and manifests directly.
+    if item.file_path is not None:
+        source = str(item.file_path)
+    elif item.remote_audio_url or item.resolved_via_ytdlp or is_media_like_input(item.source_url):
+        source = str(item.source_url)
+    else:
+        source = str(item.remote_url or item.source_url)
+
+    is_direct_url = bool(item.file_path is not None or (
+        source.lower().startswith(("http://", "https://"))
+        and not _YTDLP_HOST_RE.search((urllib.parse.urlparse(source).hostname or "").lower())
+        and not item.resolved_via_ytdlp
+    ))
+    if not is_direct_url:
+        cmd.append("--ytdl=yes")
+        cmd.append("--ytdl-format=bestvideo[height<=1080]+bestaudio/best")
+        if ytdlp_bin and not ytdlp_bin.endswith(" -m yt_dlp"):
+            cmd.append(f"--script-opts-add=ytdl_hook-ytdl_path={_mpv_quote_val(ytdlp_bin)}")
+
+    ua = item.http_headers.get("User-Agent")
+    if ua and item.file_path is None:
+        cmd.append(f"--user-agent={ua}")
+    hdr_fields = [
+        f"{k}: {v}"
+        for k, v in item.http_headers.items()
+        if k.lower() not in ("host", "range", "accept-encoding", "user-agent")
+    ]
+    if hdr_fields and item.file_path is None and is_direct_url:
+        cmd.append(f"--http-header-fields-add={_mpv_quote_val(','.join(hdr_fields))}")
+
+    cmd.extend(["--o=-", "--", source])
+    return cmd, out_mime
+
+
+def _tail_text(raw: str, max_chars: int = 320) -> str:
+    lines = [ln.strip() for ln in (raw or "").replace("\r", "\n").splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    joined = " | ".join(lines[-4:])
+    return joined[-max_chars:]
+
+
+def _spawn_and_peek_stream(
+    cmd: List[str],
+    *,
+    env: Dict[str, str],
+    label: str,
+    startup_timeout: float = 18.0,
+    log_path: Optional[str] = None,
+) -> Tuple[subprocess.Popen, bytes]:
+    """Spawn a streaming subprocess and wait for its first output chunk before returning 200."""
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            creationflags=_win_no_window_flags(),
+        )
+    except OSError as exc:
+        raise RuntimeError(f"{label} could not start: {exc}") from exc
+
+    stderr_chunks: List[bytes] = []
+    stderr_len = 0
+
+    def _drain_stderr() -> None:
+        nonlocal stderr_len
+        if proc.stderr is None:
+            return
+        with suppress(Exception):
+            while True:
+                buf = proc.stderr.read(2048)
+                if not buf:
+                    break
+                if stderr_len < 16_384:
+                    stderr_chunks.append(buf)
+                    stderr_len += len(buf)
+
+    err_thread = threading.Thread(target=_drain_stderr, daemon=True)
+    err_thread.start()
+
+    timed_out = False
+
+    def _on_timeout() -> None:
+        nonlocal timed_out
+        timed_out = True
+        with suppress(Exception):
+            proc.kill()
+
+    timer = threading.Timer(startup_timeout, _on_timeout)
+    timer.daemon = True
+    timer.start()
+    first = b""
+    try:
+        assert proc.stdout is not None
+        first = proc.stdout.read(min(_STREAM_CHUNK, 16_384))
+    except Exception as exc:
+        timer.cancel()
+        with suppress(Exception):
+            proc.kill()
+        with suppress(Exception):
+            proc.wait(timeout=2.0)
+        raise RuntimeError(f"{label} stream read failed: {exc}") from exc
+    finally:
+        timer.cancel()
+
+    if not first:
+        with suppress(Exception):
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(timeout=2.0)
+        err_thread.join(timeout=1.0)
+        detail = _tail_text(b"".join(stderr_chunks).decode("utf-8", errors="replace"))
+        if not detail and log_path and Path(log_path).is_file():
+            with suppress(OSError):
+                log_txt = Path(log_path).read_text(encoding="utf-8", errors="replace")
+                err_lines = [ln for ln in log_txt.splitlines() if "error" in ln.lower() or "fail" in ln.lower() or "ytdl" in ln.lower()]
+                detail = _tail_text("\n".join(err_lines) if err_lines else log_txt)
+        if timed_out:
+            msg = f"{label} timed out after {int(startup_timeout)}s with no output"
+            if detail:
+                msg = f"{msg} ({detail})"
+            raise RuntimeError(msg)
+        rc = proc.poll()
+        if detail:
+            raise RuntimeError(f"{label} exited ({rc}): {detail}")
+        raise RuntimeError(f"{label} exited ({rc}) without producing any media bytes")
+
+    return proc, first
+
+
 @dataclass
 class MediaItem:
     token: str
-    kind: str  # "file" | "remote" | "ffmpeg_mux" | "ffmpeg_file"
+    kind: str  # "file" | "remote" | "ffmpeg_mux" | "ffmpeg_remux" | "ffmpeg_file" | "ffmpeg_transcode" | "mpv_pipe"
     source_url: str
     title: str
     mime: str
@@ -697,6 +1189,15 @@ class MediaItem:
     remote_url: Optional[str] = None
     remote_audio_url: Optional[str] = None
     http_headers: Dict[str, str] = field(default_factory=dict)
+    audio_http_headers: Dict[str, str] = field(default_factory=dict)
+    vcodec: str = ""
+    acodec: str = ""
+    protocol: str = ""
+    resolved_via_ytdlp: bool = False
+    preferred_engine: str = "auto"
+    fallback_modes: List[str] = field(default_factory=list)
+    fallback_idx: int = 0
+    last_error: str = ""
     uploader: str = ""
     duration: Optional[float] = None
     thumbnail: str = ""
@@ -705,11 +1206,21 @@ class MediaItem:
     chapters: List[Dict[str, Any]] = field(default_factory=list)
     created_at: float = field(default_factory=time.time)
 
+    @property
+    def seekable(self) -> bool:
+        return self.kind in ("file", "remote")
+
     def to_public(self) -> Dict[str, Any]:
+        remaining = max(0, len(self.fallback_modes) - self.fallback_idx)
         return {
             "token": self.token,
             "kind": self.kind,
             "engine": self.engine,
+            "preferred_engine": self.preferred_engine,
+            "seekable": self.seekable,
+            "has_fallback": remaining > 0,
+            "fallback_remaining": remaining,
+            "last_error": self.last_error,
             "source_url": self.source_url,
             "stream_url": f"/api/browser/media/stream?token={urllib.parse.quote(self.token)}",
             "title": self.title,
@@ -742,8 +1253,29 @@ class SageMediaManager:
         }
         self._snapshot: Optional[bytes] = None
         self._snapshot_ts: float = 0.0
+        self._active_procs: Set[subprocess.Popen] = set()
+
+    def _track_proc(self, proc: subprocess.Popen) -> None:
+        with self._lock:
+            self._active_procs.add(proc)
+
+    def _untrack_proc(self, proc: subprocess.Popen) -> None:
+        with self._lock:
+            self._active_procs.discard(proc)
+
+    def _stop_active_procs(self) -> None:
+        with self._lock:
+            procs = list(self._active_procs)
+            self._active_procs.clear()
+        for proc in procs:
+            with suppress(Exception):
+                if proc.poll() is None:
+                    proc.kill()
+            with suppress(Exception):
+                proc.wait(timeout=1.0)
 
     def _register(self, item: MediaItem) -> MediaItem:
+        self._stop_active_procs()
         with self._lock:
             self._items[item.token] = item
             self._items.move_to_end(item.token)
@@ -769,6 +1301,7 @@ class SageMediaManager:
             return self._items.get(self._active_token)
 
     def clear_active(self) -> Dict[str, Any]:
+        self._stop_active_procs()
         with self._lock:
             self._active_token = None
             self._playback["playing"] = False
@@ -776,6 +1309,26 @@ class SageMediaManager:
             self._playback["updated_at"] = time.time()
             self._snapshot = None
         return self.state()
+
+    def advance_fallback(self, token: str, reason: str = "") -> Tuple[bool, Optional[MediaItem]]:
+        """Switch a registered MediaItem to its next available fallback playback mode."""
+        with self._lock:
+            item = self._items.get(token)
+            if item is None:
+                return False, None
+            if reason and reason not in item.last_error:
+                item.last_error = f"{item.last_error} | {reason}".strip(" |")
+            if item.fallback_idx >= len(item.fallback_modes):
+                return False, item
+            next_mode = item.fallback_modes[item.fallback_idx]
+            item.fallback_idx += 1
+            item.kind = next_mode
+            item.engine = _engine_label_for_mode(next_mode, resolved_via_ytdlp=item.resolved_via_ytdlp)
+            if next_mode in ("ffmpeg_transcode", "mpv_pipe", "ffmpeg_file"):
+                item.mime = "audio/mp4" if item.is_audio_only else "video/mp4"
+            elif next_mode in ("ffmpeg_mux", "ffmpeg_remux") and item.mime != "video/webm":
+                item.mime = "audio/mp4" if item.is_audio_only else "video/mp4"
+            return True, item
 
     def update_playback(self, patch: Dict[str, Any]) -> Dict[str, Any]:
         with self._lock:
@@ -869,56 +1422,257 @@ class SageMediaManager:
             "elements": elements,
         }
 
-    def load_blocking(self, raw_url: str, *, fetch_transcript: bool = True) -> Dict[str, Any]:
+    @staticmethod
+    def _filter_modes(modes: List[str], tools: Dict[str, Optional[str]]) -> List[str]:
+        out: List[str] = []
+        for m in modes:
+            if m in out:
+                continue
+            if m.startswith("ffmpeg_") and not tools.get("ffmpeg"):
+                continue
+            if m == "mpv_pipe" and not tools.get("mpv"):
+                continue
+            out.append(m)
+        return out
+
+    @classmethod
+    def _apply_engine_pref(
+        cls,
+        primary: str,
+        fallbacks: List[str],
+        tools: Dict[str, Optional[str]],
+        engine_pref: str,
+        *,
+        can_use_mpv: bool = True,
+        can_use_ffmpeg: bool = True,
+        can_use_direct: bool = True,
+    ) -> Tuple[str, List[str]]:
+        pool = cls._filter_modes([primary] + fallbacks, tools)
+        if not can_use_mpv:
+            pool = [m for m in pool if m != "mpv_pipe"]
+        if not can_use_ffmpeg:
+            pool = [m for m in pool if not m.startswith("ffmpeg_")]
+        if not can_use_direct:
+            pool = [m for m in pool if m not in ("file", "remote")]
+
+        def _promote(predicate: Callable[[str], bool]) -> None:
+            front = [m for m in pool if predicate(m)]
+            rest = [m for m in pool if not predicate(m)]
+            pool[:] = front + rest
+
+        if engine_pref == "mpv":
+            if can_use_mpv and tools.get("mpv") and "mpv_pipe" not in pool:
+                pool.insert(0, "mpv_pipe")
+            else:
+                _promote(lambda m: m == "mpv_pipe")
+        elif engine_pref == "ffmpeg":
+            _promote(lambda m: m.startswith("ffmpeg_"))
+        elif engine_pref == "stream":
+            _promote(lambda m: m in ("file", "remote"))
+
+        if not pool:
+            return primary, []
+        return pool[0], pool[1:]
+
+    @staticmethod
+    def _missing_media_tools_msg(context: str) -> str:
+        return (
+            f"{context} (install yt-dlp + ffmpeg or mpv, or drop their .exe files next to Artemis.exe — "
+            "or switch to the Web tab to open it in Edge)."
+        )
+
+    def _make_mpv_fallback_item(
+        self,
+        *,
+        source_url: str,
+        title: str,
+        engine_pref: str,
+        reason: str = "",
+        is_audio_only: bool = False,
+        file_path: Optional[Path] = None,
+        remote_url: Optional[str] = None,
+        http_headers: Optional[Dict[str, str]] = None,
+    ) -> MediaItem:
+        return MediaItem(
+            token=secrets.token_urlsafe(18),
+            kind="mpv_pipe",
+            source_url=source_url,
+            title=title[:200],
+            mime="audio/mp4" if is_audio_only else "video/mp4",
+            is_audio_only=is_audio_only,
+            engine="mpv",
+            file_path=file_path,
+            remote_url=remote_url,
+            http_headers=dict(http_headers or {}),
+            preferred_engine=engine_pref,
+            last_error=reason,
+        )
+
+    def load_blocking(
+        self,
+        raw_url: str,
+        *,
+        fetch_transcript: bool = True,
+        engine: str = "auto",
+    ) -> Dict[str, Any]:
         target = (raw_url or "").strip()
         if not target:
             raise ValueError("Media URL or file path is required.")
 
+        engine_pref = _normalize_engine_pref(engine)
+        tools = discover_media_tools()
+
         low = target.lower()
-        if re.match(r"^(?:www\.|m\.)?(?:youtube\.com|youtu\.be|vimeo\.com|twitch\.tv|soundcloud\.com)/", low):
+        if re.match(
+            r"^(?:www\.|m\.|music\.)?(?:youtube\.com|youtu\.be|vimeo\.com|twitch\.tv|"
+            r"soundcloud\.com|dailymotion\.com|bilibili\.com|bandcamp\.com|"
+            r"rumble\.com|odysee\.com|kick\.com|mixcloud\.com|tiktok\.com)(?:/|$)",
+            low,
+        ):
             target = f"https://{target}"
             low = target.lower()
+
         if low.startswith(("http://", "https://")):
             parsed = urllib.parse.urlparse(target)
             if not parsed.netloc:
                 raise ValueError("Media URL must include a hostname.")
             host = (parsed.hostname or "").lower()
             ext = Path(urllib.parse.unquote(parsed.path)).suffix.lower()
-            if _YTDLP_HOST_RE.search(host) or ext not in (_DIRECT_VIDEO_EXTS | _DIRECT_AUDIO_EXTS):
-                # Check if direct video/audio via extension first; otherwise use yt-dlp if installed
-                # or probe Content-Type via HEAD/Range.
-                if not _YTDLP_HOST_RE.search(host):
-                    probed = self._probe_direct_media_mime(target)
-                    if probed:
-                        is_audio = probed.startswith("audio/")
-                        item = MediaItem(
-                            token=secrets.token_urlsafe(18),
-                            kind="remote",
-                            source_url=target,
-                            title=Path(urllib.parse.unquote(parsed.path)).name or host,
-                            mime=probed,
-                            is_audio_only=is_audio,
-                            engine="stream",
-                            remote_url=target,
-                        )
-                        return self._register(item).to_public()
-                return self._resolve_ytdlp(target, fetch_transcript=fetch_transcript).to_public()
+            is_known_site = bool(_YTDLP_HOST_RE.search(host))
 
-            mime = _guess_mime(target, "video/mp4")
-            item = MediaItem(
-                token=secrets.token_urlsafe(18),
-                kind="remote",
-                source_url=target,
-                title=Path(urllib.parse.unquote(parsed.path)).name or host,
-                mime=mime,
-                is_audio_only=ext in _DIRECT_AUDIO_EXTS,
-                engine="stream",
-                remote_url=target,
-            )
-            return self._register(item).to_public()
+            # Explicit HLS/DASH manifests
+            if not is_known_site and ext in _STREAM_MANIFEST_EXTS:
+                primary, fbs = self._apply_engine_pref(
+                    "ffmpeg_remux", ["ffmpeg_transcode", "mpv_pipe"], tools, engine_pref, can_use_direct=False
+                )
+                if primary not in self._filter_modes([primary], tools):
+                    if tools.get("ytdlp"):
+                        return self._register(
+                            self._resolve_ytdlp(target, fetch_transcript=fetch_transcript, engine_pref=engine_pref, tools=tools)
+                        ).to_public()
+                    raise RuntimeError(self._missing_media_tools_msg(f"Playing {ext} streams needs ffmpeg or mpv"))
+                item = MediaItem(
+                    token=secrets.token_urlsafe(18),
+                    kind=primary,
+                    source_url=target,
+                    title=Path(urllib.parse.unquote(parsed.path)).name or host,
+                    mime="video/mp4",
+                    is_audio_only=False,
+                    engine=_engine_label_for_mode(primary),
+                    remote_url=target,
+                    protocol="m3u8" if ext == ".m3u8" else "dash",
+                    preferred_engine=engine_pref,
+                    fallback_modes=fbs,
+                )
+                return self._register(item).to_public()
+
+            # Explicit non-browser container URLs (e.g. .mkv, .ts, .flv)
+            if not is_known_site and ext in _REMUX_VIDEO_EXTS:
+                primary, fbs = self._apply_engine_pref(
+                    "ffmpeg_remux", ["ffmpeg_transcode", "mpv_pipe"], tools, engine_pref, can_use_direct=False
+                )
+                if primary not in self._filter_modes([primary], tools):
+                    raise RuntimeError(self._missing_media_tools_msg(f"Playing {ext} URLs needs ffmpeg or mpv"))
+                is_audio = ext in (".wma", ".m4b", ".alac", ".aiff")
+                item = MediaItem(
+                    token=secrets.token_urlsafe(18),
+                    kind=primary,
+                    source_url=target,
+                    title=Path(urllib.parse.unquote(parsed.path)).name or host,
+                    mime="audio/mp4" if is_audio else "video/mp4",
+                    is_audio_only=is_audio,
+                    engine=_engine_label_for_mode(primary),
+                    remote_url=target,
+                    preferred_engine=engine_pref,
+                    fallback_modes=fbs,
+                )
+                return self._register(item).to_public()
+
+            # Direct browser-playable extension URLs
+            if not is_known_site and ext in (_DIRECT_VIDEO_EXTS | _DIRECT_AUDIO_EXTS):
+                is_audio = ext in _DIRECT_AUDIO_EXTS
+                mime = _guess_mime(target, "audio/mp4" if is_audio else "video/mp4")
+                primary, fbs = self._apply_engine_pref(
+                    "remote", ["ffmpeg_transcode", "mpv_pipe"], tools, engine_pref
+                )
+                item = MediaItem(
+                    token=secrets.token_urlsafe(18),
+                    kind=primary,
+                    source_url=target,
+                    title=Path(urllib.parse.unquote(parsed.path)).name or host,
+                    mime=mime if primary == "remote" else ("audio/mp4" if is_audio else "video/mp4"),
+                    is_audio_only=is_audio,
+                    engine=_engine_label_for_mode(primary),
+                    remote_url=target,
+                    preferred_engine=engine_pref,
+                    fallback_modes=fbs,
+                )
+                return self._register(item).to_public()
+
+            # Unknown http(s) URL: probe Content-Type before invoking yt-dlp
+            if not is_known_site:
+                probed = self._probe_remote_mime(target)
+                if probed in _MANIFEST_MIMES:
+                    primary, fbs = self._apply_engine_pref(
+                        "ffmpeg_remux", ["ffmpeg_transcode", "mpv_pipe"], tools, engine_pref, can_use_direct=False
+                    )
+                    if primary not in self._filter_modes([primary], tools):
+                        raise RuntimeError(self._missing_media_tools_msg("Playing HLS/DASH streams needs ffmpeg or mpv"))
+                    item = MediaItem(
+                        token=secrets.token_urlsafe(18),
+                        kind=primary,
+                        source_url=target,
+                        title=Path(urllib.parse.unquote(parsed.path)).name or host,
+                        mime="video/mp4",
+                        is_audio_only=False,
+                        engine=_engine_label_for_mode(primary),
+                        remote_url=target,
+                        protocol="dash" if "dash" in probed else "m3u8",
+                        preferred_engine=engine_pref,
+                        fallback_modes=fbs,
+                    )
+                    return self._register(item).to_public()
+                if probed and probed.startswith(("video/", "audio/")):
+                    is_audio = probed.startswith("audio/")
+                    primary, fbs = self._apply_engine_pref(
+                        "remote", ["ffmpeg_transcode", "mpv_pipe"], tools, engine_pref
+                    )
+                    item = MediaItem(
+                        token=secrets.token_urlsafe(18),
+                        kind=primary,
+                        source_url=target,
+                        title=Path(urllib.parse.unquote(parsed.path)).name or host,
+                        mime=probed if primary == "remote" else ("audio/mp4" if is_audio else "video/mp4"),
+                        is_audio_only=is_audio,
+                        engine=_engine_label_for_mode(primary),
+                        remote_url=target,
+                        preferred_engine=engine_pref,
+                        fallback_modes=fbs,
+                    )
+                    return self._register(item).to_public()
+
+                # Try yt-dlp for generic pages that embed supported video (e.g. news/blogs);
+                # if unavailable or unsupported HTML, tell the client this isn't direct media.
+                if tools.get("ytdlp"):
+                    try:
+                        return self._register(
+                            self._resolve_ytdlp(target, fetch_transcript=fetch_transcript, engine_pref=engine_pref, tools=tools)
+                        ).to_public()
+                    except RuntimeError as exc:
+                        if "unsupported url" in str(exc).lower() or (probed and "html" in probed):
+                            raise NotMediaError("No playable media stream found at this URL.") from exc
+                        raise
+                raise NotMediaError("No direct media stream found at this URL.")
+
+            # Known video/audio site (YouTube, Vimeo, Twitch, etc.)
+            return self._register(
+                self._load_media_site(target, fetch_transcript=fetch_transcript, engine_pref=engine_pref, tools=tools)
+            ).to_public()
 
         if low.startswith(("ytsearch:", "ytsearch1:", "scsearch:")):
-            return self._resolve_ytdlp(target, fetch_transcript=fetch_transcript).to_public()
+            return self._register(
+                self._load_media_site(target, fetch_transcript=fetch_transcript, engine_pref=engine_pref, tools=tools)
+            ).to_public()
 
         if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]{1,}:", target) and not re.match(r"^[a-zA-Z]:[\\/]", target):
             scheme = target.split(":", 1)[0]
@@ -932,34 +1686,79 @@ class SageMediaManager:
         if ext not in _ALL_MEDIA_EXTS:
             raise ValueError(f"Unsupported media file type '{ext}'.")
         resolved = path.resolve()
-        if ext in _REMUX_VIDEO_EXTS:
-            tools = discover_media_tools()
-            if not tools.get("ffmpeg"):
-                raise RuntimeError(f"Playing {ext} files requires ffmpeg (not found). Convert to .mp4/.webm or install ffmpeg.")
+        is_audio = ext in _DIRECT_AUDIO_EXTS or ext in (".wma", ".m4b", ".alac", ".aiff")
+        if ext in (_REMUX_VIDEO_EXTS | _STREAM_MANIFEST_EXTS):
+            primary, fbs = self._apply_engine_pref(
+                "ffmpeg_file", ["ffmpeg_transcode", "mpv_pipe"], tools, engine_pref, can_use_direct=False
+            )
+            if primary not in self._filter_modes([primary], tools):
+                raise RuntimeError(self._missing_media_tools_msg(f"Playing {ext} files needs ffmpeg or mpv"))
             item = MediaItem(
                 token=secrets.token_urlsafe(18),
-                kind="ffmpeg_file",
+                kind=primary,
                 source_url=str(resolved),
                 title=resolved.stem,
-                mime="video/mp4",
-                is_audio_only=False,
-                engine="ffmpeg",
+                mime="audio/mp4" if is_audio else "video/mp4",
+                is_audio_only=is_audio,
+                engine=_engine_label_for_mode(primary),
                 file_path=resolved,
+                preferred_engine=engine_pref,
+                fallback_modes=fbs,
             )
         else:
+            native_mime = _guess_mime(str(resolved), "application/octet-stream")
+            primary, fbs = self._apply_engine_pref(
+                "file", ["ffmpeg_file", "ffmpeg_transcode", "mpv_pipe"], tools, engine_pref
+            )
             item = MediaItem(
                 token=secrets.token_urlsafe(18),
-                kind="file",
+                kind=primary,
                 source_url=str(resolved),
                 title=resolved.stem,
-                mime=_guess_mime(str(resolved), "application/octet-stream"),
-                is_audio_only=ext in _DIRECT_AUDIO_EXTS,
-                engine="file",
+                mime=native_mime if primary == "file" else ("audio/mp4" if is_audio else "video/mp4"),
+                is_audio_only=is_audio,
+                engine=_engine_label_for_mode(primary),
                 file_path=resolved,
+                preferred_engine=engine_pref,
+                fallback_modes=fbs,
             )
         return self._register(item).to_public()
 
-    def _probe_direct_media_mime(self, url: str) -> Optional[str]:
+    def _load_media_site(
+        self,
+        target: str,
+        *,
+        fetch_transcript: bool,
+        engine_pref: str,
+        tools: Dict[str, Optional[str]],
+    ) -> MediaItem:
+        ytdlp = tools.get("ytdlp")
+        mpv = tools.get("mpv")
+        if ytdlp:
+            try:
+                return self._resolve_ytdlp(target, fetch_transcript=fetch_transcript, engine_pref=engine_pref, tools=tools)
+            except RuntimeError as exc:
+                if mpv:
+                    return self._make_mpv_fallback_item(
+                        source_url=target,
+                        title=target,
+                        engine_pref=engine_pref,
+                        reason=f"yt-dlp fallback: {exc}",
+                    )
+                raise
+        if mpv:
+            # mpv may still resolve via its own bundled/configured ytdl_hook; if not,
+            # the first-chunk peek reports mpv's exact log error cleanly.
+            return self._make_mpv_fallback_item(
+                source_url=target,
+                title=target,
+                engine_pref=engine_pref,
+            )
+        raise RuntimeError(
+            self._missing_media_tools_msg("YouTube / video-site playback on Media needs yt-dlp (plus ffmpeg or mpv)")
+        )
+
+    def _probe_remote_mime(self, url: str) -> Optional[str]:
         try:
             req = urllib.request.Request(
                 url,
@@ -968,43 +1767,64 @@ class SageMediaManager:
             )
             with _open_url(req, timeout=5.0) as resp:
                 ctype = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
-                if ctype.startswith(("video/", "audio/")):
-                    return ctype
+                return ctype or None
         except Exception:
             pass
         return None
 
-    def _resolve_ytdlp(self, target: str, *, fetch_transcript: bool) -> MediaItem:
-        tools = discover_media_tools()
+    def _resolve_ytdlp(
+        self,
+        target: str,
+        *,
+        fetch_transcript: bool,
+        engine_pref: str = "auto",
+        tools: Optional[Dict[str, Optional[str]]] = None,
+    ) -> MediaItem:
+        tools = tools if tools is not None else discover_media_tools()
         ytdlp = tools.get("ytdlp")
+        ffmpeg = tools.get("ffmpeg")
         if not ytdlp:
             raise RuntimeError(
-                "YouTube / video-site resolution needs yt-dlp (not found on this PC). "
-                "Install it once with: winget install yt-dlp.yt-dlp   (or: pip install yt-dlp). "
-                "Local .mp4/.webm/.mp3/.wav files and Test Signal work right away with zero installs."
+                self._missing_media_tools_msg("YouTube / video-site resolution needs yt-dlp")
             )
 
-        fmt = (
-            "best[ext=mp4][vcodec!=none][acodec!=none]/"
-            "best[ext=webm][vcodec!=none][acodec!=none]/"
-            "best[vcodec!=none][acodec!=none]/"
-            "bestvideo[ext=mp4][height<=1080]+bestaudio[ext=m4a]/"
-            "best"
-        )
+        no_hls = "[protocol!=m3u8][protocol!=m3u8_native][protocol!=http_dash_segments]"
+        if ffmpeg and engine_pref != "stream":
+            fmt = (
+                f"bestvideo[ext=mp4][vcodec^=avc1][height<=1080]{no_hls}+bestaudio[ext=m4a]{no_hls}/"
+                f"bestvideo[vcodec^=vp9][height<=1080]{no_hls}+bestaudio[acodec^=opus]{no_hls}/"
+                f"best[ext=mp4][vcodec!=none][acodec!=none]{no_hls}/"
+                f"best[ext=webm][vcodec!=none][acodec!=none]{no_hls}/"
+                f"best[vcodec!=none][acodec!=none]/"
+                f"bestvideo[height<=1080]+bestaudio/"
+                "best"
+            )
+        else:
+            fmt = (
+                f"best[ext=mp4][vcodec!=none][acodec!=none]{no_hls}/"
+                f"best[ext=webm][vcodec!=none][acodec!=none]{no_hls}/"
+                f"best[vcodec!=none][acodec!=none]{no_hls}/"
+                "best[vcodec!=none][acodec!=none]/"
+                "bestvideo[height<=1080]+bestaudio/"
+                "best"
+            )
         cmd = _ytdlp_cmd_prefix(ytdlp) + [
             "-J",
             "--no-playlist",
             "--no-warnings",
             "--format",
             fmt,
-            target,
         ]
+        if ffmpeg:
+            cmd.extend(["--ffmpeg-location", str(Path(ffmpeg).parent)])
+        cmd.append(target)
+
         try:
             res = subprocess.run(
                 cmd,
                 capture_output=True,
-                timeout=22.0,
-                env=_subprocess_env_for_url(target),
+                timeout=30.0,
+                env=_subprocess_env_for_url(target, tools),
                 creationflags=_win_no_window_flags(),
             )
         except subprocess.TimeoutExpired as exc:
@@ -1013,9 +1833,8 @@ class SageMediaManager:
             raise RuntimeError(f"Could not execute yt-dlp: {exc}") from exc
 
         if res.returncode != 0:
-            err = res.stderr.decode("utf-8", errors="replace").strip().splitlines()
-            tail = err[-1] if err else f"exit code {res.returncode}"
-            raise RuntimeError(f"yt-dlp failed: {tail[:260]}")
+            tail = _tail_text(res.stderr.decode("utf-8", errors="replace"), max_chars=280)
+            raise RuntimeError(f"yt-dlp failed: {tail or f'exit code {res.returncode}'}")
 
         try:
             info = json.loads(res.stdout.decode("utf-8", errors="replace"))
@@ -1038,24 +1857,50 @@ class SageMediaManager:
         ][:60]
         page_url = str(info.get("webpage_url") or target)
         transcript = _extract_transcript_from_ytdlp(info) if fetch_transcript else ""
+        top_hdrs = _clean_headers(info.get("http_headers"))
 
-        req_fmts = info.get("requested_formats")
-        direct_url = info.get("url")
-        if direct_url and isinstance(direct_url, str):
-            ext = f".{info.get('ext') or 'mp4'}".lower()
-            vcodec = str(info.get("vcodec") or "")
-            is_audio = (vcodec == "none") or (ext in _DIRECT_AUDIO_EXTS)
-            hdrs = {str(k): str(v) for k, v in (info.get("http_headers") or {}).items() if isinstance(k, str) and isinstance(v, str)}
+        def _finish(
+            *,
+            primary: str,
+            fallbacks: List[str],
+            mime: str,
+            is_audio: bool,
+            remote_url: Optional[str] = None,
+            remote_audio_url: Optional[str] = None,
+            hdrs: Optional[Dict[str, str]] = None,
+            audio_hdrs: Optional[Dict[str, str]] = None,
+            vcodec: str = "",
+            acodec: str = "",
+            protocol: str = "",
+            can_use_direct: bool = True,
+        ) -> MediaItem:
+            chosen, rem = self._apply_engine_pref(
+                primary, fallbacks, tools, engine_pref, can_use_direct=can_use_direct
+            )
+            if chosen in ("ffmpeg_transcode", "mpv_pipe", "ffmpeg_file"):
+                out_mime = "audio/mp4" if is_audio else "video/mp4"
+            elif chosen == "ffmpeg_remux" and _is_manifest_url_or_proto(str(remote_url or page_url), protocol):
+                out_mime = "audio/mp4" if is_audio else "video/mp4"
+            else:
+                out_mime = mime
             return MediaItem(
                 token=secrets.token_urlsafe(18),
-                kind="remote",
+                kind=chosen,
                 source_url=page_url,
                 title=title,
-                mime=_MIME_OVERRIDES.get(ext, "audio/mp4" if is_audio else "video/mp4"),
+                mime=out_mime,
                 is_audio_only=is_audio,
-                engine="yt-dlp",
-                remote_url=direct_url,
-                http_headers=hdrs,
+                engine=_engine_label_for_mode(chosen, resolved_via_ytdlp=True),
+                remote_url=remote_url,
+                remote_audio_url=remote_audio_url,
+                http_headers=dict(hdrs if hdrs is not None else top_hdrs),
+                audio_http_headers=dict(audio_hdrs or {}),
+                vcodec=vcodec,
+                acodec=acodec,
+                protocol=protocol,
+                resolved_via_ytdlp=True,
+                preferred_engine=engine_pref,
+                fallback_modes=rem,
                 uploader=uploader,
                 duration=dur_f,
                 thumbnail=thumb,
@@ -1064,57 +1909,296 @@ class SageMediaManager:
                 chapters=chapters,
             )
 
+        req_fmts = info.get("requested_formats")
+        direct_url = info.get("url")
+        if direct_url and isinstance(direct_url, str):
+            ext = f".{info.get('ext') or 'mp4'}".lower()
+            vcodec = str(info.get("vcodec") or "")
+            acodec = str(info.get("acodec") or "")
+            protocol = str(info.get("protocol") or "")
+            is_audio = (vcodec == "none") or (ext in _DIRECT_AUDIO_EXTS)
+            is_manifest = _is_manifest_url_or_proto(direct_url, protocol)
+
+            if is_manifest:
+                # Never raw-proxy an m3u8/DASH manifest to HTML5 <video> labeled video/mp4.
+                if ffmpeg or tools.get("mpv"):
+                    return _finish(
+                        primary="ffmpeg_remux" if ffmpeg else "mpv_pipe",
+                        fallbacks=["ffmpeg_transcode", "mpv_pipe"],
+                        mime="audio/mp4" if is_audio else "video/mp4",
+                        is_audio=is_audio,
+                        remote_url=direct_url,
+                        vcodec=vcodec,
+                        acodec=acodec,
+                        protocol=protocol,
+                        can_use_direct=False,
+                    )
+                raise RuntimeError(
+                    self._missing_media_tools_msg("This stream is HLS/DASH and needs ffmpeg or mpv to play on the wall")
+                )
+
+            native_mime = _MIME_OVERRIDES.get(ext, "audio/mp4" if is_audio else "video/mp4")
+            if _is_browser_safe_single(vcodec, acodec, ext):
+                return _finish(
+                    primary="remote",
+                    fallbacks=["ffmpeg_transcode", "mpv_pipe"],
+                    mime=native_mime,
+                    is_audio=is_audio,
+                    remote_url=direct_url,
+                    vcodec=vcodec,
+                    acodec=acodec,
+                    protocol=protocol,
+                )
+            if ffmpeg or tools.get("mpv"):
+                return _finish(
+                    primary="ffmpeg_transcode" if ffmpeg else "mpv_pipe",
+                    fallbacks=["mpv_pipe", "remote"],
+                    mime=native_mime,
+                    is_audio=is_audio,
+                    remote_url=direct_url,
+                    vcodec=vcodec,
+                    acodec=acodec,
+                    protocol=protocol,
+                )
+            return _finish(
+                primary="remote",
+                fallbacks=[],
+                mime=native_mime,
+                is_audio=is_audio,
+                remote_url=direct_url,
+                vcodec=vcodec,
+                acodec=acodec,
+                protocol=protocol,
+            )
+
         if isinstance(req_fmts, list) and len(req_fmts) >= 2:
-            v_url = str(req_fmts[0].get("url") or "")
-            a_url = str(req_fmts[1].get("url") or "")
-            if v_url and a_url and tools.get("ffmpeg"):
-                hdrs = {str(k): str(v) for k, v in (req_fmts[0].get("http_headers") or {}).items() if isinstance(k, str) and isinstance(v, str)}
-                return MediaItem(
-                    token=secrets.token_urlsafe(18),
-                    kind="ffmpeg_mux",
-                    source_url=page_url,
-                    title=title,
+            vf = req_fmts[0] if isinstance(req_fmts[0], dict) else {}
+            af = req_fmts[1] if isinstance(req_fmts[1], dict) else {}
+            v_url = str(vf.get("url") or "")
+            a_url = str(af.get("url") or "")
+            vcodec = str(vf.get("vcodec") or "")
+            acodec = str(af.get("acodec") or "")
+            protocol = str(vf.get("protocol") or af.get("protocol") or "")
+            v_hdrs = _clean_headers(vf.get("http_headers")) or top_hdrs
+            a_hdrs = _clean_headers(af.get("http_headers")) or v_hdrs
+            if v_url and a_url and ffmpeg:
+                container = _codec_pair_container(vcodec, acodec)
+                if container is not None:
+                    return _finish(
+                        primary="ffmpeg_mux",
+                        fallbacks=["ffmpeg_transcode", "mpv_pipe"],
+                        mime="video/webm" if container == "webm" else "video/mp4",
+                        is_audio=False,
+                        remote_url=v_url,
+                        remote_audio_url=a_url,
+                        hdrs=v_hdrs,
+                        audio_hdrs=a_hdrs,
+                        vcodec=vcodec,
+                        acodec=acodec,
+                        protocol=protocol,
+                        can_use_direct=False,
+                    )
+                return _finish(
+                    primary="ffmpeg_transcode",
+                    fallbacks=["mpv_pipe"],
                     mime="video/mp4",
-                    is_audio_only=False,
-                    engine="yt-dlp+ffmpeg",
+                    is_audio=False,
                     remote_url=v_url,
                     remote_audio_url=a_url,
-                    http_headers=hdrs,
-                    uploader=uploader,
-                    duration=dur_f,
-                    thumbnail=thumb,
-                    description=desc,
-                    transcript=transcript,
-                    chapters=chapters,
+                    hdrs=v_hdrs,
+                    audio_hdrs=a_hdrs,
+                    vcodec=vcodec,
+                    acodec=acodec,
+                    protocol=protocol,
+                    can_use_direct=False,
                 )
-            # Fall back to best single muxed format in formats[] if ffmpeg is absent
+
+            # Fall back to best single non-manifest muxed format in formats[] if ffmpeg is absent
             for f in reversed(info.get("formats") or []):
                 if not isinstance(f, dict) or not f.get("url"):
                     continue
-                if f.get("vcodec") not in (None, "none") and f.get("acodec") not in (None, "none"):
-                    ext = f".{f.get('ext') or 'mp4'}".lower()
-                    return MediaItem(
-                        token=secrets.token_urlsafe(18),
-                        kind="remote",
-                        source_url=page_url,
-                        title=title,
-                        mime=_MIME_OVERRIDES.get(ext, "video/mp4"),
-                        is_audio_only=False,
-                        engine="yt-dlp",
-                        remote_url=str(f["url"]),
-                        uploader=uploader,
-                        duration=dur_f,
-                        thumbnail=thumb,
-                        description=desc,
-                        transcript=transcript,
-                        chapters=chapters,
-                    )
-            raise RuntimeError("This video only offers split audio/video streams; install ffmpeg so Sage can mux them.")
+                if f.get("vcodec") in (None, "none") or f.get("acodec") in (None, "none"):
+                    continue
+                f_url = str(f["url"])
+                f_proto = str(f.get("protocol") or "")
+                if _is_manifest_url_or_proto(f_url, f_proto):
+                    continue
+                ext = f".{f.get('ext') or 'mp4'}".lower()
+                f_hdrs = _clean_headers(f.get("http_headers")) or top_hdrs
+                return _finish(
+                    primary="remote",
+                    fallbacks=["mpv_pipe"],
+                    mime=_MIME_OVERRIDES.get(ext, "video/mp4"),
+                    is_audio=False,
+                    remote_url=f_url,
+                    hdrs=f_hdrs,
+                    vcodec=str(f.get("vcodec") or ""),
+                    acodec=str(f.get("acodec") or ""),
+                    protocol=f_proto,
+                )
 
+            if tools.get("mpv"):
+                return _finish(
+                    primary="mpv_pipe",
+                    fallbacks=[],
+                    mime="video/mp4",
+                    is_audio=False,
+                    remote_url=v_url or None,
+                    remote_audio_url=a_url or None,
+                    hdrs=v_hdrs,
+                    audio_hdrs=a_hdrs,
+                    vcodec=vcodec,
+                    acodec=acodec,
+                    protocol=protocol,
+                    can_use_direct=False,
+                )
+            raise RuntimeError(
+                self._missing_media_tools_msg("This video only offers split audio/video streams and needs ffmpeg or mpv")
+            )
+
+        if tools.get("mpv"):
+            return _finish(
+                primary="mpv_pipe",
+                fallbacks=[],
+                mime="video/mp4",
+                is_audio=False,
+                can_use_direct=False,
+            )
         raise RuntimeError("yt-dlp did not return a playable stream URL for this item.")
 
-    def build_stream_response(self, item: MediaItem, range_header: Optional[str]) -> Response:
-        if item.kind == "file" and item.file_path is not None:
+    def _build_remote_response(self, item: MediaItem, range_header: Optional[str]) -> Response:
+        assert item.remote_url
+        hdrs = {"User-Agent": _USER_AGENT, **item.http_headers}
+        hdrs.pop("Host", None)
+        hdrs["Accept-Encoding"] = "identity"
+        if range_header:
+            hdrs["Range"] = range_header
+        req = urllib.request.Request(item.remote_url, headers=hdrs)
+        try:
+            resp = _open_url(req, timeout=15.0)
+        except urllib.error.HTTPError as exc:
+            raise HTTPException(
+                status_code=exc.code if exc.code in (403, 404, 410, 416) else 502,
+                detail=f"Upstream media HTTP {exc.code}",
+            ) from exc
+        except (urllib.error.URLError, OSError, TimeoutError) as exc:
+            raise HTTPException(status_code=502, detail=f"Upstream media unreachable: {exc}") from exc
+
+        out_headers = {"Accept-Ranges": "bytes", "Cache-Control": "no-store"}
+        for h in ("Content-Length", "Content-Range"):
+            val = resp.headers.get(h)
+            if val:
+                out_headers[h] = val
+        ctype = (resp.headers.get("Content-Type") or item.mime).split(";")[0].strip()
+
+        def _iter_remote() -> Iterator[bytes]:
+            try:
+                while True:
+                    chunk = resp.read(_STREAM_CHUNK)
+                    if not chunk:
+                        break
+                    yield chunk
+            finally:
+                with suppress(Exception):
+                    resp.close()
+
+        return StreamingResponse(_iter_remote(), status_code=resp.status, media_type=ctype or item.mime, headers=out_headers)
+
+    def _build_subprocess_response(
+        self,
+        item: MediaItem,
+        mode: str,
+        tools: Dict[str, Optional[str]],
+        *,
+        start_sec: float = 0.0,
+    ) -> Response:
+        log_path: Optional[str] = None
+        if mode == "mpv_pipe":
+            mpv_bin = tools.get("mpv")
+            if not mpv_bin:
+                raise RuntimeError("mpv is not installed.")
+            fd, log_path = tempfile.mkstemp(prefix="sage-mpv-", suffix=".log")
+            os.close(fd)
+            cmd, out_mime = _build_mpv_pipe_cmd(
+                mpv_bin,
+                item,
+                log_path=log_path,
+                start_sec=start_sec,
+                ytdlp_bin=tools.get("ytdlp"),
+            )
+            label = "mpv"
+            startup_timeout = 24.0
+        else:
+            ffmpeg_bin = tools.get("ffmpeg")
+            if not ffmpeg_bin:
+                raise RuntimeError("ffmpeg is not installed.")
+            cmd, out_mime = _build_ffmpeg_cmd(ffmpeg_bin, item, mode, start_sec=start_sec)
+            label = "ffmpeg"
+            startup_timeout = 18.0
+
+        env = _subprocess_env_for_url(item.remote_url or item.source_url, tools)
+        try:
+            proc, first = _spawn_and_peek_stream(
+                cmd,
+                env=env,
+                label=label,
+                startup_timeout=startup_timeout,
+                log_path=log_path,
+            )
+        except Exception:
+            if log_path:
+                with suppress(OSError):
+                    os.unlink(log_path)
+            raise
+
+        self._track_proc(proc)
+        item.kind = mode
+        item.engine = _engine_label_for_mode(mode, resolved_via_ytdlp=item.resolved_via_ytdlp)
+        item.mime = out_mime
+
+        def _iter_proc() -> Iterator[bytes]:
+            try:
+                yield first
+                assert proc.stdout is not None
+                while True:
+                    chunk = proc.stdout.read(_STREAM_CHUNK)
+                    if not chunk:
+                        break
+                    yield chunk
+            finally:
+                with suppress(Exception):
+                    if proc.poll() is None:
+                        proc.kill()
+                with suppress(Exception):
+                    proc.wait(timeout=2.0)
+                self._untrack_proc(proc)
+                if log_path:
+                    with suppress(OSError):
+                        os.unlink(log_path)
+
+        return StreamingResponse(
+            _iter_proc(),
+            status_code=200,
+            media_type=out_mime,
+            headers={"Cache-Control": "no-store", "X-Sage-Engine": item.engine},
+        )
+
+    def build_stream_response(
+        self,
+        item: MediaItem,
+        range_header: Optional[str],
+        *,
+        mode_override: Optional[str] = None,
+        start_sec: float = 0.0,
+    ) -> Response:
+        if mode_override and mode_override in _MEDIA_MODES:
+            active_mode = mode_override
+            modes = [active_mode]
+        else:
+            active_mode = item.kind
+            modes = [active_mode] + [m for m in item.fallback_modes[item.fallback_idx:] if m != active_mode]
+
+        if modes[0] == "file" and item.file_path is not None:
             path = item.file_path
             if not path.is_file():
                 raise HTTPException(status_code=404, detail="Media file no longer exists.")
@@ -1141,89 +2225,55 @@ class SageMediaManager:
                 "Accept-Ranges": "bytes",
                 "Content-Length": str(length),
                 "Cache-Control": "no-store",
+                "X-Sage-Engine": item.engine,
             }
             if rng is not None:
                 headers["Content-Range"] = f"bytes {start}-{end}/{total}"
                 return StreamingResponse(_iter_file(), status_code=206, media_type=item.mime, headers=headers)
             return StreamingResponse(_iter_file(), status_code=200, media_type=item.mime, headers=headers)
 
-        if item.kind == "remote" and item.remote_url:
-            hdrs = {"User-Agent": _USER_AGENT, **item.http_headers}
-            # Avoid forwarding Range/Host/Accept-Encoding surprises
-            hdrs.pop("Host", None)
-            hdrs["Accept-Encoding"] = "identity"
-            if range_header:
-                hdrs["Range"] = range_header
-            req = urllib.request.Request(item.remote_url, headers=hdrs)
+        tools = discover_media_tools()
+        errors: List[str] = []
+        prior_err = item.last_error.strip()
+        last_status = 502
+        for idx, mode in enumerate(modes):
             try:
-                resp = _open_url(req, timeout=15.0)
-            except urllib.error.HTTPError as exc:
-                raise HTTPException(status_code=exc.code if exc.code in (403, 404, 410, 416) else 502, detail=f"Upstream media HTTP {exc.code}") from exc
-            except (urllib.error.URLError, OSError, TimeoutError) as exc:
-                raise HTTPException(status_code=502, detail=f"Upstream media unreachable: {exc}") from exc
+                if mode == "remote" and item.remote_url:
+                    resp = self._build_remote_response(item, range_header)
+                    item.kind = "remote"
+                    item.engine = _engine_label_for_mode("remote", resolved_via_ytdlp=item.resolved_via_ytdlp)
+                    if idx > 0 and not mode_override:
+                        with self._lock:
+                            item.fallback_idx = min(len(item.fallback_modes), item.fallback_idx + idx)
+                            if errors:
+                                item.last_error = " | ".join(errors)
+                    return resp
+                if mode in ("ffmpeg_mux", "ffmpeg_remux", "ffmpeg_file", "ffmpeg_transcode", "mpv_pipe"):
+                    resp = self._build_subprocess_response(item, mode, tools, start_sec=start_sec)
+                    if idx > 0 and not mode_override:
+                        with self._lock:
+                            item.fallback_idx = min(len(item.fallback_modes), item.fallback_idx + idx)
+                            if errors:
+                                item.last_error = " | ".join(errors)
+                    return resp
+            except HTTPException as exc:
+                last_status = exc.status_code
+                errors.append(str(exc.detail))
+                # Don't retry Range-unsatisfiable 416 via transcode/mpv.
+                if exc.status_code == 416:
+                    raise
+            except RuntimeError as exc:
+                last_status = 502
+                errors.append(str(exc))
 
-            out_headers = {"Accept-Ranges": "bytes", "Cache-Control": "no-store"}
-            for h in ("Content-Length", "Content-Range"):
-                val = resp.headers.get(h)
-                if val:
-                    out_headers[h] = val
-            ctype = (resp.headers.get("Content-Type") or item.mime).split(";")[0].strip()
-
-            def _iter_remote() -> Iterator[bytes]:
-                try:
-                    while True:
-                        chunk = resp.read(_STREAM_CHUNK)
-                        if not chunk:
-                            break
-                        yield chunk
-                finally:
-                    with suppress(Exception):
-                        resp.close()
-
-            return StreamingResponse(_iter_remote(), status_code=resp.status, media_type=ctype or item.mime, headers=out_headers)
-
-        if item.kind in ("ffmpeg_mux", "ffmpeg_file"):
-            ffmpeg = discover_media_tools().get("ffmpeg")
-            if not ffmpeg:
-                raise HTTPException(status_code=503, detail="ffmpeg is required to stream this item.")
-            cmd = [ffmpeg, "-hide_banner", "-loglevel", "error"]
-            if item.kind == "ffmpeg_mux":
-                ua = item.http_headers.get("User-Agent")
-                if ua:
-                    cmd.extend(["-user_agent", ua])
-                cmd.extend(["-i", str(item.remote_url)])
-                if ua:
-                    cmd.extend(["-user_agent", ua])
-                cmd.extend(["-i", str(item.remote_audio_url), "-c", "copy"])
-            else:
-                cmd.extend(["-i", str(item.file_path), "-c:v", "copy", "-c:a", "aac"])
-            cmd.extend(["-movflags", "frag_keyframe+empty_moov+default_base_moof", "-f", "mp4", "pipe:1"])
-
-            proc = subprocess.Popen(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                creationflags=_win_no_window_flags(),
-            )
-
-            def _iter_ffmpeg() -> Iterator[bytes]:
-                try:
-                    assert proc.stdout is not None
-                    while True:
-                        chunk = proc.stdout.read(_STREAM_CHUNK)
-                        if not chunk:
-                            break
-                        yield chunk
-                finally:
-                    with suppress(Exception):
-                        proc.kill()
-                    with suppress(Exception):
-                        proc.wait(timeout=2.0)
-
-            return StreamingResponse(_iter_ffmpeg(), status_code=200, media_type="video/mp4", headers={"Cache-Control": "no-store"})
-
-        raise HTTPException(status_code=400, detail="Unsupported media item.")
+        if prior_err and prior_err not in errors:
+            errors.insert(0, prior_err)
+        summary = " | ".join(errors) if errors else "Unsupported media item."
+        with self._lock:
+            item.last_error = summary
+            if not mode_override:
+                item.fallback_idx = len(item.fallback_modes)
+        raise HTTPException(status_code=last_status if errors else 400, detail=summary)
 
 
 # ---------------------------------------------------------------------------
@@ -1241,6 +2291,12 @@ class MediaLoadRequest(BaseModel):
     url: str = Field(..., min_length=1, max_length=4096)
     fetch_transcript: bool = True
     broadcast: bool = True
+    engine: str = Field(default="auto", pattern="^(auto|stream|ffmpeg|mpv)$")
+
+
+class MediaFallbackRequest(BaseModel):
+    token: str = Field(..., min_length=8, max_length=128)
+    reason: str = Field(default="", max_length=500)
 
 
 class MediaStatePatch(BaseModel):
@@ -1301,15 +2357,35 @@ def register_channel_routes(
     async def media_load(request: Request, body: MediaLoadRequest):
         require_access(request)
         try:
-            item_pub = await asyncio.to_thread(media.load_blocking, body.url, fetch_transcript=body.fetch_transcript)
+            item_pub = await asyncio.to_thread(
+                media.load_blocking,
+                body.url,
+                fetch_transcript=body.fetch_transcript,
+                engine=body.engine,
+            )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
+        except NotMediaError as exc:
+            raise HTTPException(status_code=415, detail=str(exc))
         except RuntimeError as exc:
             raise HTTPException(status_code=503, detail=str(exc))
         payload = {"item": item_pub, "state": media.state(enabled=True)}
         if body.broadcast:
             broadcast_fn({"type": "media_load", "item": item_pub})
         return JSONResponse(payload)
+
+    @router.post("/api/browser/media/fallback")
+    async def media_fallback(request: Request, body: MediaFallbackRequest):
+        require_access(request)
+        ok, item = media.advance_fallback(body.token, reason=body.reason)
+        if item is None:
+            raise HTTPException(status_code=404, detail="Unknown or expired media token.")
+        if not ok:
+            return JSONResponse(
+                {"ok": False, "item": item.to_public(), "detail": item.last_error or "No fallback media engine remaining."},
+                status_code=409,
+            )
+        return JSONResponse({"ok": True, "item": item.to_public()})
 
     @router.post("/api/browser/media/stop")
     async def media_stop(request: Request):
@@ -1359,9 +2435,22 @@ def register_channel_routes(
         return Response(content=snap, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
     @router.get("/api/browser/media/stream")
-    async def media_stream(request: Request, token: str = Query(..., min_length=8, max_length=128)):
+    async def media_stream(
+        request: Request,
+        token: str = Query(..., min_length=8, max_length=128),
+        t: float = Query(default=0.0, ge=0.0, le=86400.0),
+        mode: Optional[str] = Query(default=None),
+    ):
         require_access(request)
         item = media.get_item(token)
         if item is None:
             raise HTTPException(status_code=404, detail="Unknown or expired media token.")
-        return await asyncio.to_thread(media.build_stream_response, item, request.headers.get("range"))
+        if mode is not None and mode not in _MEDIA_MODES:
+            raise HTTPException(status_code=400, detail=f"Unsupported stream mode '{mode}'.")
+        return await asyncio.to_thread(
+            media.build_stream_response,
+            item,
+            request.headers.get("range"),
+            mode_override=mode,
+            start_sec=t,
+        )

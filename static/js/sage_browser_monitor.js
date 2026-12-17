@@ -38,9 +38,10 @@ const MONITOR = {
   defaultH: 720,
 };
 
-const MEDIA_EXT_RE = /\.(mp4|m4v|webm|ogv|ogg|opus|mov|mkv|avi|mp3|wav|m4a|flac|aac)(?:[?#]|$)/i;
-const MEDIA_HOST_RE = /^(?:https?:\/\/)?(?:www\.|m\.)?(?:youtube\.com|youtu\.be|youtube-nocookie\.com|vimeo\.com|twitch\.tv|soundcloud\.com|dailymotion\.com|bilibili\.com|bandcamp\.com)(?:\/|$)/i;
+const MEDIA_EXT_RE = /\.(mp4|m4v|webm|ogv|ogg|opus|mov|mkv|avi|ts|m2ts|flv|wmv|wma|m4b|alac|aiff|mpg|mpeg|3gp|vob|rmvb|mp3|wav|m4a|flac|aac|m3u8|mpd)(?:[?#]|$)/i;
+const MEDIA_HOST_RE = /^(?:https?:\/\/)?(?:www\.|m\.|music\.)?(?:youtube\.com|youtu\.be|youtube-nocookie\.com|vimeo\.com|twitch\.tv|soundcloud\.com|dailymotion\.com|bilibili\.com|bandcamp\.com|rumble\.com|odysee\.com|kick\.com|mixcloud\.com|tiktok\.com)(?:\/|$)/i;
 const LOCAL_PATH_RE = /^(?:[a-zA-Z]:[\\/]|\/|~\/)/;
+const MEDIA_ENGINE_CYCLE = ['auto', 'ffmpeg', 'mpv', 'stream'];
 
 const CHANNEL_ACCENT = {
   media: 0xe8ae54,
@@ -200,6 +201,7 @@ export function createSageBrowserMonitor(deps) {
   let elMDur = null;
   let elMMute = null;
   let elMVol = null;
+  let elMEngine = null;
   let elMSpatial = null;
   let elMSnap = null;
   let elMFile = null;
@@ -256,6 +258,12 @@ export function createSageBrowserMonitor(deps) {
   let mediaMode = 'idle'; // 'idle' | 'video' | 'signal'
   let mediaLoading = false;
   let mediaError = null;
+  let mediaFailedUrl = null;
+  let mediaAllowWebFallback = false;
+  let mediaEnginePref = 'auto'; // 'auto' | 'ffmpeg' | 'mpv' | 'stream'
+  let mediaSeekOffset = 0;
+  let mediaFallbackAttempt = 0;
+  let mediaLoadSeq = 0;
   let mediaItem = null; // { title, uploader, source_url, is_audio_only, engine, is_local_blob, has_transcript, chapters }
   let mediaAudioOnly = false;
   let mediaPlaying = false;
@@ -578,6 +586,19 @@ export function createSageBrowserMonitor(deps) {
       mediaLoading = false;
       _syncScreenSurface();
       _updateHardwareAndChrome();
+      // Sync active engine badge in case the server auto-fell back (e.g. ffmpeg -> mpv)
+      // before emitting the first chunk.
+      const tok = mediaItem && !mediaItem.is_local_blob ? mediaItem.token : null;
+      const seq = mediaLoadSeq;
+      if (tok && lastState.enabled) {
+        _api('/api/browser/media/status').then((st) => {
+          if (seq !== mediaLoadSeq || !mediaItem || mediaItem.token !== tok) return;
+          if (st?.active) {
+            mediaItem = { ...mediaItem, ...st.active, is_local_blob: false };
+            _updateHardwareAndChrome();
+          }
+        }).catch(() => {});
+      }
     });
     videoEl.addEventListener('play', () => {
       mediaPlaying = true;
@@ -593,15 +614,8 @@ export function createSageBrowserMonitor(deps) {
       _updateHardwareAndChrome();
     });
     videoEl.addEventListener('error', () => {
-      if (mediaMode !== 'video') return;
-      mediaLoading = false;
-      mediaPlaying = false;
-      mediaError = 'Browser could not decode this media stream or codec.';
-      videoReady = false;
-      _syncScreenSurface();
-      _redrawActiveCanvas();
-      _updateHardwareAndChrome();
-      if (showToast) showToast(mediaError, 'error');
+      if (mediaMode !== 'video' || !videoEl || !videoEl.getAttribute('src')) return;
+      _handleVideoError(mediaLoadSeq);
     });
     return videoEl;
   }
@@ -706,6 +720,19 @@ export function createSageBrowserMonitor(deps) {
 
   function _stopMedia({ notifyServer = false } = {}) {
     _stopSignalAudio();
+    const wasServerItem = Boolean(mediaItem && !mediaItem.is_local_blob && mediaMode === 'video');
+    mediaLoadSeq += 1;
+    mediaMode = 'idle';
+    mediaLoading = false;
+    mediaError = null;
+    mediaFailedUrl = null;
+    mediaAllowWebFallback = false;
+    mediaSeekOffset = 0;
+    mediaFallbackAttempt = 0;
+    mediaItem = null;
+    mediaAudioOnly = false;
+    mediaPlaying = false;
+    videoReady = false;
     if (videoEl) {
       try {
         videoEl.pause();
@@ -717,14 +744,6 @@ export function createSageBrowserMonitor(deps) {
       URL.revokeObjectURL(mediaObjectUrl);
       mediaObjectUrl = null;
     }
-    const wasServerItem = Boolean(mediaItem && !mediaItem.is_local_blob && mediaMode === 'video');
-    mediaMode = 'idle';
-    mediaLoading = false;
-    mediaError = null;
-    mediaItem = null;
-    mediaAudioOnly = false;
-    mediaPlaying = false;
-    videoReady = false;
     _syncScreenSurface();
     _redrawActiveCanvas();
     _updateHardwareAndChrome();
@@ -796,9 +815,133 @@ export function createSageBrowserMonitor(deps) {
     _updateHardwareAndChrome();
   }
 
-  function _applyServerMediaItem(item) {
+  function _mediaDurationSec() {
+    if (videoEl && Number.isFinite(videoEl.duration) && videoEl.duration > 0) {
+      return videoEl.duration + mediaSeekOffset;
+    }
+    if (mediaItem && Number.isFinite(Number(mediaItem.duration)) && Number(mediaItem.duration) > 0) {
+      return Number(mediaItem.duration);
+    }
+    return 0;
+  }
+
+  function _mediaCurrentSec() {
+    const cur = videoEl && Number.isFinite(videoEl.currentTime) ? videoEl.currentTime : 0;
+    return Math.max(0, cur + mediaSeekOffset);
+  }
+
+  function _seekMedia(sec) {
+    if (mediaMode !== 'video' || !videoEl || !Number.isFinite(sec)) return;
+    const target = Math.max(0, sec);
+    if (!mediaItem || mediaItem.is_local_blob || mediaItem.seekable !== false) {
+      mediaSeekOffset = 0;
+      videoEl.currentTime = target;
+      return;
+    }
+    // Live-muxed ffmpeg / mpv fragmented MP4 streams seek via server-side ?t=
+    mediaSeekOffset = target;
+    mediaLoading = true;
+    videoReady = false;
+    const sep = mediaItem.stream_url.includes('?') ? '&' : '?';
+    videoEl.src = `${apiBase}${mediaItem.stream_url}${sep}t=${target.toFixed(1)}&mode=${encodeURIComponent(mediaItem.kind || '')}&attempt=${mediaFallbackAttempt}`;
+    videoEl.load();
+    videoEl.play().catch(() => {});
+    _syncScreenSurface();
+    _redrawActiveCanvas();
+    _updateHardwareAndChrome();
+  }
+
+  function _tryOpenInWebFallback(url, reason) {
+    if (!lastState.enabled || !lastState.available || !/^https?:\/\//i.test(String(url || ''))) return false;
+    const shortReason = String(reason || 'stream error').slice(0, 110);
+    _stopMedia({ notifyServer: true });
+    channel = 'web';
+    _syncStreamQuality();
+    _syncScreenSurface();
+    _redrawActiveCanvas();
+    _updateHardwareAndChrome();
+    if (showToast) showToast(`Media fallback (${shortReason}) — opening in Web.`, 'info');
+    _navigateWeb(url);
+    return true;
+  }
+
+  async function _handleVideoError(seq) {
+    if (seq !== mediaLoadSeq || mediaMode !== 'video') return;
+    const curItem = mediaItem;
+    const canFallback = Boolean(curItem && !curItem.is_local_blob && curItem.token && lastState.enabled);
+    if (canFallback && mediaFallbackAttempt < 4) {
+      mediaFallbackAttempt += 1;
+      mediaLoading = true;
+      mediaPlaying = false;
+      videoReady = false;
+      _updateHardwareAndChrome();
+      try {
+        const resp = await fetch(`${apiBase}/api/browser/media/fallback`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ token: curItem.token, reason: 'browser media decode/stream error' }),
+        });
+        if (seq !== mediaLoadSeq || mediaMode !== 'video') return;
+        const data = await resp.json().catch(() => ({}));
+        if (resp.ok && data?.ok && data?.item) {
+          mediaItem = { ...mediaItem, ...data.item, is_local_blob: false };
+          mediaAudioOnly = Boolean(mediaItem.is_audio_only);
+          const sep = mediaItem.stream_url.includes('?') ? '&' : '?';
+          const tPart = mediaSeekOffset > 0 ? `&t=${mediaSeekOffset.toFixed(1)}` : '';
+          videoEl.src = `${apiBase}${mediaItem.stream_url}${sep}mode=${encodeURIComponent(mediaItem.kind)}&attempt=${mediaFallbackAttempt}${tPart}`;
+          videoEl.load();
+          videoEl.play().catch(() => {});
+          if (showToast) showToast(`Retrying with ${mediaItem.engine}…`, 'info');
+          _syncScreenSurface();
+          _redrawActiveCanvas();
+          _updateHardwareAndChrome();
+          return;
+        }
+        const detail = data?.detail || data?.item?.last_error || 'Browser could not decode this media stream or codec.';
+        const allowWeb = mediaAllowWebFallback;
+        const srcUrl = curItem.source_url;
+        mediaAllowWebFallback = false;
+        if (allowWeb && _tryOpenInWebFallback(srcUrl, detail)) return;
+        _showMediaFailure(detail, srcUrl);
+        return;
+      } catch {
+        if (seq !== mediaLoadSeq || mediaMode !== 'video') return;
+      }
+    }
+    const fallbackMsg = 'Browser could not decode this media stream or codec.';
+    const allowWeb = mediaAllowWebFallback;
+    const srcUrl = curItem?.source_url || null;
+    mediaAllowWebFallback = false;
+    if (allowWeb && _tryOpenInWebFallback(srcUrl, fallbackMsg)) return;
+    _showMediaFailure(fallbackMsg, srcUrl);
+  }
+
+  function _showMediaFailure(message, failedUrl) {
+    mediaLoadSeq += 1;
+    if (videoEl) {
+      try {
+        videoEl.pause();
+        videoEl.removeAttribute('src');
+        videoEl.load();
+      } catch {}
+    }
+    mediaMode = 'idle';
+    mediaLoading = false;
+    mediaPlaying = false;
+    videoReady = false;
+    mediaItem = null;
+    mediaError = String(message || 'Could not play media.');
+    mediaFailedUrl = /^https?:\/\//i.test(String(failedUrl || '')) ? String(failedUrl) : null;
+    _syncScreenSurface();
+    _redrawActiveCanvas();
+    _updateHardwareAndChrome();
+    if (showToast) showToast(mediaError, 'error');
+  }
+
+  function _applyServerMediaItem(item, { allowWebFallback = false } = {}) {
     if (!item || !item.stream_url) return;
     _stopMedia();
+    mediaLoadSeq += 1;
     channel = 'media';
     const v = _ensureVideoElement();
     _attachVideoToAudioGraph();
@@ -806,6 +949,10 @@ export function createSageBrowserMonitor(deps) {
     mediaAudioOnly = Boolean(item.is_audio_only);
     mediaLoading = true;
     mediaError = null;
+    mediaFailedUrl = null;
+    mediaAllowWebFallback = Boolean(allowWebFallback);
+    mediaSeekOffset = 0;
+    mediaFallbackAttempt = 0;
     mediaItem = { ...item, is_local_blob: false };
     v.src = `${apiBase}${item.stream_url}`;
     v.load();
@@ -823,7 +970,7 @@ export function createSageBrowserMonitor(deps) {
     _updateHardwareAndChrome();
   }
 
-  async function _loadMediaUrl(rawUrl) {
+  async function _loadMediaUrl(rawUrl, { allowWebFallback = false, allowNonMediaFallback = false } = {}) {
     const target = String(rawUrl || '').trim();
     if (!target) return;
     if (target.toLowerCase() === 'sage://signal') {
@@ -833,6 +980,7 @@ export function createSageBrowserMonitor(deps) {
     channel = 'media';
     if (!lastState.enabled) {
       mediaError = 'YouTube & server media streaming activates on local loopback (127.0.0.1). Use Pick File or Test Signal here.';
+      mediaFailedUrl = null;
       _redrawActiveCanvas();
       _updateHardwareAndChrome();
       if (showToast) showToast(mediaError, 'info');
@@ -840,17 +988,32 @@ export function createSageBrowserMonitor(deps) {
     }
     mediaLoading = true;
     mediaError = null;
+    mediaFailedUrl = null;
     _redrawActiveCanvas();
     _updateHardwareAndChrome();
     try {
       const res = await _api('/api/browser/media/load', {
         method: 'POST',
-        body: JSON.stringify({ url: target, broadcast: false }),
+        body: JSON.stringify({ url: target, broadcast: false, engine: mediaEnginePref }),
       });
-      _applyServerMediaItem(res.item);
+      _applyServerMediaItem(res.item, { allowWebFallback });
     } catch (err) {
       mediaLoading = false;
+      if (err?.status === 415 && allowNonMediaFallback) {
+        channel = 'reader';
+        _syncStreamQuality();
+        _syncScreenSurface();
+        _loadReader(target);
+        return;
+      }
+      const normalizedHttp = /^https?:\/\//i.test(target)
+        ? target
+        : (MEDIA_HOST_RE.test(target) ? `https://${target}` : '');
+      if (allowWebFallback && normalizedHttp && _tryOpenInWebFallback(normalizedHttp, err?.message)) {
+        return;
+      }
       mediaError = err.message;
+      mediaFailedUrl = normalizedHttp || null;
       _redrawActiveCanvas();
       _updateHardwareAndChrome();
       if (showToast) showToast(err.message, 'error');
@@ -888,7 +1051,7 @@ export function createSageBrowserMonitor(deps) {
     } else if (act === 'toggle') {
       _toggleMediaPlay();
     } else if (act === 'seek' && mediaMode === 'video' && videoEl && Number.isFinite(Number(msg.value))) {
-      videoEl.currentTime = Math.max(0, Number(msg.value));
+      _seekMedia(Math.max(0, Number(msg.value)));
     } else if (act === 'mute') {
       mediaMuted = true;
       _applyAudioGainAndRouting();
@@ -1073,7 +1236,7 @@ export function createSageBrowserMonitor(deps) {
     const audioLabel = mediaMuted ? 'AUDIO MUTED' : (mediaSpatial && pannerNode ? '3D SPATIAL · HRTF' : 'STEREO');
     const tc = mediaMode === 'signal'
       ? `${_fmtTime(signalElapsed)}.${Math.floor((signalElapsed % 1) * 10)}`
-      : `${_fmtTime(videoEl?.currentTime || 0)} / ${_fmtTime(videoEl?.duration || 0)}`;
+      : `${_fmtTime(_mediaCurrentSec())} / ${_mediaDurationSec() > 0 ? _fmtTime(_mediaDurationSec()) : 'LIVE'}`;
     ctx.textAlign = 'right';
     ctx.fillStyle = 'rgba(218,224,236,0.75)';
     ctx.fillText(`${audioLabel}   ·   ${tc}`, w - 44, 52);
@@ -1372,7 +1535,7 @@ export function createSageBrowserMonitor(deps) {
   function _followReaderLink(url) {
     if (!url) return;
     if (_isMediaInput(url)) {
-      _loadMediaUrl(url);
+      _loadMediaUrl(url, { allowWebFallback: true });
     } else {
       _loadReader(url);
     }
@@ -1452,12 +1615,15 @@ export function createSageBrowserMonitor(deps) {
         sub = `Loading ${mediaItem?.title || 'media stream'}…`;
         pill = 'RESOLVING STREAM…';
       } else if (mediaError) {
-        sub = String(mediaError).slice(0, 100);
-        pill = 'TRY PICK FILE OR TEST SIGNAL';
+        sub = String(mediaError);
+        pill = (mediaFailedUrl && lastState.available) ? 'OPEN IN WEB OR PICK FILE' : 'TRY PICK FILE OR TEST SIGNAL';
         pillColor = '#e86868';
       } else {
         const t = lastState.tools || {};
-        const ytNote = t.ytdlp ? 'yt-dlp ready (YouTube)' : (lastState.enabled ? 'install yt-dlp for YouTube' : 'local files & signal ready');
+        const activeTools = ['ytdlp', 'ffmpeg', 'mpv'].filter((k) => t[k]).map((k) => (k === 'ytdlp' ? 'yt-dlp' : k));
+        const ytNote = activeTools.length
+          ? `${activeTools.join(' + ')} ready`
+          : (lastState.enabled ? (lastState.available ? 'install yt-dlp/ffmpeg/mpv (or Web tab)' : 'install yt-dlp/ffmpeg/mpv for YouTube') : 'local files & signal ready');
         sub = `Smooth 60 fps VideoTexture · 3D spatial sound · ${ytNote}`;
         pill = 'PRESS E OR B  ·  PLAY SIGNAL OR DROP VIDEO';
       }
@@ -1485,20 +1651,41 @@ export function createSageBrowserMonitor(deps) {
     }
 
     ctx.fillStyle = 'rgba(218,222,232,0.74)';
-    ctx.font = '400 21px "Segoe UI", system-ui, sans-serif';
-    ctx.fillText(sub, cx, h * 0.575);
+    ctx.font = '400 20px "Segoe UI", system-ui, sans-serif';
+    const maxSubW = w - 160;
+    const words = String(sub || '').split(/\s+/).filter(Boolean);
+    const subLines = [];
+    let curLine = '';
+    for (const wd of words) {
+      const test = curLine ? `${curLine} ${wd}` : wd;
+      if (ctx.measureText(test).width <= maxSubW || !curLine) {
+        curLine = test;
+      } else if (subLines.length < 2) {
+        subLines.push(curLine);
+        curLine = wd;
+      } else {
+        curLine = `${curLine}…`;
+        break;
+      }
+    }
+    if (curLine && subLines.length < 3) subLines.push(curLine);
+    if (subLines.length === 0) subLines.push('');
+    const lineH = 26;
+    const subStartY = h * 0.575 - ((subLines.length - 1) * lineH) / 2;
+    subLines.forEach((ln, i) => ctx.fillText(ln, cx, subStartY + i * lineH, maxSubW));
 
+    const pillY = Math.max(h * 0.665, subStartY + subLines.length * lineH + 28);
     ctx.font = '600 16px "Segoe UI", system-ui, sans-serif';
     const pw = ctx.measureText(pill).width + 52;
     const ph = 40;
-    _drawRoundRect(ctx, cx - pw / 2, h * 0.665 - ph / 2, pw, ph, 20);
+    _drawRoundRect(ctx, cx - pw / 2, pillY - ph / 2, pw, ph, 20);
     ctx.fillStyle = 'rgba(255,255,255,0.05)';
     ctx.fill();
     ctx.strokeStyle = pillColor;
     ctx.lineWidth = 1.6;
     ctx.stroke();
     ctx.fillStyle = pillColor;
-    ctx.fillText(pill, cx, h * 0.665 + 1);
+    ctx.fillText(pill, cx, pillY + 1);
 
     const t = lastState.tools || {};
     const toolLine = `TOOLS: yt-dlp ${t.ytdlp ? '✓' : '—'}  ·  mpv ${t.mpv ? '✓' : '—'}  ·  ffmpeg ${t.ffmpeg ? '✓' : '—'}  ·  lynx ${t.lynx ? '✓' : 'reader'}  ·  web ${lastState.available ? '✓' : '—'}`;
@@ -1541,6 +1728,12 @@ export function createSageBrowserMonitor(deps) {
     if (elMPlay) elMPlay.textContent = mediaPlaying ? '❚❚' : '▶';
     if (elMMute) elMMute.textContent = mediaMuted ? '🔇' : (mediaVolume < 0.35 ? '🔉' : '🔊');
     if (elMVol && document.activeElement !== elMVol) elMVol.value = String(mediaVolume);
+    if (elMEngine) {
+      elMEngine.textContent = mediaEnginePref.toUpperCase();
+      elMEngine.classList.toggle('active', mediaEnginePref !== 'auto');
+      elMEngine.disabled = !lastState.enabled || mediaMode === 'signal';
+      elMEngine.title = `Playback engine: ${mediaEnginePref} (click to cycle Auto → FFmpeg → mpv → Stream)`;
+    }
     if (elMSpatial) {
       elMSpatial.classList.toggle('active', mediaSpatial && Boolean(pannerNode || !audioCtx));
       elMSpatial.textContent = mediaSpatial ? '3D' : '2D';
@@ -1552,15 +1745,15 @@ export function createSageBrowserMonitor(deps) {
       if (elMDur) elMDur.textContent = 'LIVE';
       if (elMScrub) { elMScrub.disabled = true; elMScrub.value = '100'; }
     } else if (videoEl) {
-      const dur = Number.isFinite(videoEl.duration) ? videoEl.duration : 0;
-      const cur = Number.isFinite(videoEl.currentTime) ? videoEl.currentTime : 0;
+      const dur = _mediaDurationSec();
+      const cur = _mediaCurrentSec();
       if (elMTime) elMTime.textContent = _fmtTime(cur);
       if (elMDur) elMDur.textContent = dur > 0 ? _fmtTime(dur) : 'LIVE';
       if (elMScrub) {
         elMScrub.disabled = !(dur > 0);
         if (dur > 0 && !mediaScrubbing) {
           elMScrub.max = String(dur);
-          elMScrub.value = String(cur);
+          elMScrub.value = String(Math.min(dur, cur));
         }
       }
     }
@@ -1610,10 +1803,17 @@ export function createSageBrowserMonitor(deps) {
       elPowerBtn.textContent = mediaMode === 'idle' ? '▶' : '■';
       elPowerBtn.title = mediaMode === 'idle' ? 'Play live Test Signal' : 'Stop media';
       elPowerBtn.classList.toggle('is-on', mediaMode !== 'idle');
-      if (mediaLoading) elStatus.textContent = 'Loading…';
+      if (mediaLoading) elStatus.textContent = mediaItem?.engine ? `${mediaItem.engine} · Loading…` : 'Loading…';
       else if (mediaMode === 'signal') elStatus.textContent = mediaPlaying ? 'Signal · Live' : 'Signal · Paused';
       else if (mediaMode === 'video') elStatus.textContent = `${mediaItem?.engine || 'Media'} · ${mediaPlaying ? 'Playing' : 'Paused'}`;
-      else elStatus.textContent = lastState.tools?.ytdlp ? 'Media · yt-dlp' : 'Media · Ready';
+      else {
+        const t = lastState.tools || {};
+        if (t.ytdlp && t.ffmpeg) elStatus.textContent = 'Media · yt-dlp+ffmpeg';
+        else if (t.mpv) elStatus.textContent = 'Media · mpv';
+        else if (t.ytdlp) elStatus.textContent = 'Media · yt-dlp';
+        else if (t.ffmpeg) elStatus.textContent = 'Media · ffmpeg';
+        else elStatus.textContent = 'Media · Ready';
+      }
     } else if (channel === 'reader') {
       if (document.activeElement !== elUrl) {
         elUrl.value = readerPage?.url || 'sage://home';
@@ -1662,16 +1862,21 @@ export function createSageBrowserMonitor(deps) {
       showWake = true;
       elWakeTitle.textContent = 'CH-1 · Media Player (Zero Browser Bloat)';
       const t = lastState.tools || {};
+      const hasMediaTools = Boolean(t.ytdlp || t.mpv || t.ffmpeg);
       elWakeSub.textContent = mediaError
         ? mediaError
-        : (t.ytdlp
-            ? 'Paste any YouTube URL above, drop a video/audio file here, or play the built-in 3D audio signal.'
+        : (hasMediaTools
+            ? 'Paste any YouTube URL, HLS/DASH link, or website above — Sage picks the right engine (yt-dlp / ffmpeg / mpv / stream / Reader / Web) automatically.'
             : (lastState.enabled
-                ? 'Drop or open any .mp4/.webm/.mp3/.wav file right now. For YouTube: winget install yt-dlp.yt-dlp'
+                ? 'Drop or open any local media file, or paste a URL above (falls back to Web tab when available). For direct wall YouTube playback, install yt-dlp + ffmpeg or mpv (or drop their .exe files next to Artemis.exe).'
                 : 'Open or drop any local video/audio file (0 upload), or play the built-in 3D spatial audio signal.'));
       elWakeBtn.style.display = '';
       elWakeBtn.disabled = false;
-      elWakeBtn.textContent = '▶ Test Signal (3D Audio)';
+      if (mediaError && mediaFailedUrl && lastState.available) {
+        elWakeBtn.textContent = '↗ Open in Web';
+      } else {
+        elWakeBtn.textContent = '▶ Test Signal (3D Audio)';
+      }
       elWakeAltBtn.style.display = '';
       elWakeAltBtn.textContent = '📂 Open Local File';
     } else if (opened && channel === 'web' && !lastState.running) {
@@ -1758,7 +1963,9 @@ export function createSageBrowserMonitor(deps) {
     let data = {};
     try { data = text ? JSON.parse(text) : {}; } catch { data = { detail: text }; }
     if (!resp.ok) {
-      throw new Error(data.detail || `HTTP ${resp.status}`);
+      const err = new Error(data.detail || `HTTP ${resp.status}`);
+      err.status = resp.status;
+      throw err;
     }
     return data;
   }
@@ -1936,15 +2143,19 @@ export function createSageBrowserMonitor(deps) {
     const target = String(rawUrl || '').trim();
     if (!target) return;
     if (target.toLowerCase() === 'sage://signal') return _startSignal();
-    if (target.toLowerCase() === 'sage://home') {
+    if (target.toLowerCase() === 'sage://home' || target.toLowerCase() === 'sage://help') {
       if (channel === 'web' && lastState.running) return _navigateWeb('sage://home');
       return _loadReader('sage://home');
     }
-    if (_isMediaInput(target)) {
-      return _loadMediaUrl(target);
-    }
+    // Respect the user's explicit WEB channel choice (never hijack YouTube away from Edge).
     if (channel === 'web') {
       return _navigateWeb(target);
+    }
+    if (_isMediaInput(target)) {
+      return _loadMediaUrl(target, { allowWebFallback: true });
+    }
+    if (channel === 'media' && /^https?:\/\//i.test(target)) {
+      return _loadMediaUrl(target, { allowNonMediaFallback: true, allowWebFallback: true });
     }
     return _loadReader(target);
   }
@@ -1953,7 +2164,7 @@ export function createSageBrowserMonitor(deps) {
     if (channel === 'media') {
       if (name === 'reload' && mediaItem) {
         if (mediaMode === 'signal') _startSignal();
-        else if (mediaItem.source_url && !mediaItem.is_local_blob) _loadMediaUrl(mediaItem.source_url);
+        else if (mediaItem.source_url && !mediaItem.is_local_blob) _loadMediaUrl(mediaItem.source_url, { allowWebFallback: true });
       } else if (name === 'home') {
         _stopMedia({ notifyServer: true });
       }
@@ -2556,6 +2767,7 @@ export function createSageBrowserMonitor(deps) {
     elMDur = $('sb-m-dur');
     elMMute = $('sb-m-mute');
     elMVol = $('sb-m-vol');
+    elMEngine = $('sb-m-engine');
     elMSpatial = $('sb-m-spatial');
     elMSnap = $('sb-m-snap');
     elMFile = $('sb-m-file');
@@ -2587,8 +2799,16 @@ export function createSageBrowserMonitor(deps) {
     elCloseBtn?.addEventListener('click', () => close());
 
     elWakeBtn?.addEventListener('click', () => {
-      if (channel === 'media') _startSignal();
-      else if (!lastState.enabled) _setChannel('media');
+      if (channel === 'media') {
+        if (mediaError && mediaFailedUrl && lastState.available) {
+          const url = mediaFailedUrl;
+          _stopMedia({ notifyServer: true });
+          _setChannel('web');
+          _navigateWeb(url);
+        } else {
+          _startSignal();
+        }
+      } else if (!lastState.enabled) _setChannel('media');
       else _wakeBrowser();
     });
     elWakeAltBtn?.addEventListener('click', () => elMediaFile?.click());
@@ -2611,6 +2831,15 @@ export function createSageBrowserMonitor(deps) {
       _applyAudioGainAndRouting();
       _updateMediaBar();
     });
+    elMEngine?.addEventListener('click', () => {
+      const idx = MEDIA_ENGINE_CYCLE.indexOf(mediaEnginePref);
+      mediaEnginePref = MEDIA_ENGINE_CYCLE[(idx + 1) % MEDIA_ENGINE_CYCLE.length];
+      _updateMediaBar();
+      if (showToast) showToast(`Media engine: ${mediaEnginePref.toUpperCase()}`, 'info');
+      if (mediaMode === 'video' && mediaItem && !mediaItem.is_local_blob && mediaItem.source_url) {
+        _loadMediaUrl(mediaItem.source_url, { allowWebFallback: false });
+      }
+    });
     elMSpatial?.addEventListener('click', () => {
       mediaSpatial = !mediaSpatial;
       _applyAudioGainAndRouting();
@@ -2624,7 +2853,7 @@ export function createSageBrowserMonitor(deps) {
     elMScrub?.addEventListener('change', () => {
       mediaScrubbing = false;
       if (mediaMode === 'video' && videoEl && Number.isFinite(Number(elMScrub.value))) {
-        videoEl.currentTime = Number(elMScrub.value);
+        _seekMedia(Number(elMScrub.value));
       }
     });
 
@@ -2651,7 +2880,7 @@ export function createSageBrowserMonitor(deps) {
         return;
       }
       if (seek !== null && channel === 'media' && mediaMode === 'video' && videoEl) {
-        videoEl.currentTime = Number(seek) || 0;
+        _seekMedia(Number(seek) || 0);
         return;
       }
       if (channel === 'web' && lastState.running) {

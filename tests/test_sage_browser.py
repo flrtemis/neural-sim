@@ -595,3 +595,290 @@ def test_cdp_timeouts_return_504_with_stderr(tmp_path: Path, monkeypatch):
         mgr._running = False
         mgr._session_id = None
 
+
+def test_discover_media_tools_app_dir_and_prefer_mpv_exe(tmp_path: Path, monkeypatch):
+    import sage_monitor_channels as smc
+
+    app_dir = tmp_path / "artemis"
+    tools_dir = app_dir / "tools"
+    tools_dir.mkdir(parents=True)
+    for var in ("SAGE_MPV_BIN", "SAGE_YTDLP_BIN", "SAGE_FFMPEG_BIN", "SAGE_LYNX_BIN"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setattr(smc.shutil, "which", lambda _n: None)
+    monkeypatch.setattr(smc, "_extra_win_search_dirs", lambda: [])
+    monkeypatch.setattr(smc, "_search_winget_packages", lambda _n, _e: None)
+    monkeypatch.setattr(smc, "_app_search_dirs", lambda: [app_dir, tools_dir])
+    monkeypatch.setattr(smc.sys, "frozen", True, raising=False)
+
+    exe_suffix = ".exe" if sys.platform == "win32" else ""
+    yt = app_dir / f"yt-dlp{exe_suffix}"
+    ff = tools_dir / f"ffmpeg{exe_suffix}"
+    mpv_bin = app_dir / f"mpv{exe_suffix}"
+    yt.write_bytes(b"")
+    ff.write_bytes(b"")
+    mpv_bin.write_bytes(b"")
+
+    found = smc.discover_media_tools()
+    assert found["ytdlp"] == str(yt)
+    assert found["ffmpeg"] == str(ff)
+    assert found["mpv"] == str(mpv_bin)
+    assert found["lynx"] is None
+
+    # Prefer mpv.exe over mpv.com on Windows so killing the handle reaps mpv directly.
+    mpv_com = tmp_path / "mpv.com"
+    mpv_exe = tmp_path / "mpv.exe"
+    mpv_com.write_bytes(b"")
+    mpv_exe.write_bytes(b"")
+    monkeypatch.setattr(smc.sys, "platform", "win32")
+    assert smc._prefer_exe_over_com(str(mpv_com), "mpv") == str(mpv_exe)
+
+
+def test_dynamic_media_routing_youtube_hls_mpv_and_html(tmp_path: Path, monkeypatch):
+    import http.server
+    import socketserver
+    import subprocess as _sp
+    import sage_monitor_channels as smc
+
+    def _fake_run_with(payload: Dict[str, Any], rc: int = 0, stderr: str = ""):
+        def _run(cmd, **_kwargs):
+            return _sp.CompletedProcess(
+                cmd,
+                rc,
+                stdout=json.dumps(payload).encode("utf-8"),
+                stderr=stderr.encode("utf-8"),
+            )
+        return _run
+
+    # 1. Split avc1 + m4a with ffmpeg + mpv -> ffmpeg_mux (video/mp4), preserves both headers
+    media = smc.SageMediaManager()
+    monkeypatch.setattr(
+        smc,
+        "discover_media_tools",
+        lambda: {"ytdlp": "/bin/yt-dlp", "ffmpeg": "/bin/ffmpeg", "mpv": "/bin/mpv", "lynx": None},
+    )
+    split_mp4 = {
+        "title": "Test 1080p",
+        "webpage_url": "https://www.youtube.com/watch?v=abc123",
+        "duration": 125,
+        "requested_formats": [
+            {"url": "https://cdn.example/v.mp4", "vcodec": "avc1.640028", "acodec": "none", "http_headers": {"User-Agent": "UA-V", "Cookie": "c=1"}},
+            {"url": "https://cdn.example/a.m4a", "vcodec": "none", "acodec": "mp4a.40.2", "http_headers": {"User-Agent": "UA-A", "Referer": "https://www.youtube.com/"}},
+        ],
+    }
+    monkeypatch.setattr(smc.subprocess, "run", _fake_run_with(split_mp4))
+    pub = media.load_blocking("https://youtu.be/abc123", fetch_transcript=False)
+    assert pub["kind"] == "ffmpeg_mux"
+    assert pub["mime"] == "video/mp4"
+    assert pub["seekable"] is False
+    assert pub["has_fallback"] is True
+    item = media.get_item(pub["token"])
+    assert item is not None
+    assert item.http_headers["Cookie"] == "c=1"
+    assert item.audio_http_headers["Referer"] == "https://www.youtube.com/"
+    assert item.fallback_modes == ["ffmpeg_transcode", "mpv_pipe"]
+
+    ff_cmd, ff_mime = smc._build_ffmpeg_cmd("/bin/ffmpeg", item, "ffmpeg_mux", start_sec=12.5)
+    assert ff_mime == "video/mp4"
+    assert ff_cmd.count("-headers") == 2
+    assert ff_cmd.count("-ss") == 2
+    assert "Cookie: c=1\r\n" in ff_cmd
+    assert "Referer: https://www.youtube.com/\r\n" in ff_cmd
+
+    mpv_cmd, mpv_mime = smc._build_mpv_pipe_cmd("/bin/mpv", item, log_path="/tmp/m.log", start_sec=12.5, ytdlp_bin="/bin/yt-dlp")
+    assert mpv_mime == "video/mp4"
+    assert "--no-config" in mpv_cmd and "--really-quiet" in mpv_cmd
+    assert "--of=mp4" in mpv_cmd and "--o=-" in mpv_cmd
+    assert "--ofopts-add=movflags=frag_keyframe+empty_moov+default_base_moof" in mpv_cmd
+    assert "--log-file=/tmp/m.log" in mpv_cmd
+    assert "--start=12.50" in mpv_cmd
+    assert "--script-opts-add=ytdl_hook-ytdl_path=/bin/yt-dlp" in mpv_cmd
+    assert mpv_cmd[-2:] == ["--", "https://www.youtube.com/watch?v=abc123"]
+
+    # 2. Explicit engine="mpv" promotes mpv_pipe while keeping yt-dlp metadata & ffmpeg fallback
+    pub_mpv = media.load_blocking("https://youtu.be/abc123", fetch_transcript=False, engine="mpv")
+    assert pub_mpv["kind"] == "mpv_pipe"
+    assert pub_mpv["engine"] == "yt-dlp+mpv"
+    assert pub_mpv["title"] == "Test 1080p"
+    assert pub_mpv["duration"] == 125.0
+    assert "ffmpeg_mux" in media.get_item(pub_mpv["token"]).fallback_modes
+
+    # 3. Split vp9 + opus -> video/webm lossless remux
+    split_webm = {
+        "title": "VP9 Clip",
+        "webpage_url": "https://www.youtube.com/watch?v=vp9",
+        "requested_formats": [
+            {"url": "https://cdn.example/v.webm", "vcodec": "vp9", "acodec": "none"},
+            {"url": "https://cdn.example/a.webm", "vcodec": "none", "acodec": "opus"},
+        ],
+    }
+    monkeypatch.setattr(smc.subprocess, "run", _fake_run_with(split_webm))
+    pub_webm = media.load_blocking("https://youtu.be/vp9", fetch_transcript=False)
+    assert pub_webm["kind"] == "ffmpeg_mux"
+    assert pub_webm["mime"] == "video/webm"
+    wb_cmd, wb_mime = smc._build_ffmpeg_cmd("/bin/ffmpeg", media.get_item(pub_webm["token"]), "ffmpeg_mux")
+    assert wb_mime == "video/webm" and "-f" in wb_cmd and "webm" in wb_cmd
+
+    # 4. HLS m3u8_native must never be raw-proxied as remote
+    hls_info = {
+        "title": "Live HLS",
+        "webpage_url": "https://www.youtube.com/watch?v=live1",
+        "url": "https://cdn.example/manifest.m3u8",
+        "ext": "mp4",
+        "protocol": "m3u8_native",
+        "vcodec": "avc1",
+        "acodec": "mp4a",
+    }
+    monkeypatch.setattr(smc.subprocess, "run", _fake_run_with(hls_info))
+    pub_hls = media.load_blocking("https://youtu.be/live1", fetch_transcript=False)
+    assert pub_hls["kind"] == "ffmpeg_remux"
+
+    # Without ffmpeg (mpv only), HLS routes to mpv_pipe
+    monkeypatch.setattr(
+        smc,
+        "discover_media_tools",
+        lambda: {"ytdlp": "/bin/yt-dlp", "ffmpeg": None, "mpv": "/bin/mpv", "lynx": None},
+    )
+    pub_hls_mpv = media.load_blocking("https://youtu.be/live1", fetch_transcript=False)
+    assert pub_hls_mpv["kind"] == "mpv_pipe"
+
+    # 5. Split without ffmpeg falls back to non-HLS formats[] and preserves http_headers
+    split_with_prog = {
+        "title": "Fallback Prog",
+        "webpage_url": "https://www.youtube.com/watch?v=prog1",
+        "http_headers": {"User-Agent": "TopUA"},
+        "requested_formats": [
+            {"url": "https://cdn.example/v.mp4", "vcodec": "avc1", "acodec": "none"},
+            {"url": "https://cdn.example/a.m4a", "vcodec": "none", "acodec": "mp4a"},
+        ],
+        "formats": [
+            {"url": "https://cdn.example/p360.mp4", "ext": "mp4", "protocol": "https", "vcodec": "avc1", "acodec": "mp4a", "http_headers": {"X-Tok": "keep"}},
+            {"url": "https://cdn.example/hls.m3u8", "ext": "mp4", "protocol": "m3u8_native", "vcodec": "avc1", "acodec": "mp4a"},
+        ],
+    }
+    monkeypatch.setattr(smc.subprocess, "run", _fake_run_with(split_with_prog))
+    pub_prog = media.load_blocking("https://youtu.be/prog1", fetch_transcript=False)
+    assert pub_prog["kind"] == "remote"
+    assert media.get_item(pub_prog["token"]).remote_url == "https://cdn.example/p360.mp4"
+    assert media.get_item(pub_prog["token"]).http_headers == {"X-Tok": "keep"}
+
+    # 6. yt-dlp missing with mpv present -> falls back directly to mpv_pipe
+    monkeypatch.setattr(
+        smc,
+        "discover_media_tools",
+        lambda: {"ytdlp": None, "ffmpeg": None, "mpv": "/bin/mpv", "lynx": None},
+    )
+    pub_no_yt = media.load_blocking("https://youtu.be/xyz", fetch_transcript=False)
+    assert pub_no_yt["kind"] == "mpv_pipe"
+    assert pub_no_yt["engine"] == "mpv"
+
+    # Direct .m3u8 with only mpv -> mpv_pipe
+    pub_m3u8 = media.load_blocking("https://streams.example/live/index.m3u8", fetch_transcript=False)
+    assert pub_m3u8["kind"] == "mpv_pipe"
+
+    # 7. Non-media HTML page on arbitrary host -> HTTP 415 so UI routes to Reader/Web
+    class _HtmlOnly(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = b"<html><body>Hello world</body></html>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args):
+            pass
+
+    httpd = socketserver.TCPServer(("127.0.0.1", 0), _HtmlOnly)
+    port = httpd.server_address[1]
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        mgr = sb.SageBrowserManager(data_dir_provider=lambda: tmp_path)
+        app = FastAPI()
+        app.include_router(sb.create_browser_router(
+            mgr,
+            is_enabled=lambda: True,
+            is_request_allowed=lambda _r: True,
+            is_ws_allowed=lambda _w: True,
+        ))
+        with TestClient(app) as client:
+            r = client.post("/api/browser/media/load", json={"url": f"http://127.0.0.1:{port}/article"})
+            assert r.status_code == 415
+    finally:
+        httpd.shutdown()
+
+
+def test_stream_first_chunk_peek_auto_fallback_and_502(tmp_path: Path, monkeypatch):
+    import sage_monitor_channels as smc
+
+    fail_py = tmp_path / "fail.py"
+    fail_py.write_text("import sys; sys.stderr.write('boom-codec\\n'); sys.exit(1)\n", encoding="utf-8")
+    ok_py = tmp_path / "ok.py"
+    ok_py.write_text("import sys; sys.stdout.buffer.write(b'\\x00\\x00\\x00\\x18ftypmp42DATA'); sys.stdout.buffer.flush()\n", encoding="utf-8")
+
+    monkeypatch.setattr(
+        smc,
+        "discover_media_tools",
+        lambda: {"ytdlp": None, "ffmpeg": "/bin/ffmpeg", "mpv": "/bin/mpv", "lynx": None},
+    )
+
+    mgr = sb.SageBrowserManager(data_dir_provider=lambda: tmp_path)
+    media = smc.SageMediaManager()
+    app = FastAPI()
+    smc.register_channel_routes(
+        app.router,
+        media=media,
+        normalize_fn=sb.normalize_url,
+        is_enabled=lambda: True,
+        is_request_allowed=lambda _r: True,
+        require_access=lambda _r: None,
+        broadcast_fn=lambda _m: None,
+    )
+
+    # Primary ffmpeg fails with stderr, auto-falls back to mpv_pipe which emits bytes
+    monkeypatch.setattr(smc, "_build_ffmpeg_cmd", lambda *_a, **_kw: ([sys.executable, "-u", str(fail_py)], "video/mp4"))
+    monkeypatch.setattr(smc, "_build_mpv_pipe_cmd", lambda *_a, **_kw: ([sys.executable, "-u", str(ok_py)], "video/mp4"))
+
+    item = media._register(smc.MediaItem(
+        token="tok_fallback_ok_1234",
+        kind="ffmpeg_remux",
+        source_url="https://streams.example/a.m3u8",
+        remote_url="https://streams.example/a.m3u8",
+        title="Stream A",
+        mime="video/mp4",
+        engine="ffmpeg",
+        fallback_modes=["mpv_pipe"],
+    ))
+    with TestClient(app) as client:
+        r = client.get(item.to_public()["stream_url"])
+        assert r.status_code == 200
+        assert r.content == b"\x00\x00\x00\x18ftypmp42DATA"
+        assert r.headers.get("x-sage-engine") == "mpv"
+        assert item.kind == "mpv_pipe"
+        assert "boom-codec" in item.last_error
+
+        # Fallback endpoint reports exhausted (409) now
+        fb = client.post("/api/browser/media/fallback", json={"token": item.token})
+        assert fb.status_code == 409
+        assert "boom-codec" in fb.json()["detail"]
+
+        # Invalid mode rejected with 400
+        bad = client.get(f"{item.to_public()['stream_url']}&mode=exec_shell")
+        assert bad.status_code == 400
+
+        # When every engine fails before producing bytes, return 502 with stderr (never empty 200)
+        monkeypatch.setattr(smc, "_build_mpv_pipe_cmd", lambda *_a, **_kw: ([sys.executable, "-u", str(fail_py)], "video/mp4"))
+        item2 = media._register(smc.MediaItem(
+            token="tok_fallback_fail_56",
+            kind="ffmpeg_remux",
+            source_url="https://streams.example/b.m3u8",
+            remote_url="https://streams.example/b.m3u8",
+            title="Stream B",
+            mime="video/mp4",
+            engine="ffmpeg",
+            fallback_modes=["mpv_pipe"],
+        ))
+        r2 = client.get(item2.to_public()["stream_url"])
+        assert r2.status_code == 502
+        assert "boom-codec" in r2.json()["detail"]
+
+
