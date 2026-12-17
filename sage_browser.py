@@ -1323,6 +1323,7 @@ class SageBrowserManager:
 
     async def _navigate_locked(self, normalized: str) -> None:
         actual = self._home_data if normalized == HOME_URL else normalized
+        previous_url = self._url
         self._url = normalized
         self._title = "Sage Home" if normalized == HOME_URL else normalized
         self._loading = True
@@ -1341,6 +1342,12 @@ class SageBrowserManager:
         elif normalized == HOME_URL:
             self._loading = False
         await self._refresh_nav_state()
+        # Page.navigate's CDP reply can arrive before Chromium updates its history
+        # (notably on Windows Edge). Do not let a stale history snapshot report the
+        # previous page as the successful destination in this REST response.
+        if self._url == previous_url and normalized != previous_url and not res.get("errorText"):
+            self._url = normalized
+            self._title = normalized
         self._schedule_repaint_fallback(delay=0.35)
 
     async def navigate(self, raw_url: str) -> Dict[str, Any]:
