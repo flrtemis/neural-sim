@@ -2,7 +2,7 @@
 
 Each room/realm in the 3D Command Center streams independently as a standalone **WorldCell** — only **one** cell is resident in WebGL VRAM at a time, and the previous cell's geometry, materials, and textures are explicitly disposed on transition.
 
-When a cell folder has no `scene.glb`, ARTEMIS renders its built-in procedural PBR architectural shell automatically. To swap any room for a photorealistic Sketchfab (or Blender) 3D world, drop its files into a subfolder matching the cell ID below:
+**This is optional:** ARTEMIS runs normally without any downloaded world files or extra folders. When a cell folder has no `scene.glb`, ARTEMIS renders its built-in procedural PBR architectural shell automatically. To swap a room for a Sketchfab (or Blender) 3D world, place the files in a subfolder matching the cell ID below (for example, `worlds/central-atrium/scene.glb`):
 
 | Cell Folder | Floor | Realm |
 |---|---|---|
@@ -21,7 +21,7 @@ When a cell folder has no `scene.glb`, ARTEMIS renders its built-in procedural P
 - `preview.webp` / `preview.jpg` / `preview.png` *(optional)* — still image shown on the Skyrim-style door/fast-travel transition card while loading.
 - `cell.json` *(optional)* — overrides spawn position/yaw, model transform (`scale`, `offset`, `rotY`), Sage's anchor spot, collision bounds/obstacles, portal frames, and live wall-monitor quad anchors. See `manifest.example.json`.
 
-You can also point `ARTEMIS_WORLDS_DIR` to an external folder anywhere on disk (for example `D:\ARTEMIS\worlds`) so `.glb` packs never sit inside the repository or `Artemis.exe`.
+For the standalone `Artemis.exe`, the default optional location is a `worlds/` folder beside the executable. **You do not need to move or reorganize `Artemis.exe` to run Artemis.** For custom worlds, `worlds/` is the root and each cell gets its own subfolder (for example, `worlds/central-atrium/scene.glb`). Alternatively, set `ARTEMIS_WORLDS_DIR` to a separate Worlds root anywhere on disk (for example, `D:\ARTEMIS\worlds`); that root should contain the cell subfolders directly.
 
 ## Quick Blender Prep Checklist (for Sketchfab Models)
 
