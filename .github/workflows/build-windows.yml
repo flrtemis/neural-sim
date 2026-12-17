@@ -69,26 +69,6 @@ jobs:
         run: |
           python scripts/smoke_test_exe.py dist/Artemis.exe
 
-      - name: Real headless Microsoft Edge E2E smoke test
-        shell: pwsh
-        env:
-          SAGE_BROWSER_SOFTWARE_GL: "1"
-        run: |
-          $out = & python scripts/smoke_test_browser.py --exe dist/Artemis.exe --require-browser 2>&1
-          $rc = $LASTEXITCODE
-          $out | ForEach-Object { Write-Host $_ }
-          if ($rc -ne 0) {
-            $filtered = $out | Where-Object { $_ -notmatch '^INFO:\s+127\.0\.0\.1:' }
-            $tail = (($filtered | Select-Object -Last 30) -join " | ") -replace "[\r\n]+", " "
-            Write-Host "::error title=Edge E2E failure::$tail"
-            exit $rc
-          }
-
-      - name: Attest build provenance (free cryptographic GitHub attestation)
-        uses: actions/attest-build-provenance@v2
-        with:
-          subject-path: dist/Artemis.exe
-
       - name: Upload Artemis-windows-x64 artifact
         uses: actions/upload-artifact@v4
         with:
@@ -98,6 +78,32 @@ jobs:
             dist/Artemis.exe.sha256
           if-no-files-found: error
           retention-days: 90
+
+      - name: Real headless Microsoft Edge E2E smoke test
+        shell: pwsh
+        env:
+          SAGE_BROWSER_SOFTWARE_GL: "1"
+        run: |
+          $out = & python -u scripts/smoke_test_browser.py --exe dist/Artemis.exe --require-browser 2>&1
+          $rc = $LASTEXITCODE
+          $lines = @($out | ForEach-Object { "$_" })
+          $lines | ForEach-Object { Write-Host $_ }
+          if ($rc -ne 0) {
+            $filtered = @($lines | Where-Object { $_ -notmatch '^INFO:\s+127\.0\.0\.1:' })
+            $frames = @($filtered | Where-Object { $_ -match 'smoke_test_browser\.py", line |SMOKE_FAILURE:' } | Select-Object -Last 8)
+            if ($frames.Count -gt 0) {
+              $summary = ($frames -join " | ") -replace "[\r\n]+", " "
+              Write-Host "::error title=Edge E2E traceback::$summary"
+            }
+            $tail = (($filtered | Select-Object -Last 30) -join " | ") -replace "[\r\n]+", " "
+            Write-Host "::error title=Edge E2E failure::$tail"
+            exit $rc
+          }
+
+      - name: Attest build provenance (free cryptographic GitHub attestation)
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/Artemis.exe
 
       - name: Publish permanent public GitHub Release
         shell: pwsh

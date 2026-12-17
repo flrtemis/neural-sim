@@ -1517,18 +1517,26 @@ class SageBrowserManager:
         params: Dict[str, Any] = {"format": fmt}
         if fmt == "jpeg":
             params["quality"] = max(25, min(100, int(quality)))
-        res = await self._page_cdp("Page.captureScreenshot", params, timeout=15.0)
+        try:
+            res = await self._page_cdp("Page.captureScreenshot", params, timeout=30.0)
+        except asyncio.TimeoutError as exc:
+            tail = " | ".join(self._stderr_tail[-6:])
+            raise asyncio.TimeoutError(f"Page.captureScreenshot timed out; stderr={tail}") from exc
         b64 = res.get("data") or ""
         return base64.b64decode(b64) if b64 else b""
 
     async def extract_text(self) -> Dict[str, Any]:
         if not self._running or not self._session_id:
             raise RuntimeError("Sage's browser is in standby. Call POST /api/browser/start or /navigate first.")
-        res = await self._page_cdp(
-            "Runtime.evaluate",
-            {"expression": _EXTRACT_TEXT_JS, "returnByValue": True},
-            timeout=10.0,
-        )
+        try:
+            res = await self._page_cdp(
+                "Runtime.evaluate",
+                {"expression": _EXTRACT_TEXT_JS, "returnByValue": True},
+                timeout=25.0,
+            )
+        except asyncio.TimeoutError as exc:
+            tail = " | ".join(self._stderr_tail[-6:])
+            raise asyncio.TimeoutError(f"Runtime.evaluate (extract_text) timed out; stderr={tail}") from exc
         val = (res.get("result") or {}).get("value")
         if not isinstance(val, dict):
             return {
@@ -1798,6 +1806,8 @@ def create_browser_router(
                 media_type="image/png" if format == "png" else "image/jpeg",
                 headers={"Cache-Control": "no-store"},
             )
+        except asyncio.TimeoutError as exc:
+            raise HTTPException(status_code=504, detail=str(exc) or "Sage's browser screenshot timed out.")
         except RuntimeError as exc:
             raise HTTPException(status_code=503, detail=str(exc))
 
@@ -1808,6 +1818,8 @@ def create_browser_router(
             return await _proxy(request, "/api/browser/text", "GET")
         try:
             return JSONResponse(await manager.extract_text())
+        except asyncio.TimeoutError as exc:
+            raise HTTPException(status_code=504, detail=str(exc) or "Sage's browser text extraction timed out.")
         except RuntimeError as exc:
             raise HTTPException(status_code=503, detail=str(exc))
 

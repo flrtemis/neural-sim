@@ -55,6 +55,137 @@ def _wait_health(base: str, proc: subprocess.Popen, timeout: float = 90.0) -> di
     raise RuntimeError("Server did not become healthy in time")
 
 
+def _sb_call(
+    base: str,
+    opener: urllib.request.OpenerDirector,
+    method: str,
+    path: str,
+    body: dict | None = None,
+    timeout: float = 30.0,
+) -> bytes:
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    hdrs = {"Content-Type": "application/json"} if body is not None else {}
+    req = urllib.request.Request(f"{base}{path}", data=data, headers=hdrs, method=method)
+    t0 = time.monotonic()
+    try:
+        with opener.open(req, timeout=timeout) as r:
+            return r.read()
+    except urllib.error.HTTPError as exc:
+        dt = time.monotonic() - t0
+        detail = exc.read().decode("utf-8", errors="replace")[:1200]
+        raise RuntimeError(f"{method} {path} -> HTTP {exc.code} after {dt:.1f}s: {detail}") from exc
+    except (TimeoutError, socket.timeout) as exc:
+        dt = time.monotonic() - t0
+        raise RuntimeError(f"{method} {path} timed out after {dt:.1f}s (limit {timeout:.1f}s)") from exc
+    except urllib.error.URLError as exc:
+        if isinstance(exc.reason, (TimeoutError, socket.timeout)):
+            dt = time.monotonic() - t0
+            raise RuntimeError(f"{method} {path} timed out after {dt:.1f}s (limit {timeout:.1f}s)") from exc
+        raise
+
+
+def _run_sage_web_suite(base: str) -> None:
+    """Exercise Sage's isolated CDP WEB browser alone after Playwright's Edge closes.
+
+    Running two SwiftShader software-GL Edge instances concurrently (3D Three.js +
+    UnrealBloomPass plus Page.startScreencast) saturates CPU-only CI runners and
+    can contend on Windows Edge's named pipes. Pass 1 covers the 3D toolbar, READER,
+    and MEDIA channels inside Playwright; this pass verifies the full WEB lifecycle
+    with client timeouts strictly exceeding sage_browser.py's CDP timeouts.
+    """
+    time.sleep(1.5)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    sb_status = json.loads(_sb_call(base, opener, "GET", "/api/browser/status", timeout=15.0).decode("utf-8"))
+    assert sb_status["enabled"] is True, f"Expected browser enabled on loopback: {sb_status}"
+    assert sb_status["running"] is False, f"Expected browser in standby before WEB pass: {sb_status}"
+
+    if not sb_status["available"]:
+        if sys.platform == "win32":
+            raise AssertionError(f"Expected Edge/Chromium available on Windows runner: {sb_status}")
+        print(f"  /api/browser WEB pass skipped (engine unavailable on host: {sb_status.get('reason')})", flush=True)
+        return
+
+    started_ok = False
+    stopped_ok = False
+    print("  [sage-web] starting isolated browser (Playwright closed)...", flush=True)
+    t0 = time.monotonic()
+    started = json.loads(_sb_call(base, opener, "POST", "/api/browser/start", {}, timeout=95.0).decode("utf-8"))
+    print(
+        f"  [sage-web] /api/browser/start ({time.monotonic() - t0:.1f}s): "
+        f"running={started['running']} loading={started['loading']} url={started['url']}",
+        flush=True,
+    )
+    assert started["running"] is True, f"Expected browser running: {started}"
+    started_ok = True
+
+    try:
+        # Navigate to deterministic local page (server Page.navigate timeout = 45s + 5s nav state)
+        t0 = time.monotonic()
+        nav = json.loads(
+            _sb_call(base, opener, "POST", "/api/browser/navigate", {"url": f"{base}/audio-dream-lab"}, timeout=65.0).decode("utf-8")
+        )
+        print(
+            f"  [sage-web] /api/browser/navigate ({time.monotonic() - t0:.1f}s): "
+            f"url={nav['url']} loading={nav['loading']}",
+            flush=True,
+        )
+        assert "/audio-dream-lab" in nav["url"], f"Unexpected nav url: {nav}"
+        time.sleep(0.6)
+
+        # Dual semantic + visual views (server timeouts: extract_text=25s, screenshot=30s)
+        t0 = time.monotonic()
+        sem = json.loads(_sb_call(base, opener, "GET", "/api/browser/text", timeout=40.0).decode("utf-8"))
+        print(
+            f"  [sage-web] /api/browser/text ({time.monotonic() - t0:.1f}s): "
+            f"chars={len(sem.get('text', ''))} elements={len(sem.get('elements', []))}",
+            flush=True,
+        )
+        assert len(sem.get("text", "")) > 20, f"Expected non-empty text: {sem}"
+        assert isinstance(sem.get("elements"), list), "Expected elements list"
+
+        t0 = time.monotonic()
+        shot = _sb_call(base, opener, "GET", "/api/browser/screenshot", timeout=45.0)
+        print(
+            f"  [sage-web] /api/browser/screenshot ({time.monotonic() - t0:.1f}s): bytes={len(shot)}",
+            flush=True,
+        )
+        assert shot[:3] == b"\xff\xd8\xff", f"Expected JPEG screenshot, got {len(shot)} bytes"
+
+        # Blocked scheme check
+        bad_req = urllib.request.Request(
+            f"{base}/api/browser/navigate",
+            data=json.dumps({"url": "file:///C:/Windows/win.ini"}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            opener.open(bad_req, timeout=15.0)
+            raise AssertionError("Expected file:// URL to be rejected with HTTP 400")
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 400, f"Expected 400 for file://, got {exc.code}"
+        except (TimeoutError, socket.timeout) as exc:
+            raise RuntimeError("POST /api/browser/navigate (file://) timed out after 15.0s") from exc
+        print("  [sage-web] blocked file:// scheme rejected with HTTP 400", flush=True)
+
+        # Clean sleep/stop
+        t0 = time.monotonic()
+        stopped = json.loads(_sb_call(base, opener, "POST", "/api/browser/stop", {}, timeout=25.0).decode("utf-8"))
+        assert stopped["running"] is False, f"Expected browser stopped: {stopped}"
+        stopped_ok = True
+        print(
+            f"  [sage-web] /api/browser/stop ({time.monotonic() - t0:.1f}s): ok "
+            f"({started['engine']}, screenshot={len(shot)} B, elements={len(sem['elements'])})",
+            flush=True,
+        )
+    finally:
+        if started_ok and not stopped_ok:
+            try:
+                _sb_call(base, opener, "POST", "/api/browser/stop", {}, timeout=15.0)
+            except Exception as stop_exc:
+                print(f"  [sage-web] cleanup stop failed: {stop_exc}", flush=True)
+
+
 def _is_ignorable_console_error(text: str, url: str = "") -> bool:
     low = (text or "").lower()
     ulow = (url or "").lower()
@@ -213,21 +344,11 @@ def _run_suite(base: str, scan_dir: Path, *, webgpu_probe: bool = False) -> None
                 )
                 print("  /3d File Galaxy layout/color/native-scan/exit verified")
 
-                # 4. Sage standalone wall browser monitor (real isolated Edge/Chromium via CDP)
+                # 4. Sage standalone wall browser UI + zero-browser READER/MEDIA channels
+                # (The isolated CDP WEB browser runs alone in _run_sage_web_suite after Edge #1 closes.)
                 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
-                def _sb_call(method: str, path: str, body: dict | None = None, timeout: float = 30.0) -> bytes:
-                    data = json.dumps(body).encode("utf-8") if body is not None else None
-                    hdrs = {"Content-Type": "application/json"} if body is not None else {}
-                    req = urllib.request.Request(f"{base}{path}", data=data, headers=hdrs, method=method)
-                    try:
-                        with opener.open(req, timeout=timeout) as r:
-                            return r.read()
-                    except urllib.error.HTTPError as exc:
-                        detail = exc.read().decode("utf-8", errors="replace")[:1200]
-                        raise RuntimeError(f"{method} {path} -> HTTP {exc.code}: {detail}") from exc
-
-                sb_status = json.loads(_sb_call("GET", "/api/browser/status", timeout=5.0).decode("utf-8"))
+                sb_status = json.loads(_sb_call(base, opener, "GET", "/api/browser/status", timeout=15.0).decode("utf-8"))
                 print(f"  /api/browser/status: enabled={sb_status['enabled']} available={sb_status['available']} engine={sb_status['engine']}")
                 assert sb_status["enabled"] is True, f"Expected browser enabled on loopback: {sb_status}"
                 assert sb_status["running"] is False, "Expected browser in 0-idle-RAM standby initially"
@@ -247,7 +368,7 @@ def _run_suite(base: str, scan_dir: Path, *, webgpu_probe: bool = False) -> None
                 print("  /3d Sage browser toolbar opened")
 
                 # Verify READER channel (offline/loopback HTML -> text + links, 0 browser RAM)
-                rd = json.loads(_sb_call("POST", "/api/browser/reader", {"url": f"{base}/audio-dream-lab"}, timeout=10.0).decode("utf-8"))
+                rd = json.loads(_sb_call(base, opener, "POST", "/api/browser/reader", {"url": f"{base}/audio-dream-lab"}, timeout=15.0).decode("utf-8"))
                 assert rd.get("engine") in ("lynx", "reader"), f"Unexpected reader engine: {rd}"
                 assert len(rd.get("text", "")) > 20, f"Empty reader text: {rd}"
                 print(f"  /api/browser/reader verified (engine={rd['engine']}, chars={len(rd['text'])})")
@@ -262,64 +383,15 @@ def _run_suite(base: str, scan_dir: Path, *, webgpu_probe: bool = False) -> None
                     + b"data" + _struct.pack("<I", len(pcm)) + pcm
                 )
                 wav_path.write_bytes(wav_bytes)
-                loaded = json.loads(_sb_call("POST", "/api/browser/media/load", {"url": str(wav_path), "broadcast": False}, timeout=10.0).decode("utf-8"))
+                loaded = json.loads(_sb_call(base, opener, "POST", "/api/browser/media/load", {"url": str(wav_path), "broadcast": False}, timeout=15.0).decode("utf-8"))
                 stream_url = loaded["item"]["stream_url"]
                 s_req = urllib.request.Request(f"{base}{stream_url}", headers={"Range": "bytes=0-11"})
-                with opener.open(s_req, timeout=5.0) as s_resp:
+                with opener.open(s_req, timeout=15.0) as s_resp:
                     assert s_resp.status == 206, f"Expected 206 Partial Content, got {s_resp.status}"
                     head = s_resp.read()
                     assert head[:4] == b"RIFF" and head[8:12] == b"WAVE", f"Bad WAV header slice: {head!r}"
-                _sb_call("POST", "/api/browser/media/stop", {}, timeout=5.0)
+                _sb_call(base, opener, "POST", "/api/browser/media/stop", {}, timeout=15.0)
                 print(f"  /api/browser/media verified (engine={loaded['item']['engine']}, 206 Range ok)")
-
-                if sb_status["available"]:
-                    started = json.loads(_sb_call("POST", "/api/browser/start", {}, timeout=60.0).decode("utf-8"))
-                    print(f"  /api/browser/start: running={started['running']} loading={started['loading']} url={started['url']}")
-                    assert started["running"] is True, f"Expected browser running: {started}"
-                    page.wait_for_function(
-                        "() => { const t = document.getElementById('sb-status')?.textContent || ''; return t.includes('Live') || t.includes('Loading'); }",
-                        timeout=15_000,
-                    )
-                    # Navigate to deterministic local page
-                    nav = json.loads(_sb_call("POST", "/api/browser/navigate", {"url": f"{base}/audio-dream-lab"}, timeout=55.0).decode("utf-8"))
-                    assert "/audio-dream-lab" in nav["url"], f"Unexpected nav url: {nav}"
-                    page.wait_for_timeout(600)
-
-                    # Dual semantic + visual views
-                    sem = json.loads(_sb_call("GET", "/api/browser/text", timeout=10.0).decode("utf-8"))
-                    assert len(sem.get("text", "")) > 20, f"Expected non-empty text: {sem}"
-                    assert isinstance(sem.get("elements"), list), "Expected elements list"
-                    shot = _sb_call("GET", "/api/browser/screenshot", timeout=15.0)
-                    assert shot[:3] == b"\xff\xd8\xff", f"Expected JPEG screenshot, got {len(shot)} bytes"
-
-                    # Blocked scheme check
-                    bad_req = urllib.request.Request(
-                        f"{base}/api/browser/navigate",
-                        data=json.dumps({"url": "file:///C:/Windows/win.ini"}).encode("utf-8"),
-                        headers={"Content-Type": "application/json"}, method="POST",
-                    )
-                    try:
-                        opener.open(bad_req, timeout=5.0)
-                        raise AssertionError("Expected file:// URL to be rejected with HTTP 400")
-                    except urllib.error.HTTPError as exc:
-                        assert exc.code == 400, f"Expected 400 for file://, got {exc.code}"
-
-                    # Open Sage View drawer inside /3d
-                    page.click("#sb-text-btn")
-                    page.wait_for_function(
-                        "() => document.getElementById('sage-browser-drawer')?.classList.contains('open')",
-                        timeout=5_000,
-                    )
-                    page.wait_for_timeout(400)
-
-                    # Clean sleep/stop
-                    stopped = json.loads(_sb_call("POST", "/api/browser/stop", {}, timeout=15.0).decode("utf-8"))
-                    assert stopped["running"] is False, f"Expected browser stopped: {stopped}"
-                    print(f"  /3d Sage wall browser verified ({started['engine']}, screenshot={len(shot)} B, elements={len(sem['elements'])})")
-                elif sys.platform == "win32":
-                    raise AssertionError(f"Expected Edge/Chromium available on Windows runner: {sb_status}")
-                else:
-                    print(f"  /3d Sage wall browser UI verified (engine unavailable on host: {sb_status.get('reason')})")
 
                 page.evaluate("() => window.closeSageBrowser({ immediate: true })")
                 page.wait_for_function(
@@ -342,6 +414,11 @@ def _run_suite(base: str, scan_dir: Path, *, webgpu_probe: bool = False) -> None
 
 
 def main() -> int:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(line_buffering=True)
+        except Exception:
+            pass
     parser = argparse.ArgumentParser(description="Headless browser E2E smoke test for Neural-Sim v2")
     parser.add_argument("--exe", type=str, default="", help="Path to Artemis.exe (or shim) to launch isolated")
     parser.add_argument("--url", type=str, default="", help="Existing server base URL (e.g. http://127.0.0.1:7860)")
@@ -402,7 +479,10 @@ def main() -> int:
             print(f"ERROR during --enable-unsafe-webgpu pass: {exc}", file=sys.stderr)
             raise
 
-        print("ALL HEADLESS BROWSER E2E CHECKS PASSED.")
+        # Pass 2: run Sage's isolated CDP Edge/Chromium alone after both Playwright passes close.
+        _run_sage_web_suite(base)
+
+        print("ALL HEADLESS BROWSER E2E CHECKS PASSED.", flush=True)
         return 0
     except Exception as exc:
         import traceback

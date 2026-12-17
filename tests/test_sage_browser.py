@@ -558,3 +558,40 @@ def test_reader_and_media_channels_and_privacy(tmp_path: Path):
             assert c_off.post("/api/browser/media/load", json={"url": str(wav_file)}).status_code == 403
     finally:
         httpd.shutdown()
+
+
+def test_cdp_timeouts_return_504_with_stderr(tmp_path: Path, monkeypatch):
+    mgr = sb.SageBrowserManager(data_dir_provider=lambda: tmp_path)
+    mgr._running = True
+    mgr._session_id = "sess-timeout"
+    mgr._stderr_tail = ["mock edge stderr line"]
+
+    async def _slow_cdp(*_args, **_kwargs):
+        raise asyncio.TimeoutError()
+
+    monkeypatch.setattr(mgr, "_page_cdp", _slow_cdp)
+
+    app = FastAPI()
+    app.include_router(sb.create_browser_router(
+        mgr,
+        is_enabled=lambda: True,
+        is_request_allowed=lambda _r: True,
+        is_ws_allowed=lambda _w: True,
+    ))
+    with TestClient(app) as client:
+        r_nav = client.post("/api/browser/navigate", json={"url": "http://127.0.0.1:7860/audio-dream-lab"})
+        assert r_nav.status_code == 504
+        assert "mock edge stderr line" in r_nav.json()["detail"]
+
+        r_txt = client.get("/api/browser/text")
+        assert r_txt.status_code == 504
+        assert "mock edge stderr line" in r_txt.json()["detail"]
+
+        r_shot = client.get("/api/browser/screenshot")
+        assert r_shot.status_code == 504
+        assert "mock edge stderr line" in r_shot.json()["detail"]
+
+        # Reset flags so TestClient shutdown doesn't wait on a fake CDP socket.
+        mgr._running = False
+        mgr._session_id = None
+
