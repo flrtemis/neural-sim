@@ -367,8 +367,9 @@ def _run_suite(base: str, scan_dir: Path, *, webgpu_probe: bool = False) -> None
                 )
                 print("  /3d Sage browser toolbar opened")
 
-                # Verify READER channel (offline/loopback HTML -> text + links, 0 browser RAM)
-                rd = json.loads(_sb_call(base, opener, "POST", "/api/browser/reader", {"url": f"{base}/audio-dream-lab"}, timeout=15.0).decode("utf-8"))
+                # Verify READER channel (offline/loopback HTML -> text + links, 0 browser RAM;
+                # timeout exceeds fetch_reader_page's 14s lynx + 12s HTTP fallback budget).
+                rd = json.loads(_sb_call(base, opener, "POST", "/api/browser/reader", {"url": f"{base}/audio-dream-lab"}, timeout=35.0).decode("utf-8"))
                 assert rd.get("engine") in ("lynx", "reader"), f"Unexpected reader engine: {rd}"
                 assert len(rd.get("text", "")) > 20, f"Empty reader text: {rd}"
                 print(f"  /api/browser/reader verified (engine={rd['engine']}, chars={len(rd['text'])})")

@@ -288,43 +288,90 @@ def _prefer_exe_over_com(found: str, name: str) -> str:
     return found
 
 
-def _find_cli(name: str, env_var: str, sibling_dirs: Optional[List[Path]] = None) -> Optional[str]:
+def _find_cli(
+    name: str,
+    env_var: str,
+    sibling_dirs: Optional[List[Path]] = None,
+    *,
+    app_dirs: Optional[List[Path]] = None,
+    extra_win_dirs: Optional[List[Path]] = None,
+) -> Optional[str]:
     override = (os.environ.get(env_var) or "").strip()
     if override and Path(override).is_file():
         return _prefer_exe_over_com(str(Path(override).resolve()), name)
     exe_name = f"{name}.exe" if sys.platform == "win32" else name
-    for d in _app_search_dirs():
+    for d in (app_dirs if app_dirs is not None else _app_search_dirs()):
         cand = d / exe_name
         if cand.is_file():
             return _prefer_exe_over_com(str(cand), name)
     found = shutil.which(name)
     if found:
         return _prefer_exe_over_com(found, name)
-    for d in list(sibling_dirs or []) + _extra_win_search_dirs():
+    win_dirs = extra_win_dirs if extra_win_dirs is not None else _extra_win_search_dirs()
+    for d in list(sibling_dirs or []) + win_dirs:
         cand = d / exe_name
         if cand.is_file():
             return _prefer_exe_over_com(str(cand), name)
     return _search_winget_packages(name, exe_name)
 
 
-def discover_media_tools() -> Dict[str, Optional[str]]:
-    """Auto-detect optional companion CLI tools (mpv, yt-dlp, ffmpeg, lynx)."""
-    mpv = _find_cli("mpv", "SAGE_MPV_BIN")
+_TOOLS_CACHE_TTL = 30.0
+_tools_cache_lock = threading.Lock()
+_tools_cache_key: Optional[Tuple[Any, ...]] = None
+_tools_cache_ts: float = 0.0
+_tools_cache_val: Optional[Dict[str, Optional[str]]] = None
+
+
+def clear_tool_cache() -> None:
+    """Invalidate the cached CLI tool discovery snapshot."""
+    global _tools_cache_key, _tools_cache_ts, _tools_cache_val
+    with _tools_cache_lock:
+        _tools_cache_key = None
+        _tools_cache_ts = 0.0
+        _tools_cache_val = None
+
+
+def discover_media_tools(*, refresh: bool = False) -> Dict[str, Optional[str]]:
+    """Auto-detect optional companion CLI tools (mpv, yt-dlp, ffmpeg, lynx), cached briefly."""
+    global _tools_cache_key, _tools_cache_ts, _tools_cache_val
+    cache_key = (
+        os.environ.get("SAGE_MPV_BIN", ""),
+        os.environ.get("SAGE_YTDLP_BIN", ""),
+        os.environ.get("SAGE_FFMPEG_BIN", ""),
+        os.environ.get("SAGE_LYNX_BIN", ""),
+        os.environ.get("PATH", ""),
+        bool(getattr(sys, "frozen", False)),
+        sys.platform,
+    )
+    now = time.monotonic()
+    if not refresh:
+        with _tools_cache_lock:
+            if _tools_cache_val is not None and _tools_cache_key == cache_key and (now - _tools_cache_ts) < _TOOLS_CACHE_TTL:
+                return dict(_tools_cache_val)
+
+    app_dirs = _app_search_dirs()
+    win_dirs = _extra_win_search_dirs()
+    mpv = _find_cli("mpv", "SAGE_MPV_BIN", app_dirs=app_dirs, extra_win_dirs=win_dirs)
     mpv_dirs = [Path(mpv).parent] if mpv else []
-    ffmpeg = _find_cli("ffmpeg", "SAGE_FFMPEG_BIN", sibling_dirs=mpv_dirs)
+    ffmpeg = _find_cli("ffmpeg", "SAGE_FFMPEG_BIN", sibling_dirs=mpv_dirs, app_dirs=app_dirs, extra_win_dirs=win_dirs)
     ffmpeg_dirs = [Path(ffmpeg).parent] if ffmpeg else []
-    ytdlp = _find_cli("yt-dlp", "SAGE_YTDLP_BIN", sibling_dirs=mpv_dirs + ffmpeg_dirs)
+    ytdlp = _find_cli("yt-dlp", "SAGE_YTDLP_BIN", sibling_dirs=mpv_dirs + ffmpeg_dirs, app_dirs=app_dirs, extra_win_dirs=win_dirs)
     if ytdlp is None and not getattr(sys, "frozen", False):
         with suppress(Exception):
             if importlib.util.find_spec("yt_dlp") is not None:
                 ytdlp = f"{sys.executable} -m yt_dlp"
-    lynx = _find_cli("lynx", "SAGE_LYNX_BIN")
-    return {
+    lynx = _find_cli("lynx", "SAGE_LYNX_BIN", app_dirs=app_dirs, extra_win_dirs=win_dirs)
+    result = {
         "ytdlp": ytdlp,
         "mpv": mpv,
         "ffmpeg": ffmpeg,
         "lynx": lynx,
     }
+    with _tools_cache_lock:
+        _tools_cache_key = cache_key
+        _tools_cache_ts = time.monotonic()
+        _tools_cache_val = dict(result)
+    return result
 
 
 def tools_summary(*, include_paths: bool = False) -> Dict[str, Any]:
@@ -1753,6 +1800,13 @@ class SageMediaManager:
                 source_url=target,
                 title=target,
                 engine_pref=engine_pref,
+            )
+        # Re-probe once in case the user just dropped yt-dlp/mpv beside Artemis.exe.
+        clear_tool_cache()
+        refreshed = discover_media_tools()
+        if refreshed.get("ytdlp") or refreshed.get("mpv"):
+            return self._load_media_site(
+                target, fetch_transcript=fetch_transcript, engine_pref=engine_pref, tools=refreshed
             )
         raise RuntimeError(
             self._missing_media_tools_msg("YouTube / video-site playback on Media needs yt-dlp (plus ffmpeg or mpv)")

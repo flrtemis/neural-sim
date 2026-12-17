@@ -618,11 +618,29 @@ def test_discover_media_tools_app_dir_and_prefer_mpv_exe(tmp_path: Path, monkeyp
     ff.write_bytes(b"")
     mpv_bin.write_bytes(b"")
 
+    smc.clear_tool_cache()
     found = smc.discover_media_tools()
     assert found["ytdlp"] == str(yt)
     assert found["ffmpeg"] == str(ff)
     assert found["mpv"] == str(mpv_bin)
     assert found["lynx"] is None
+
+    # Subsequent calls reuse the TTL cache without rescanning disk until cleared.
+    calls = 0
+    orig_find = smc._find_cli
+
+    def _counting_find(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return orig_find(*args, **kwargs)
+
+    monkeypatch.setattr(smc, "_find_cli", _counting_find)
+    assert smc.discover_media_tools()["mpv"] == str(mpv_bin)
+    assert calls == 0
+    smc.clear_tool_cache()
+    assert smc.discover_media_tools()["mpv"] == str(mpv_bin)
+    assert calls > 0
+    smc.clear_tool_cache()
 
     # Prefer mpv.exe over mpv.com on Windows so killing the handle reaps mpv directly.
     mpv_com = tmp_path / "mpv.com"
@@ -821,7 +839,6 @@ def test_stream_first_chunk_peek_auto_fallback_and_502(tmp_path: Path, monkeypat
         lambda: {"ytdlp": None, "ffmpeg": "/bin/ffmpeg", "mpv": "/bin/mpv", "lynx": None},
     )
 
-    mgr = sb.SageBrowserManager(data_dir_provider=lambda: tmp_path)
     media = smc.SageMediaManager()
     app = FastAPI()
     smc.register_channel_routes(
