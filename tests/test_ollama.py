@@ -33,6 +33,15 @@ def test_ollama_models_requires_loopback_and_returns_model_names(monkeypatch):
         assert blocked_start.status_code == 403
 
 
+def test_ollama_chat_timeout_defaults_to_five_minutes_and_can_be_overridden(monkeypatch):
+    monkeypatch.delenv("ARTEMIS_OLLAMA_CHAT_TIMEOUT", raising=False)
+    assert server._ollama_chat_timeout_seconds() == 300.0
+    monkeypatch.setenv("ARTEMIS_OLLAMA_CHAT_TIMEOUT", "420")
+    assert server._ollama_chat_timeout_seconds() == 420.0
+    monkeypatch.setenv("ARTEMIS_OLLAMA_CHAT_TIMEOUT", "9999")
+    assert server._ollama_chat_timeout_seconds() == 1800.0
+
+
 def test_ollama_chat_validates_model_and_sends_messages(monkeypatch):
     monkeypatch.setattr(server, "_bind_host", "127.0.0.1")
     monkeypatch.setattr(server, "_find_ollama", lambda: ("http://127.0.0.1:11434", ["qwen3:8b"], None))
@@ -48,6 +57,7 @@ def test_ollama_chat_validates_model_and_sends_messages(monkeypatch):
         assert ok.status_code == 200 and ok.json() == {"response": "Hello from Ollama."}
         assert calls[0][0] == "http://127.0.0.1:11434/api/chat"
         assert calls[0][1]["stream"] is False
+        assert calls[0][2] == 300.0
         bad = client.post("/api/ollama/chat", json={"model": "missing", "messages": [{"role": "user", "content": "Hello"}]})
         assert bad.status_code == 400
 

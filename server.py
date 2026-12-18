@@ -825,6 +825,15 @@ def _local_ollama_urls() -> list[str]:
     return list(dict.fromkeys(candidates))
 
 
+def _ollama_chat_timeout_seconds() -> float:
+    """Allow enough time for Ollama's first request to load a large model."""
+    try:
+        seconds = int(os.environ.get("ARTEMIS_OLLAMA_CHAT_TIMEOUT", "300"))
+    except (TypeError, ValueError):
+        seconds = 300
+    return float(max(30, min(seconds, 1800)))
+
+
 def _ollama_request_json(url: str, payload: Optional[dict] = None, *, timeout: float = 8.0) -> dict:
     import urllib.request
 
@@ -1119,7 +1128,8 @@ async def ollama_chat(request: Request):
     try:
         result = await asyncio.to_thread(
             _ollama_request_json, f"{base}/api/chat",
-            {"model": model, "messages": clean_messages, "stream": False}, timeout=120.0,
+            {"model": model, "messages": clean_messages, "stream": False},
+            timeout=_ollama_chat_timeout_seconds(),
         )
         message = result.get("message")
         content = message.get("content", "") if isinstance(message, dict) else ""
