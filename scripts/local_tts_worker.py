@@ -22,20 +22,24 @@ VOICE = None
 VOICE_LOCK = threading.Lock()
 
 
-def synthesize(text: str, voice_dir: str) -> bytes:
+def synthesize(text: str, voice_dir: str, speak_script: str) -> bytes:
     global VOICE
     if not isinstance(text, str) or not text.strip() or len(text) > 24_000:
         raise ValueError("Enter between 1 and 24,000 characters.")
     with VOICE_LOCK:
         if VOICE is None:
-            helper = ROOT / "artemis_speak.py"
+            helper = Path(speak_script).resolve()
             spec = importlib.util.spec_from_file_location("artemis_speak", helper)
             if spec is None or spec.loader is None:
-                raise RuntimeError("The bundled XTTS helper could not be loaded.")
+                raise RuntimeError("The configured XTTS helper could not be loaded.")
             module = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(module)
             voice_spec = module.find_voice(voice_dir)
             module.check_voice(voice_spec)
+            # Older copies of speak.py call self.log only on the raw-checkpoint
+            # fallback without initializing it on the instance.
+            if not hasattr(module.Voice, "log"):
+                module.Voice.log = print
             VOICE = (module, module.Voice(voice_spec))
         module, voice = VOICE
         chunks = module.split_sentences(text, max_chars=350)
@@ -60,7 +64,7 @@ def synthesize(text: str, voice_dir: str) -> bytes:
         return output.getvalue()
 
 
-def make_handler(token: str, voice_dir: str):
+def make_handler(token: str, voice_dir: str, speak_script: str):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, _fmt, *_args):
             # Never log the user's text or the local authorization token.
@@ -94,7 +98,7 @@ def make_handler(token: str, voice_dir: str):
                 if size < 1 or size > 96_000:
                     return self._send(413, b'{"error":"Request too large"}', "application/json")
                 payload = json.loads(self.rfile.read(size).decode("utf-8"))
-                audio = synthesize(payload.get("text"), voice_dir)
+                audio = synthesize(payload.get("text"), voice_dir, speak_script)
                 return self._send(200, audio, "audio/wav")
             except (Exception, SystemExit) as exc:
                 detail = json.dumps({"error": str(exc)[:1000]}).encode("utf-8")
@@ -107,11 +111,15 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--voice-dir", required=True)
+    parser.add_argument("--speak-script", required=True)
     args = parser.parse_args()
     token = os.environ.get("ARTEMIS_TTS_WORKER_TOKEN", "")
     if len(token) < 32:
         raise SystemExit("Missing local worker authorization token.")
-    server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(token, args.voice_dir))
+    server = ThreadingHTTPServer(
+        ("127.0.0.1", args.port),
+        make_handler(token, args.voice_dir, args.speak_script),
+    )
     server.daemon_threads = True
     try:
         server.serve_forever()

@@ -867,18 +867,24 @@ def _tts_voice_dir() -> Path:
 def _tts_python_executable(voice_dir: Path) -> Path:
     configured = os.environ.get("ARTEMIS_TTS_PYTHON") or os.environ.get("FORGE_PY")
     candidates = [Path(os.path.expandvars(os.path.expanduser(configured.strip().strip('"'))))] if configured else []
-    forge_root = voice_dir.parent.parent
-    if sys.platform == "win32":
-        candidates.append(forge_root / ".venv" / "Scripts" / "python.exe")
-    else:
-        candidates.append(forge_root / ".venv" / "bin" / "python")
+    forge_roots = [Path.home() / "Desktop" / "forge", voice_dir.parent.parent, Path.home() / "forge"]
+    # The model may be exported under ~/forge while FORGE itself (and its
+    # virtualenv) lives under ~/Desktop/forge; the supplied say.bat checks the
+    # latter via its sibling ..\\.venv path.
+    forge_roots = list(dict.fromkeys(forge_roots))
+    for forge_root in forge_roots:
+        if sys.platform == "win32":
+            candidates.append(forge_root / ".venv" / "Scripts" / "python.exe")
+        else:
+            candidates.append(forge_root / ".venv" / "bin" / "python")
     for candidate in candidates:
         if candidate.is_file():
             return candidate.resolve()
-    expected = str(candidates[0]) if configured and candidates else str(candidates[-1])
+    searched = ", ".join(str(path) for path in candidates)
     raise FileNotFoundError(
         "Could not find FORGE's TTS Python environment. Set ARTEMIS_TTS_PYTHON "
-        f"to the Python executable that has torch and coqui-TTS installed (expected: {expected})."
+        "to the Python executable that has torch and coqui-TTS installed. "
+        f"Checked: {searched}."
     )
 
 
@@ -887,6 +893,21 @@ def _tts_worker_script() -> Path:
         if candidate.is_file():
             return candidate.resolve()
     raise FileNotFoundError("The bundled local XTTS worker was not found.")
+
+
+def _tts_speak_script() -> Path:
+    configured = os.environ.get("ARTEMIS_TTS_SCRIPT")
+    candidates = [Path(os.path.expandvars(os.path.expanduser(configured.strip().strip('"'))))] if configured else []
+    candidates.extend((
+        Path.home() / "Desktop" / "forge" / "use-my-voice" / "speak.py",
+        Path.home() / "forge" / "use-my-voice" / "speak.py",
+        ROOT_DIR / "scripts" / "artemis_speak.py",
+        EXE_DIR / "scripts" / "artemis_speak.py",
+    ))
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate.resolve()
+    raise FileNotFoundError("Could not find the user's speak.py helper or Artemis's bundled XTTS helper.")
 
 
 def _tts_worker_request(method: str, path: str, payload: Optional[dict] = None, *, timeout: float = 8.0) -> bytes:
@@ -918,6 +939,7 @@ def _start_tts_worker() -> None:
             )
         python = _tts_python_executable(voice_dir)
         script = _tts_worker_script()
+        speak_script = _tts_speak_script()
         token = secrets.token_urlsafe(32)
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
             sock.bind(("127.0.0.1", 0))
@@ -926,7 +948,7 @@ def _start_tts_worker() -> None:
         env["ARTEMIS_TTS_WORKER_TOKEN"] = token
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
         proc = subprocess.Popen(
-            [str(python), "-u", str(script), "--port", str(port), "--voice-dir", str(voice_dir)],
+            [str(python), "-u", str(script), "--port", str(port), "--voice-dir", str(voice_dir), "--speak-script", str(speak_script)],
             cwd=str(script.parent), env=env, stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             creationflags=creationflags, close_fds=True,

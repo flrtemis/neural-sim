@@ -93,6 +93,30 @@ def test_ollama_start_and_exit_invoke_only_the_bundled_batch(monkeypatch):
     assert calls[1][1]["timeout"] == 30
 
 
+def test_tts_python_finds_forge_venv_on_desktop(monkeypatch, tmp_path):
+    home = tmp_path / "Users" / "l3ung"
+    voice_dir = home / "forge" / "voices" / "my-voice"
+    voice_dir.mkdir(parents=True)
+    python = home / "Desktop" / "forge" / ".venv" / "Scripts" / "python.exe"
+    python.parent.mkdir(parents=True)
+    python.touch()
+    monkeypatch.setattr(server.Path, "home", lambda: home)
+    monkeypatch.setattr(server.sys, "platform", "win32")
+    monkeypatch.delenv("ARTEMIS_TTS_PYTHON", raising=False)
+    monkeypatch.delenv("FORGE_PY", raising=False)
+    assert server._tts_python_executable(voice_dir) == python
+
+
+def test_tts_script_finds_myvoice_bat_helper(monkeypatch, tmp_path):
+    home = tmp_path / "Users" / "l3ung"
+    helper = home / "Desktop" / "forge" / "use-my-voice" / "speak.py"
+    helper.parent.mkdir(parents=True)
+    helper.touch()
+    monkeypatch.setattr(server.Path, "home", lambda: home)
+    monkeypatch.delenv("ARTEMIS_TTS_SCRIPT", raising=False)
+    assert server._tts_speak_script() == helper
+
+
 def test_ollama_tts_returns_local_wav_and_rejects_foreign_origin(monkeypatch):
     monkeypatch.setattr(server, "_bind_host", "127.0.0.1")
     monkeypatch.setattr(server, "_tts_synthesize", lambda text: b"RIFFlocal-wav")
