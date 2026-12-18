@@ -1,4 +1,12 @@
 const SELECTED_MODEL_KEY = 'artemis.ollama.selected-model.v1';
+const SYSTEM_PROMPTS_KEY = 'artemis.ollama.system-prompts.v1';
+
+function getSavedSystemPrompts() {
+  try {
+    const value = JSON.parse(localStorage.getItem(SYSTEM_PROMPTS_KEY) || '{}');
+    return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+  } catch { return {}; }
+}
 
 export function getSelectedOllamaModel() {
   try { return localStorage.getItem(SELECTED_MODEL_KEY) || ''; } catch { return ''; }
@@ -14,6 +22,7 @@ export function createOllamaUI() {
   if (!modal || !list || !status || !voiceDock) return { openMenu() {}, closeMenu() {}, isMenuOpen() { return false; } };
 
   let selected = getSelectedOllamaModel();
+  let systemPrompts = getSavedSystemPrompts();
   let returnFocus = null;
   let messages = [];
   let activeChatController = null;
@@ -77,6 +86,24 @@ export function createOllamaUI() {
     host.scrollTop = host.scrollHeight;
   }
 
+  function syncSystemPromptField() {
+    const input = $('ollama-system-prompt');
+    if (!input) return;
+    input.disabled = !selected;
+    const saved = selected ? systemPrompts[selected] : '';
+    input.value = typeof saved === 'string' ? saved : '';
+  }
+
+  function saveSystemPrompt() {
+    if (!selected) return;
+    const input = $('ollama-system-prompt');
+    if (!input) return;
+    const value = input.value;
+    if (value.trim()) systemPrompts[selected] = value;
+    else delete systemPrompts[selected];
+    try { localStorage.setItem(SYSTEM_PROMPTS_KEY, JSON.stringify(systemPrompts)); } catch {}
+  }
+
   function updateVoiceLabel() {
     const label = $('ollama-voice-model');
     if (label) label.textContent = selected ? `Model: ${selected}` : 'No model selected';
@@ -114,6 +141,7 @@ export function createOllamaUI() {
         $('ollama-voice-log')?.replaceChildren();
         try { localStorage.setItem(SELECTED_MODEL_KEY, selected); } catch {}
         updateVoiceLabel();
+        syncSystemPromptField();
         renderModels(availableModels);
         voiceStatus(`Ready with ${selected}.`);
         window.dispatchEvent(new CustomEvent('artemis:ollama-model-selected', { detail: { model: selected } }));
@@ -137,6 +165,7 @@ export function createOllamaUI() {
       try { localStorage.removeItem(SELECTED_MODEL_KEY); } catch {}
       window.dispatchEvent(new CustomEvent('artemis:ollama-model-selected', { detail: { model: '' } }));
       updateVoiceLabel();
+      syncSystemPromptField();
     }
     if (data.available) {
       sayStatus(data.models?.length
@@ -217,12 +246,16 @@ export function createOllamaUI() {
     appendLine('user', text);
     messages.push({ role: 'user', content: text });
     trimConversation();
+    const systemPrompt = String($('ollama-system-prompt')?.value || systemPrompts[chatModel] || '').trim();
+    const chatMessages = systemPrompt
+      ? [{ role: 'system', content: systemPrompt }, ...messages]
+      : messages;
     voiceStatus(`Waiting for ${selected}…`);
     try {
       const response = await fetch('/api/ollama/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ model: chatModel, messages }),
+        body: JSON.stringify({ model: chatModel, messages: chatMessages }),
         signal: controller.signal,
       });
       if (controller.signal.aborted || selected !== chatModel) return;
@@ -348,6 +381,7 @@ export function createOllamaUI() {
     if (!selected) return;
     voiceDock.hidden = false;
     updateVoiceLabel();
+    syncSystemPromptField();
     startListening();
   }
 
@@ -370,6 +404,7 @@ export function createOllamaUI() {
       try { localStorage.removeItem(SELECTED_MODEL_KEY); } catch {}
       hideVoiceDock();
       updateVoiceLabel();
+      syncSystemPromptField();
       window.dispatchEvent(new CustomEvent('artemis:ollama-model-selected', { detail: { model: '' } }));
       closeMenu();
     } catch (error) {
@@ -390,12 +425,15 @@ export function createOllamaUI() {
     void requestChat(text);
   });
   $('ollama-chat-input')?.addEventListener('keydown', (event) => event.stopPropagation());
+  $('ollama-system-prompt')?.addEventListener('input', saveSystemPrompt);
+  $('ollama-system-prompt')?.addEventListener('keydown', (event) => event.stopPropagation());
   modal.addEventListener('click', (event) => { if (event.target === modal) closeMenu(); });
   document.addEventListener('keydown', (event) => {
     if (event.key === 'Escape' && isMenuOpen()) closeMenu();
   });
 
   updateVoiceLabel();
+  syncSystemPromptField();
   if (selected) voiceStatus(`Ready with ${selected}.`);
   return { openMenu, closeMenu, isMenuOpen, getSelectedModel: () => selected };
 }

@@ -1235,7 +1235,11 @@ body.sage-browser-open #mood-bar,body.galaxy-open #mood-bar{opacity:0!important;
 .ollama-voice-status{font-size:.65rem;color:#a89b84;min-height:1em}
 .ollama-chat-form{display:flex;gap:6px}
 .ollama-chat-form input{min-width:0;flex:1;padding:7px 9px;background:#171513;border:1px solid rgba(212,197,169,.25);border-radius:3px;color:#fff4e0;font:inherit;font-size:.72rem}
-.ollama-listen{align-self:flex-start}
+.ollama-voice-controls{display:flex;align-items:stretch;gap:6px}
+.ollama-listen{flex:0 0 auto;align-self:stretch;white-space:nowrap}
+#ollama-system-prompt{min-width:0;min-height:34px;max-height:110px;flex:1;resize:vertical;padding:7px 9px;background:#171513;border:1px solid rgba(212,197,169,.25);border-radius:3px;color:#fff4e0;font:inherit;font-size:.72rem;line-height:1.3}
+#ollama-system-prompt::placeholder{color:#9a8c74}
+#ollama-system-prompt:disabled{opacity:.55;cursor:not-allowed}
 .ollama-speech-note{font-size:.58rem;color:#8e816b;line-height:1.3}
 
 /* WorldCell Packs Manager */

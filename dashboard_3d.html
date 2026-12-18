@@ -116,7 +116,10 @@
     <input id="ollama-chat-input" type="text" maxlength="12000" autocomplete="off" placeholder="Say something or type…" aria-label="Message Ollama">
     <button type="submit" class="tp-btn">Send</button>
   </form>
-  <button type="button" id="ollama-listen" class="tp-btn ollama-listen">Start microphone</button>
+  <div class="ollama-voice-controls">
+    <button type="button" id="ollama-listen" class="tp-btn ollama-listen">Start microphone</button>
+    <textarea id="ollama-system-prompt" rows="1" maxlength="10000" placeholder="System prompt…" aria-label="System prompt for the selected Ollama model" disabled></textarea>
+  </div>
   <small class="ollama-speech-note">Voice input uses your browser's speech recognition, which may use its configured online service. Replies are spoken by your local FORGE XTTS voice; chat runs through local Ollama.</small>
 </aside>
 

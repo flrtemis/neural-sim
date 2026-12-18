@@ -52,10 +52,15 @@ def test_ollama_chat_validates_model_and_sends_messages(monkeypatch):
         return {"message": {"content": "Hello from Ollama."}}
 
     monkeypatch.setattr(server, "_ollama_request_json", fake_request)
+    chat_messages = [
+        {"role": "system", "content": "Answer as a concise coding assistant."},
+        {"role": "user", "content": "Hello"},
+    ]
     with TestClient(server.app) as client:
-        ok = client.post("/api/ollama/chat", json={"model": "qwen3:8b", "messages": [{"role": "user", "content": "Hello"}]})
+        ok = client.post("/api/ollama/chat", json={"model": "qwen3:8b", "messages": chat_messages})
         assert ok.status_code == 200 and ok.json() == {"response": "Hello from Ollama."}
         assert calls[0][0] == "http://127.0.0.1:11434/api/chat"
+        assert calls[0][1]["messages"] == chat_messages
         assert calls[0][1]["stream"] is False
         assert calls[0][2] == 300.0
         bad = client.post("/api/ollama/chat", json={"model": "missing", "messages": [{"role": "user", "content": "Hello"}]})
@@ -142,6 +147,15 @@ def test_ollama_tts_returns_local_wav_and_rejects_foreign_origin(monkeypatch):
         assert bad.status_code == 403
         empty = client.post("/api/ollama/tts", json={"text": "   "})
         assert empty.status_code == 400
+
+
+def test_ollama_system_prompt_field_is_model_scoped_and_sent_to_chat():
+    html = (ROOT / "dashboard_3d.html").read_text(encoding="utf-8")
+    js = (ROOT / "static" / "js" / "ollama_ui.js").read_text(encoding="utf-8")
+    assert 'id="ollama-system-prompt"' in html
+    assert "SYSTEM_PROMPTS_KEY" in js and "systemPrompts[selected]" in js
+    assert "{ role: 'system', content: systemPrompt }" in js
+    assert "messages: chatMessages" in js
 
 
 def test_ollama_output_uses_local_xtts_and_is_bundled():

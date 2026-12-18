@@ -1102,8 +1102,8 @@ async def ollama_chat(request: Request):
         payload = json.loads(raw_body.decode("utf-8"))
         model = str(payload.get("model", "")).strip()
         messages = payload.get("messages")
-        if not model or len(model) > 200 or not isinstance(messages, list) or not 1 <= len(messages) <= 40:
-            raise HTTPException(status_code=400, detail="A model and 1–40 chat messages are required.")
+        if not model or len(model) > 200 or not isinstance(messages, list) or not 1 <= len(messages) <= 41:
+            raise HTTPException(status_code=400, detail="A model and 1–41 chat messages are required.")
         clean_messages = []
         total_chars = 0
         for item in messages:
