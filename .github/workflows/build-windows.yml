@@ -2,6 +2,12 @@ name: Build Windows Executable
 
 on:
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: "Publish the public Artemis.exe release (only after the test build is confirmed)"
+        required: true
+        type: boolean
+        default: false
   push:
     branches:
       - arena/694f85d5-neural-sim
@@ -106,6 +112,7 @@ jobs:
           subject-path: dist/Artemis.exe
 
       - name: Publish permanent public GitHub Release
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_release }}
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}

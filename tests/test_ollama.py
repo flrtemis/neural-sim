@@ -93,6 +93,35 @@ def test_ollama_start_and_exit_invoke_only_the_bundled_batch(monkeypatch):
     assert calls[1][1]["timeout"] == 30
 
 
+def test_ollama_tts_returns_local_wav_and_rejects_foreign_origin(monkeypatch):
+    monkeypatch.setattr(server, "_bind_host", "127.0.0.1")
+    monkeypatch.setattr(server, "_tts_synthesize", lambda text: b"RIFFlocal-wav")
+    with TestClient(server.app) as client:
+        response = client.post("/api/ollama/tts", json={"text": "A local voice reply."})
+        assert response.status_code == 200
+        assert response.headers["content-type"].startswith("audio/wav")
+        assert response.content == b"RIFFlocal-wav"
+        bad = client.post(
+            "/api/ollama/tts", json={"text": "hello"},
+            headers={"Origin": "https://untrusted.example"},
+        )
+        assert bad.status_code == 403
+        empty = client.post("/api/ollama/tts", json={"text": "   "})
+        assert empty.status_code == 400
+
+
+def test_ollama_output_uses_local_xtts_and_is_bundled():
+    html = (ROOT / "dashboard_3d.html").read_text(encoding="utf-8")
+    js = (ROOT / "static" / "js" / "ollama_ui.js").read_text(encoding="utf-8")
+    spec = (ROOT / "neural_sim.spec").read_text(encoding="utf-8")
+    assert "fetch('/api/ollama/tts'" in js
+    assert "window.speechSynthesis.speak" not in js
+    assert "local FORGE XTTS voice" in html
+    assert "local_tts_worker.py" in spec and "artemis_speak.py" in spec
+    assert (ROOT / "scripts" / "local_tts_worker.py").is_file()
+    assert (ROOT / "scripts" / "artemis_speak.py").is_file()
+
+
 def test_ollama_button_and_batch_assets_are_included():
     html = (ROOT / "dashboard_3d.html").read_text(encoding="utf-8")
     spec = (ROOT / "neural_sim.spec").read_text(encoding="utf-8")

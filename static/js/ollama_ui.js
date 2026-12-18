@@ -21,6 +21,9 @@ export function createOllamaUI() {
   let listening = false;
   let busy = false;
   let speakingReply = false;
+  let replyAudio = null;
+  let replyAudioUrl = '';
+  let speechController = null;
   let availableModels = [];
 
   const sayStatus = (text) => { status.textContent = text; };
@@ -34,10 +37,28 @@ export function createOllamaUI() {
 
   function isMenuOpen() { return modal.classList.contains('open'); }
 
+  function stopReplyAudio() {
+    if (speechController) speechController.abort();
+    speechController = null;
+    if (replyAudio) {
+      replyAudio.onended = null;
+      replyAudio.onerror = null;
+      replyAudio.onplay = null;
+      replyAudio.pause();
+      replyAudio.removeAttribute('src');
+      replyAudio.load();
+    }
+    replyAudio = null;
+    if (replyAudioUrl) URL.revokeObjectURL(replyAudioUrl);
+    replyAudioUrl = '';
+    speakingReply = false;
+  }
+
   function cancelChat() {
     if (activeChatController) activeChatController.abort();
     activeChatController = null;
     busy = false;
+    stopReplyAudio();
   }
 
   function trimConversation() {
@@ -185,6 +206,7 @@ export function createOllamaUI() {
     const text = String(userText || '').trim();
     if (!text || busy) return;
     if (!selected) { voiceStatus('Choose an Ollama model first.'); return; }
+    stopReplyAudio();
     busy = true;
     const chatModel = selected;
     const controller = new AbortController();
@@ -221,7 +243,7 @@ export function createOllamaUI() {
       if (activeChatController === controller) {
         activeChatController = null;
         busy = false;
-        if (!speakingReply && !window.speechSynthesis?.speaking) {
+        if (!speakingReply) {
           voiceStatus(listening ? 'Listening…' : 'Ready.');
           restartListening();
         }
@@ -229,22 +251,53 @@ export function createOllamaUI() {
     }
   }
 
-  function speak(text) {
-    if (!('speechSynthesis' in window) || typeof SpeechSynthesisUtterance === 'undefined') {
-      voiceStatus('Reply ready. This browser does not provide speech synthesis.');
-      return;
-    }
-    window.speechSynthesis.cancel();
-    const utterance = new SpeechSynthesisUtterance(text);
+  async function speak(text) {
+    stopReplyAudio();
+    const controller = new AbortController();
+    speechController = controller;
     speakingReply = true;
-    utterance.onstart = () => voiceStatus('Speaking…');
-    utterance.onerror = () => { speakingReply = false; voiceStatus('Speech output stopped.'); restartListening(); };
-    utterance.onend = () => { speakingReply = false; voiceStatus(listening ? 'Listening…' : 'Ready.'); restartListening(); };
-    window.speechSynthesis.speak(utterance);
+    voiceStatus('Preparing your local XTTS voice…');
+    try {
+      const response = await fetch('/api/ollama/tts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text }),
+        signal: controller.signal,
+      });
+      if (controller.signal.aborted) return;
+      if (!response.ok) {
+        const data = await response.json().catch(() => ({}));
+        throw new Error(data.detail || `Local voice synthesis failed (${response.status})`);
+      }
+      const blob = await response.blob();
+      if (controller.signal.aborted) return;
+      replyAudioUrl = URL.createObjectURL(blob);
+      const audio = new Audio(replyAudioUrl);
+      replyAudio = audio;
+      const finish = (error = '') => {
+        if (replyAudio !== audio) return;
+        replyAudio = null;
+        if (replyAudioUrl) URL.revokeObjectURL(replyAudioUrl);
+        replyAudioUrl = '';
+        speechController = null;
+        speakingReply = false;
+        voiceStatus(error || (listening ? 'Listening…' : 'Ready.'));
+        restartListening();
+      };
+      audio.onplay = () => voiceStatus('Speaking with your local voice…');
+      audio.onended = () => finish();
+      audio.onerror = () => finish('Local voice playback failed.');
+      await audio.play();
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      if (speechController === controller) stopReplyAudio();
+      voiceStatus(error.message || 'Local XTTS speech output failed.');
+      restartListening();
+    }
   }
 
   function restartListening() {
-    if (!listening || busy || speakingReply || window.speechSynthesis?.speaking || !recognition) return;
+    if (!listening || busy || speakingReply || !recognition) return;
     try { recognition.start(); } catch { /* start may race the browser's onend event */ }
   }
 
@@ -268,7 +321,7 @@ export function createOllamaUI() {
         if (event.error !== 'no-speech' && event.error !== 'aborted') voiceStatus(`Microphone: ${event.error}`);
       };
       recognition.onend = () => {
-        if (listening && !busy && !window.speechSynthesis?.speaking) {
+        if (listening && !busy && !speakingReply) {
           setTimeout(restartListening, 250);
         }
       };
@@ -285,8 +338,7 @@ export function createOllamaUI() {
     if (recognition) {
       try { recognition.stop(); } catch {}
     }
-    if ('speechSynthesis' in window) window.speechSynthesis.cancel();
-    speakingReply = false;
+    stopReplyAudio();
     const button = $('ollama-listen');
     if (button) button.textContent = 'Start microphone';
     if (!busy) voiceStatus('Ready.');

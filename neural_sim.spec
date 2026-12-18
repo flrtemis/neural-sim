@@ -19,6 +19,8 @@ datas = [
     (str(ROOT / "audio_dream_lab.html"), "."),
     (str(ROOT / "scripts" / "LINUXcmdGUIshutdown.bat"), "."),
     (str(ROOT / "scripts" / "wslshutdown.bat"), "."),
+    (str(ROOT / "scripts" / "local_tts_worker.py"), "scripts"),
+    (str(ROOT / "scripts" / "artemis_speak.py"), "scripts"),
     (str(ROOT / "session_validation.js"), "."),
     (str(ROOT / "dashboard_3d.html"), "."),
     (str(ROOT / "static"), "static"),

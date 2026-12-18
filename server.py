@@ -21,6 +21,10 @@ import asyncio
 import hashlib
 import ipaddress
 import json
+import secrets
+import socket
+import urllib.error
+import urllib.request
 import math
 import mimetypes
 import os
@@ -136,6 +140,10 @@ _ollama_start_proc: Optional[subprocess.Popen] = None
 _ollama_start_lock = threading.Lock()
 _ollama_wsl_ip_cache: tuple[float, list[str]] = (0.0, [])
 _ollama_discovery_lock = threading.Lock()
+_tts_worker_proc: Optional[subprocess.Popen] = None
+_tts_worker_port: Optional[int] = None
+_tts_worker_token: Optional[str] = None
+_tts_worker_lock = threading.Lock()
 
 
 def get_instance_id() -> str:
@@ -575,6 +583,7 @@ async def lifespan(_app: FastAPI):
             _trainer.stop()
         if _sage_browser is not None:
             await _sage_browser.stop()
+        await asyncio.to_thread(_stop_tts_worker)
         if _auto_save_enabled():
             _save_current_checkpoint_to_disk()
 
@@ -849,6 +858,125 @@ def _find_ollama() -> tuple[Optional[str], list[str], Optional[str]]:
     return None, [], last_error
 
 
+def _tts_voice_dir() -> Path:
+    configured = (os.environ.get("ARTEMIS_TTS_VOICE") or os.environ.get("FORGE_VOICE")
+                  or os.environ.get("MYVOICE"))
+    return Path(os.path.expandvars(os.path.expanduser(configured))).resolve() if configured else (Path.home() / "forge" / "voices" / "my-voice").resolve()
+
+
+def _tts_python_executable(voice_dir: Path) -> Path:
+    configured = os.environ.get("ARTEMIS_TTS_PYTHON") or os.environ.get("FORGE_PY")
+    candidates = [Path(os.path.expandvars(os.path.expanduser(configured.strip().strip('"'))))] if configured else []
+    forge_root = voice_dir.parent.parent
+    if sys.platform == "win32":
+        candidates.append(forge_root / ".venv" / "Scripts" / "python.exe")
+    else:
+        candidates.append(forge_root / ".venv" / "bin" / "python")
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate.resolve()
+    expected = str(candidates[0]) if configured and candidates else str(candidates[-1])
+    raise FileNotFoundError(
+        "Could not find FORGE's TTS Python environment. Set ARTEMIS_TTS_PYTHON "
+        f"to the Python executable that has torch and coqui-TTS installed (expected: {expected})."
+    )
+
+
+def _tts_worker_script() -> Path:
+    for candidate in (ROOT_DIR / "scripts" / "local_tts_worker.py", EXE_DIR / "scripts" / "local_tts_worker.py"):
+        if candidate.is_file():
+            return candidate.resolve()
+    raise FileNotFoundError("The bundled local XTTS worker was not found.")
+
+
+def _tts_worker_request(method: str, path: str, payload: Optional[dict] = None, *, timeout: float = 8.0) -> bytes:
+    if _tts_worker_port is None or _tts_worker_token is None:
+        raise RuntimeError("The local XTTS worker is not running.")
+    body = json.dumps(payload).encode("utf-8") if payload is not None else None
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{_tts_worker_port}{path}", data=body,
+        headers={"Host": f"127.0.0.1:{_tts_worker_port}", "X-Voice-Token": _tts_worker_token,
+                 **({"Content-Type": "application/json"} if body is not None else {})}, method=method,
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(request, timeout=timeout) as response:
+        return response.read(32_000_000)
+
+
+def _start_tts_worker() -> None:
+    global _tts_worker_proc, _tts_worker_port, _tts_worker_token
+    with _tts_worker_lock:
+        if _tts_worker_proc is not None and _tts_worker_proc.poll() is None:
+            return
+        _tts_worker_proc = None
+        _tts_worker_port = None
+        _tts_worker_token = None
+        voice_dir = _tts_voice_dir()
+        if not voice_dir.is_dir():
+            raise FileNotFoundError(
+                f"Your XTTS voice folder was not found: {voice_dir}. Set ARTEMIS_TTS_VOICE to its folder."
+            )
+        python = _tts_python_executable(voice_dir)
+        script = _tts_worker_script()
+        token = secrets.token_urlsafe(32)
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        env = os.environ.copy()
+        env["ARTEMIS_TTS_WORKER_TOKEN"] = token
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+        proc = subprocess.Popen(
+            [str(python), "-u", str(script), "--port", str(port), "--voice-dir", str(voice_dir)],
+            cwd=str(script.parent), env=env, stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=creationflags, close_fds=True,
+        )
+        _tts_worker_proc, _tts_worker_port, _tts_worker_token = proc, port, token
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                _stop_tts_worker()
+                raise RuntimeError("The local XTTS worker exited before it was ready. Check the Forge Python environment.")
+            try:
+                _tts_worker_request("GET", "/health", timeout=0.5)
+                return
+            except Exception:
+                time.sleep(0.1)
+        _stop_tts_worker()
+        raise RuntimeError("The local XTTS worker did not start in time.")
+
+
+def _stop_tts_worker() -> None:
+    global _tts_worker_proc, _tts_worker_port, _tts_worker_token
+    proc = _tts_worker_proc
+    _tts_worker_proc = None
+    _tts_worker_port = None
+    _tts_worker_token = None
+    if proc is None or proc.poll() is not None:
+        return
+    proc.terminate()
+    try:
+        proc.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=2)
+
+
+def _tts_synthesize(text: str) -> bytes:
+    if not isinstance(text, str) or not text.strip() or len(text) > 24_000:
+        raise ValueError("TTS requires a non-empty reply under 24,000 characters.")
+    if _tts_worker_proc is None or _tts_worker_proc.poll() is not None:
+        _start_tts_worker()
+    try:
+        return _tts_worker_request("POST", "/api/tts", {"text": text}, timeout=240.0)
+    except urllib.error.HTTPError as exc:
+        try:
+            detail = json.loads(exc.read(4_000_000).decode("utf-8")).get("error", "Local XTTS synthesis failed.")
+        except Exception:
+            detail = "Local XTTS synthesis failed."
+        raise RuntimeError(str(detail)[:1000]) from exc
+
+
 def _ollama_script_path() -> Path:
     filename = "LINUXcmdGUIshutdown.bat"
     for candidate in (ROOT_DIR / filename, ROOT_DIR / "scripts" / filename, EXE_DIR / filename):
@@ -981,6 +1109,29 @@ async def ollama_chat(request: Request):
     except Exception as exc:
         log_exception("ollama", "Local chat request failed", exc, details={"model": model})
         raise HTTPException(status_code=502, detail="The selected Ollama model did not complete the chat request.") from exc
+
+
+@app.post("/api/ollama/tts")
+async def ollama_tts(request: Request):
+    if not _local_scan_enabled() or not _is_loopback_request(request):
+        raise HTTPException(status_code=403, detail="Local XTTS synthesis is restricted to loopback sessions.")
+    try:
+        if int(request.headers.get("content-length", "0") or "0") > 96_000:
+            raise HTTPException(status_code=413, detail="TTS request is too large.")
+        raw_body = await request.body()
+        if len(raw_body) > 96_000:
+            raise HTTPException(status_code=413, detail="TTS request is too large.")
+        payload = json.loads(raw_body.decode("utf-8"))
+        text = payload.get("text") if isinstance(payload, dict) else None
+        if not isinstance(text, str) or not text.strip() or len(text) > 24_000:
+            raise HTTPException(status_code=400, detail="TTS requires a non-empty reply under 24,000 characters.")
+        audio = await asyncio.to_thread(_tts_synthesize, text)
+        return Response(content=audio, media_type="audio/wav", headers={"Cache-Control": "no-store"})
+    except HTTPException:
+        raise
+    except Exception as exc:
+        log_exception("ollama", "Local XTTS synthesis failed", exc)
+        raise HTTPException(status_code=502, detail=str(exc)[:1000] or "The local XTTS voice could not synthesize this reply.") from exc
 
 
 _WORLD_CELL_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
